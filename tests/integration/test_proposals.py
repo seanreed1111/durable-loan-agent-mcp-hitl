@@ -1,0 +1,215 @@
+"""What the agent may propose, and what happens when it says it twice."""
+
+import datetime as dt
+from uuid import uuid4
+
+import pytest
+
+from loan_desk.loanbook.models import ProposedFacility, ProposedLine, RefusalCode, Refused
+from loan_desk.loanbook.values import AmountValue, AmountWithTestValue, MaturityValue, RemovedValue
+from tests.integration.conftest import Desk
+from tests.support import ALICE, BOB, LOAN
+
+pytestmark = pytest.mark.integration
+
+FIRST_MATURITY = ProposedLine(
+    facility_id="initial",
+    term_key="maturity_date",
+    new_value=MaturityValue(date=dt.date(2027, 1, 16)),
+    effective_from=dt.date(2024, 1, 16),
+    source_section="1.1",
+    source_quote='"Maturity Date" means, for the Initial Term Loan, January 16, 2027.',
+    agent_reason="The agreement sets it.",
+)
+INCREMENTAL = ProposedFacility(
+    facility_id="incremental", name="Incremental Term Loan", source_quote="Incremental Term Loan"
+)
+
+
+async def propose(desk: Desk, *lines: ProposedLine, filing: str = "credit-agreement"):
+    return await desk.loan_book.propose_changes(ALICE, desk.job_id, LOAN, filing, lines)
+
+
+async def test_repeating_a_proposal_adds_no_row(desk: Desk) -> None:
+    first = await propose(desk, FIRST_MATURITY)
+    events = await desk.count("audit.events")
+    assert await propose(desk, FIRST_MATURITY) == first
+    assert await desk.count("loanbook.change_sets") == 1
+    assert await desk.count("loanbook.proposed_changes") == 1
+    assert await desk.count("audit.events") == events
+
+
+async def test_another_value_for_the_same_term_replaces_the_draft_line(desk: Desk) -> None:
+    first = await propose(desk, FIRST_MATURITY)
+    value = MaturityValue(date=dt.date(2027, 1, 16), formula="three years after closing")
+    second = await propose(desk, FIRST_MATURITY.model_copy(update={"new_value": value}))
+    assert [line.new_value for line in second.lines] == [value]
+    assert [line.change_id for line in second.lines] == [line.change_id for line in first.lines]
+
+
+async def test_a_submitted_proposal_is_frozen(desk: Desk) -> None:
+    await propose(desk, FIRST_MATURITY)
+    submitted = await desk.loan_book.submit_change_set(ALICE, desk.job_id, LOAN, "credit-agreement")
+    assert submitted.status == "pending"
+    assert submitted.payload_sha256
+    again = await desk.loan_book.submit_change_set(ALICE, desk.job_id, LOAN, "credit-agreement")
+    assert again == submitted
+    assert await propose(desk, FIRST_MATURITY) == submitted
+    with pytest.raises(Refused, match="can't change any more"):
+        await propose(desk, FIRST_MATURITY.model_copy(update={"agent_reason": "Another one."}))
+
+
+async def test_the_agent_works_ahead_on_lines_that_are_still_pending(desk: Desk) -> None:
+    agreement, first, second = await desk.run_agent()
+    assert first.lines[0].base_change_id == agreement.lines[0].change_id
+    assert second.lines[0].base_change_id == first.lines[0].change_id
+    assert second.lines[0].old_value == first.lines[0].new_value
+    assert second.lines[0].old_value_status == "pending"
+    assert await desk.count("loanbook.term_versions") == 0
+
+
+@pytest.mark.parametrize(
+    ("change", "code"),
+    [
+        ({"source_quote": '"Maturity Date" means January 16, 2030.'}, "quote_not_found"),
+        ({"source_section": "9.9"}, "quote_not_found"),
+        ({"source_section": "6.1"}, "quote_not_found"),  # a real quote, in the wrong section
+        ({"facility_id": "all"}, "wrong_facility"),
+        ({"facility_id": "no-such-one"}, "unknown_facility"),
+        ({"term_key": "minimum_liquidity"}, "wrong_kind"),
+        ({"term_key": "no_such_term"}, "not_found"),
+        ({"new_value": AmountValue(amount=5)}, "wrong_kind"),
+        ({"new_value": RemovedValue()}, "nothing_to_remove"),
+    ],
+)
+async def test_a_bad_line_is_refused_and_nothing_is_saved(
+    desk: Desk, change: dict, code: RefusalCode
+) -> None:
+    bad = FIRST_MATURITY.model_copy(update=change)
+    with pytest.raises(Refused) as refused:
+        await propose(desk, bad)
+    assert refused.value.code == code
+    assert await desk.count("loanbook.change_sets") == 0
+    (event,) = await desk.rows("SELECT * FROM audit.events WHERE outcome = 'refused'")
+    assert event["subject_ids"]["refusal"] == code
+    assert event["actor_name"] == "Alice"
+
+
+async def test_a_whole_loan_term_cant_name_a_facility(desk: Desk) -> None:
+    line = ProposedLine(
+        facility_id="initial",
+        term_key="minimum_liquidity",
+        new_value=AmountWithTestValue(amount=5_000_000, test="quarterly"),
+        effective_from=dt.date(2024, 1, 16),
+        source_section="6.1",
+        source_quote="less than $5,000,000",
+        agent_reason="The agreement sets it.",
+    )
+    with pytest.raises(Refused, match="uses 'all'"):
+        await propose(desk, line)
+
+
+async def test_a_new_facility_can_come_from_an_earlier_filing_of_the_job_only(desk: Desk) -> None:
+    maturity = ProposedLine(
+        facility_id="incremental",
+        term_key="maturity_date",
+        new_value=MaturityValue(date=dt.date(2028, 1, 16)),
+        effective_from=dt.date(2026, 6, 1),
+        source_section="1",
+        source_quote="June 30, 2029",
+        agent_reason="For the test.",
+    )
+    with pytest.raises(Refused) as refused:
+        await propose(desk, maturity, filing="amendment-2")
+    assert refused.value.code == "unknown_facility"
+
+    agreement_facility = INCREMENTAL.model_copy(update={"source_quote": "Initial Term Loan"})
+    await desk.loan_book.propose_changes(
+        ALICE, desk.job_id, LOAN, "credit-agreement", [FIRST_MATURITY], [agreement_facility]
+    )
+    with pytest.raises(Refused):  # another job doesn't see it
+        await desk.loan_book.propose_changes(ALICE, uuid4(), LOAN, "amendment-2", [maturity])
+    saved = await propose(desk, maturity, filing="amendment-2")
+    assert saved.lines[0].facility_name == "Incremental Term Loan"
+
+
+async def test_a_new_facility_needs_a_quote_and_a_free_id(desk: Desk) -> None:
+    for facility, code in (
+        (INCREMENTAL.model_copy(update={"source_quote": "Delayed Draw"}), "quote_not_found"),
+        (INCREMENTAL.model_copy(update={"facility_id": "initial"}), "wrong_facility"),
+    ):
+        with pytest.raises(Refused) as refused:
+            await desk.loan_book.propose_changes(
+                ALICE, desk.job_id, LOAN, "amendment-2", [FIRST_MATURITY], [facility]
+            )
+        assert refused.value.code == code
+
+
+async def test_a_change_cant_start_before_the_value_it_replaces(desk: Desk) -> None:
+    agreement, *_ = await desk.run_agent()
+    await desk.decide(agreement)
+    line = ProposedLine(
+        facility_id="initial",
+        term_key="maturity_date",
+        new_value=MaturityValue(date=dt.date(2028, 1, 16)),
+        effective_from=dt.date(2024, 1, 16),  # the day the current value starts
+        source_section="1",
+        source_quote="January 16, 2028",
+        agent_reason="For the test.",
+    )
+    with pytest.raises(Refused) as refused:
+        await desk.loan_book.propose_changes(ALICE, uuid4(), LOAN, "amendment-1", [line])
+    assert refused.value.code == "out_of_order"
+
+
+async def test_another_job_cant_propose_what_is_already_written(desk: Desk) -> None:
+    agreement, first, _ = await desk.run_agent()
+    await desk.decide(agreement)
+    with pytest.raises(Refused) as refused:
+        await desk.loan_book.propose_changes(
+            ALICE, uuid4(), LOAN, "credit-agreement", [FIRST_MATURITY]
+        )
+    assert refused.value.code == "already_written"
+
+    await desk.decide(first)
+    with pytest.raises(Refused) as refused:
+        later = FIRST_MATURITY.model_copy(update={"effective_from": dt.date(2027, 1, 1)})
+        await desk.loan_book.propose_changes(ALICE, uuid4(), LOAN, "credit-agreement", [later])
+    assert refused.value.code == "out_of_order"
+
+
+async def test_a_filing_can_be_recorded_as_changing_nothing(desk: Desk) -> None:
+    args = (ALICE, desk.job_id, LOAN, "amendment-1")
+    with pytest.raises(Refused, match="Nothing was proposed"):
+        await desk.loan_book.submit_change_set(*args)
+    recorded = await desk.loan_book.submit_change_set(*args, has_no_changes=True)
+    assert (recorded.status, recorded.lines) == ("no_changes", ())
+    assert await desk.loan_book.submit_change_set(*args, has_no_changes=True) == recorded
+    with pytest.raises(Refused, match="changing nothing"):
+        await desk.loan_book.submit_change_set(*args)
+
+    await propose(desk, FIRST_MATURITY)
+    with pytest.raises(Refused, match="already proposed changes"):
+        await desk.loan_book.submit_change_set(
+            ALICE, desk.job_id, LOAN, "credit-agreement", has_no_changes=True
+        )
+    with pytest.raises(Refused, match="at least one"):
+        await propose(desk)
+
+
+async def test_nobody_reaches_a_draft_by_knowing_the_job_id(desk: Desk) -> None:
+    mine = await propose(desk, FIRST_MATURITY)
+    theirs = await desk.loan_book.propose_changes(
+        BOB, desk.job_id, LOAN, "credit-agreement", [FIRST_MATURITY]
+    )
+    assert theirs.change_set_id != mine.change_set_id
+    assert theirs.proposed_by_name == "Bob"
+
+
+async def test_an_unknown_loan_or_filing_is_refused(desk: Desk) -> None:
+    for loan_id, filing in ((LOAN, "amendment-9"), ("other-loan", "credit-agreement")):
+        with pytest.raises(Refused) as refused:
+            await desk.loan_book.propose_changes(
+                ALICE, desk.job_id, loan_id, filing, [FIRST_MATURITY]
+            )
+        assert refused.value.code == "not_found"

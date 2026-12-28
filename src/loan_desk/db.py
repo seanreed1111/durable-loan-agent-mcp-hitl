@@ -1,0 +1,98 @@
+"""Database connections and migrations.
+
+One Postgres, one role per job it has to do. ``desk_owner`` creates the tables and seeds loans.
+``loanbook_app`` is the only other role that can sign in so far. The roles, and what each may
+touch, are in ``migrations/versions/0001_loan_book.py``.
+
+The migration helpers are adapted from github.com/seanreed1111/idempotent-ingestion-pipeline
+(MIT) at 69ec9a11e498be956173ec09cabaff0d572ff758, src/ingest/db.py.
+"""
+
+import asyncio
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Literal
+
+import psycopg
+from alembic import command
+from alembic.config import Config
+from psycopg import sql
+from pydantic import SecretStr
+from sqlalchemy import URL
+from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+
+from loan_desk.settings import Settings
+
+MIGRATIONS_DIR = Path(__file__).parent / "migrations"
+Role = Literal["desk_owner", "loanbook_app"]
+
+
+class MissingPassword(Exception):
+    """A command needs a database password that isn't set."""
+
+
+def _password(settings: Settings, role: Role) -> str:
+    secrets: dict[Role, tuple[str, SecretStr | None]] = {
+        "desk_owner": ("DESK_OWNER_DB_PASSWORD", settings.owner_db_password),
+        "loanbook_app": ("DESK_LOANBOOK_DB_PASSWORD", settings.loanbook_db_password),
+    }
+    name, secret = secrets[role]
+    if secret is None or not secret.get_secret_value():
+        raise MissingPassword(f"{name} is not set. Copy .env.example to .env first.")
+    return secret.get_secret_value()
+
+
+def database_url(settings: Settings, role: Role) -> URL:
+    return URL.create(
+        "postgresql+psycopg",
+        username=role,
+        password=_password(settings, role),
+        host=settings.db_host,
+        port=settings.db_port,
+        database=settings.db_name,
+    )
+
+
+@asynccontextmanager
+async def open_engine(settings: Settings, role: Role) -> AsyncGenerator[AsyncEngine]:
+    engine = create_async_engine(database_url(settings, role), pool_pre_ping=True)
+    try:
+        yield engine
+    finally:
+        await engine.dispose()
+
+
+def _alembic_config(url: URL) -> Config:
+    """Alembic's config, built in code. The URL goes in as an object, so nothing prints it."""
+    config = Config()
+    config.set_main_option("script_location", str(MIGRATIONS_DIR))
+    config.attributes["url"] = url
+    return config
+
+
+def _set_password(owner: URL, role: Role, password: str) -> None:
+    """Give a service role its password. Only a salted hash of it is sent, so it can't be logged."""
+    with psycopg.connect(
+        host=owner.host,
+        port=owner.port,
+        dbname=owner.database,
+        user=owner.username,
+        password=str(owner.password),
+    ) as connection:
+        hashed = connection.pgconn.encrypt_password(
+            password.encode(), role.encode(), b"scram-sha-256"
+        )
+        connection.execute(
+            sql.SQL("ALTER ROLE {} PASSWORD {}").format(
+                sql.Identifier(role), sql.Literal(hashed.decode())
+            )
+        )
+
+
+async def migrate(settings: Settings) -> None:
+    """Apply every migration, then set the service roles' passwords. Safe to repeat."""
+    owner = database_url(settings, "desk_owner")
+    password = _password(settings, "loanbook_app")
+    await asyncio.to_thread(command.upgrade, _alembic_config(owner), "head")
+    await asyncio.to_thread(_set_password, owner, "loanbook_app", password)

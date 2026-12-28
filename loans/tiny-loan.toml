@@ -1,0 +1,50 @@
+# An invented loan, small enough to read in a minute. `desk loan seed loans/tiny-loan.toml`
+# writes the loan, its first facility and the terms to track. It writes no loan terms: those only
+# get in when a person approves them.
+
+[loan]
+loan_id = "tiny-loan"
+borrower = "Harbor Lantern Foods, Inc. (invented)"
+title = "2024 Credit Agreement"
+
+[[facilities]]
+facility_id = "initial"
+name = "Initial Term Loan"
+
+[[terms]]
+term_key = "maturity_date"
+label = "Maturity date"
+value_kind = "maturity"
+is_per_facility = true
+
+[[terms]]
+term_key = "applicable_margin"
+label = "Interest margin"
+value_kind = "rate_steps"
+is_per_facility = true
+
+[[terms]]
+term_key = "minimum_liquidity"
+label = "Minimum liquidity"
+value_kind = "tested_amount"
+is_per_facility = false
+
+# In filing order. Paths are relative to this file.
+
+[[filings]]
+document_id = "credit-agreement"
+title = "Credit Agreement"
+dated = 2024-01-16
+path = "../tests/fixtures/tiny-loan/credit-agreement.htm"
+
+[[filings]]
+document_id = "amendment-1"
+title = "First Amendment"
+dated = 2025-03-14
+path = "../tests/fixtures/tiny-loan/amendment-1.htm"
+
+[[filings]]
+document_id = "amendment-2"
+title = "Second Amendment"
+dated = 2026-06-01
+path = "../tests/fixtures/tiny-loan/amendment-2.htm"

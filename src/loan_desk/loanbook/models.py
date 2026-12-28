@@ -1,0 +1,171 @@
+"""What goes into the loan book and what comes out of it."""
+
+import datetime as dt
+from typing import Annotated, Literal
+from uuid import UUID
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from loan_desk.loanbook.values import TermValue
+
+WHOLE_LOAN = "all"  # the facility id for terms that aren't per facility
+
+Id = Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,63}$")]
+Text = Annotated[str, Field(min_length=1, max_length=5000)]
+Sha256 = Annotated[str, Field(pattern="^[0-9a-f]{64}$")]
+SetStatus = Literal["draft", "pending", "decided", "no_changes", "expired", "withdrawn"]
+LineStatus = Literal["pending", "applied", "rejected", "stale", "expired", "withdrawn"]
+RefusalCode = Literal[
+    "already_decided",
+    "already_submitted",
+    "already_written",
+    "decision_incomplete",
+    "has_lines",
+    "needs_redo",
+    "no_lines",
+    "not_found",
+    "not_pending",
+    "nothing_to_remove",
+    "out_of_order",
+    "payload_changed",
+    "quote_not_found",
+    "self_approval",
+    "unknown_facility",
+    "wrong_facility",
+    "wrong_kind",
+]
+
+
+class Refused(Exception):
+    """The loan book said no, and wrote nothing but an audit row."""
+
+    def __init__(self, code: RefusalCode, message: str) -> None:
+        super().__init__(message)
+        self.code: RefusalCode = code
+
+
+class _Frozen(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid", str_strip_whitespace=True)
+
+
+class Actor(_Frozen):
+    """Who is calling, and through which program. The loan book trusts its caller for this."""
+
+    subject: str = Field(min_length=1)
+    name: str = Field(min_length=1)
+    client_id: str = Field(min_length=1)
+
+
+# --- What the agent sends ---------------------------------------------------------------
+
+
+class ProposedLine(_Frozen):
+    """One changed term. No ``effective_from`` means it waits for conditions to be met."""
+
+    facility_id: Id
+    term_key: Id
+    new_value: TermValue
+    effective_from: dt.date | None = None
+    source_section: Text
+    source_quote: Text
+    agent_reason: Text
+
+
+class ProposedFacility(_Frozen):
+    facility_id: Id
+    name: Text
+    source_quote: Text
+
+
+# --- What the approver sees and sends back ----------------------------------------------
+
+
+class ChangeLine(_Frozen):
+    change_id: UUID
+    facility_id: str
+    facility_name: str
+    term_key: str
+    term_label: str
+    old_value: TermValue | None  # None when this is the first value
+    old_value_status: LineStatus | None  # 'applied' when it is written, or None if there is none
+    new_value: TermValue
+    effective_from: dt.date | None
+    decided_effective_from: dt.date | None
+    base_term_version_id: int | None
+    base_change_id: UUID | None
+    source_section: str
+    source_quote: str
+    agent_reason: str
+    status: LineStatus
+    reject_reason: str | None
+
+    @property
+    def is_conditional(self) -> bool:
+        return self.effective_from is None
+
+
+class ChangeSet(_Frozen):
+    change_set_id: UUID
+    loan_id: str
+    document_id: str
+    document_order: int
+    job_id: UUID
+    revision: int
+    proposed_by: str
+    proposed_by_name: str
+    status: SetStatus
+    payload_sha256: Sha256 | None
+    facilities: tuple[ProposedFacility, ...]
+    lines: tuple[ChangeLine, ...]
+
+
+class LineDecision(_Frozen):
+    change_id: UUID
+    is_approved: bool
+    effective_from: dt.date | None = None  # only for an approved conditional line
+    reject_reason: str | None = None  # only for a rejected line
+
+
+class Decision(_Frozen):
+    change_set_id: UUID
+    payload_sha256: str  # from the form, so the approver decides on what they saw
+    lines: tuple[LineDecision, ...]
+
+
+class LineOutcome(_Frozen):
+    change_id: UUID
+    status: LineStatus
+    term_version_id: int | None
+
+
+class DecisionResult(_Frozen):
+    change_set_id: UUID
+    decided_by_name: str
+    decided_at: dt.datetime
+    lines: tuple[LineOutcome, ...]
+
+
+# --- The record ---------------------------------------------------------------------------
+
+
+class Loan(_Frozen):
+    loan_id: Id
+    borrower: Text
+    title: Text
+
+
+class LoanTerm(_Frozen):
+    """One term as it stands on a date, with where it came from and who approved it."""
+
+    facility_id: str
+    facility_name: str
+    term_key: str
+    term_label: str
+    value: TermValue
+    starts: dt.date
+    ends: dt.date | None  # the first day it no longer applies
+    document_id: str
+    source_section: str
+    source_quote: str
+    approved_by_name: str
+    approved_at: dt.datetime
