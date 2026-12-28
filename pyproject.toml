@@ -1,0 +1,56 @@
+[build-system]
+requires = ["hatchling==1.33.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "loan-desk"
+version = "0.1.0"
+description = "A long-running AI agent that proposes loan database updates from amendments, and writes nothing without a named approver."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Sean Reed" }]
+requires-python = ">=3.13"
+dependencies = [
+    "pydantic==2.14.4",
+    "pydantic-settings==2.16.4",
+]
+
+[project.scripts]
+desk = "loan_desk.cli:main"
+
+[project.urls]
+Repository = "https://github.com/seanreed1111/durable-loan-agent-mcp-hitl"
+
+[dependency-groups]
+dev = [
+    "pytest==9.2.0",
+    "ruff==0.17.8",
+    "ty==1.5.0",
+]
+
+[tool.uv]
+required-version = "==0.14.0"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/loan_desk"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-markers"
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "ASYNC", "RUF", "TID"]
+
+# One Settings object, built once in each entry point, is the only thing that reads the
+# environment. tests/unit/test_no_env_access.py catches what these names miss.
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"os.environ".msg = "Read config through loan_desk.settings.Settings, built once in the entry point."
+"os.environb".msg = "Read config through loan_desk.settings.Settings, built once in the entry point."
+"os.getenv".msg = "Read config through loan_desk.settings.Settings, built once in the entry point."
+"os.getenvb".msg = "Read config through loan_desk.settings.Settings, built once in the entry point."
+"os.putenv".msg = "Never write the process environment; pass values to the child process instead."
+"os.unsetenv".msg = "Never write the process environment; pass values to the child process instead."
