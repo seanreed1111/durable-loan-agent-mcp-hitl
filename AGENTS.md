@@ -4,7 +4,7 @@ This repo is being built one phase at a time: a long-running AI agent that propo
 
 ## How the work is organised
 
-- There are 17 phases, 0 to 16. Each is one branch, one pull request and one beads epic (`desk-p0` to `desk-p16`), with an issue for each "done when" line. `bd ready` shows what is next.
+- There are 17 phases, 0 to 16. Each is one branch, one pull request and one beads epic (`desk-p0` to `desk-p16`), with an issue for each "done when" line. `bd ready` shows what is next. Work that waits for the real Quantum filings (`desk-filings-*`) sits outside the epics, so it doesn't hold up later phases.
 - The epics are summaries. The full build plan is Sean Reed's private document: ask for it before you start a phase.
 - Start a phase only when the one before it is merged. **Never merge, publish or call a Claude model without Sean's word.**
 
@@ -27,7 +27,7 @@ From phase 1 on, also `uv run pytest -m integration`.
 - **Swappable parts** are `typing.Protocol` classes in `ports.py`, from phase 1. Every implementation passes the same contract tests.
 - **Libraries:** SQL is written out with `sqlalchemy.text()`, HTTP uses `httpx2`, logs use structlog and never hold tokens. Add a dependency in the phase that first uses it, pinned to an exact version.
 - **Copied code:** copy from the earlier repos, never import from them. Keep a header with the source repo and commit.
-- **Secrets:** every fake key or password contains `FAKEFAKEFAKE`. gitleaks lets only those through. Never commit a realistic one, not even in a test.
+- **Secrets:** every fake key or password contains `FAKEFAKEFAKE`. No other fake secret gets past gitleaks, and a `gitleaks:allow` comment doesn't work here. Never commit a realistic one, not even in a test.
 - **Workflows:** pin actions to full commit SHAs, keep permissions read-only, and never use `pull_request_target`.
 - **Times** shown to people are US Eastern and say EST. Stored times are UTC.
 - **README:** every claim has to match the code. Mark what isn't built yet.
@@ -46,7 +46,7 @@ bd close desk-p1.1           # done
 ```
 
 - `.beads/issues.jsonl` is committed and is how issues are shared. `bd` rewrites and stages it after each change, so commit it with your work.
-- **Don't run `bd dolt push`.** It would publish a second copy of the issues, with their history, under `refs/dolt/data` on GitHub. Do it only if Sean asks. `.beads/config.yaml` keeps automatic pushes off.
+- **Don't run `bd dolt push`.** It would publish a second copy of the issues, with their history, under `refs/dolt/data` on GitHub. Do it only if Sean asks. `.beads/config.yaml` keeps automatic pushes off. `bd` may still suggest adding a Dolt remote and pushing: ignore that here.
 
 ## RAG data: rag-source-datasets
 

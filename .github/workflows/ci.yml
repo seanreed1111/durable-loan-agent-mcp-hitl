@@ -70,8 +70,8 @@ jobs:
       - run: uv run desk --version
       - run: uv run pytest -q
 
-  # gitleaks over the full history and the checked-out tree, with .gitleaks.toml (only
-  # values containing FAKEFAKEFAKE are allowlisted). The binary is pinned by version and
+  # gitleaks over the full history and the checked-out tree, with .gitleaks.toml. A fake
+  # secret passes only if it contains FAKEFAKEFAKE; a gitleaks:allow comment changes nothing. The binary is pinned by version and
   # SHA-256 from that release's checksums file.
   gitleaks:
     runs-on: ubuntu-24.04
@@ -97,21 +97,22 @@ jobs:
           rand() { openssl rand -base64 96 | tr -dc 'A-Za-z0-9' | cut -c "1-$1"; }
           printf 'ANTHROPIC_API_KEY=sk-ant-api03-%s\n' "$(rand 48)" > "$sample/real/anthropic.env"
           printf 'key = "sk-%s"  # FAKEFAKEFAKE\n' "$(rand 32)" > "$sample/real/marker_on_line.py"
+          printf 'key = "sk-%s"  # gitleaks:allow\n' "$(rand 32)" > "$sample/real/allow_comment.py"
           printf 'ANTHROPIC_API_KEY=sk-ant-FAKEFAKEFAKE-%s\n' "$(rand 32)" > "$sample/fake/fake_key.env"
-          scan() { "$RUNNER_TEMP/gitleaks" dir --config .gitleaks.toml --no-banner --redact \
+          scan() { "$RUNNER_TEMP/gitleaks" dir --config .gitleaks.toml --ignore-gitleaks-allow --no-banner --redact \
             --exit-code 0 --report-format json --report-path "$2" "$1"; }
           scan "$sample/real" "$RUNNER_TEMP/real.json"
           scan "$sample/fake" "$RUNNER_TEMP/fake.json"
-          for f in anthropic.env marker_on_line.py; do
+          for f in anthropic.env marker_on_line.py allow_comment.py; do
             jq -e --arg f "$f" 'any(.[]; .File | endswith($f))' "$RUNNER_TEMP/real.json" >/dev/null \
               || { echo "::error::gitleaks missed the real-looking key in $f"; exit 1; }
           done
           jq -e 'length == 0' "$RUNNER_TEMP/fake.json" >/dev/null \
             || { echo "::error::gitleaks flagged a FAKEFAKEFAKE key"; exit 1; }
       - name: Scan history
-        run: '"$RUNNER_TEMP/gitleaks" git --config .gitleaks.toml --log-opts="--all" --redact --verbose --no-banner .'
+        run: '"$RUNNER_TEMP/gitleaks" git --config .gitleaks.toml --ignore-gitleaks-allow --log-opts="--all" --redact --verbose --no-banner .'
       - name: Scan the checked-out tree
-        run: '"$RUNNER_TEMP/gitleaks" dir --config .gitleaks.toml --redact --verbose --no-banner .'
+        run: '"$RUNNER_TEMP/gitleaks" dir --config .gitleaks.toml --ignore-gitleaks-allow --redact --verbose --no-banner .'
 
   # zizmor audits every workflow for risky patterns: pull_request_target, template
   # injection, unpinned actions, persisted checkout credentials, broad permissions.

@@ -57,10 +57,10 @@ The same agent will run on a free scripted model by default, so anyone can try i
 
 ## Setup (WSL)
 
-Run these in a WSL terminal, with the clone in your WSL home directory rather than under `/mnt/c`.
+Run these in a WSL terminal (open a new one after installing uv), with the clone in your WSL home directory rather than under `/mnt/c`.
 
 ```bash
-curl -LsSf https://astral.sh/uv/0.14.0/install.sh | sh   # once, if uv is missing
+curl -LsSf https://astral.sh/uv/0.14.0/install.sh | sh   # once, unless `uv --version` says 0.14.0
 git clone https://github.com/seanreed1111/durable-loan-agent-mcp-hitl.git
 cd durable-loan-agent-mcp-hitl
 uv sync
@@ -88,7 +88,7 @@ uv run ty check
 uv run pytest
 ```
 
-The tests are free and run offline. One of them fails the build if any code reads an environment variable outside the settings object. GitHub Actions runs the same checks on every pull request, scans the full history for secrets with gitleaks and audits its own workflow with zizmor. Fake secrets in tests must contain `FAKEFAKEFAKE`; `.gitleaks.toml` lets those through and stops realistic ones.
+The tests are free and run offline. One of them looks for code that reads environment variables outside the settings object, and fails the build if it finds any. GitHub Actions runs the same checks on every pull request, scans the full history for secrets with gitleaks and audits its own workflow with zizmor. Fake secrets in tests must contain `FAKEFAKEFAKE`; `.gitleaks.toml` lets those through and stops realistic ones.
 
 ### Following the work
 
