@@ -163,7 +163,47 @@ $$;
 REVOKE EXECUTE ON FUNCTION audit.append FROM PUBLIC;
 """
 
-# Nobody gets DELETE. A written version may only have its date range closed. desk_api and
+# What the grants can't say. A proposal is frozen once it is submitted, and for good once it is
+# written, because its quote is the evidence for the term. A written version can only be closed.
+LOAN_BOOK_RULES = """
+CREATE FUNCTION loanbook.keep_submitted_changes() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog AS $$
+DECLARE
+  outcome CONSTANT text[] := ARRAY['status', 'reject_reason', 'decided_effective_from'];
+BEGIN
+  IF OLD.status = 'applied' OR (
+    to_jsonb(NEW) - outcome IS DISTINCT FROM to_jsonb(OLD) - outcome
+    AND (SELECT status FROM loanbook.change_sets
+         WHERE change_set_id = OLD.change_set_id) <> 'draft'
+  ) THEN
+    RAISE EXCEPTION 'a submitted change can not be edited'
+      USING ERRCODE = 'insufficient_privilege';
+  END IF;
+  RETURN NEW;
+END;
+$$;
+CREATE TRIGGER submitted_changes_stay_as_they_are
+  BEFORE UPDATE ON loanbook.proposed_changes
+  FOR EACH ROW EXECUTE FUNCTION loanbook.keep_submitted_changes();
+
+CREATE FUNCTION loanbook.only_close_versions() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog AS $$
+BEGIN
+  IF to_jsonb(NEW) - 'valid' IS DISTINCT FROM to_jsonb(OLD) - 'valid'
+     OR NOT upper_inf(OLD.valid) OR upper_inf(NEW.valid)
+     OR lower(NEW.valid) IS DISTINCT FROM lower(OLD.valid) THEN
+    RAISE EXCEPTION 'a written loan term can only be given an end date, once'
+      USING ERRCODE = 'insufficient_privilege';
+  END IF;
+  RETURN NEW;
+END;
+$$;
+CREATE TRIGGER versions_can_only_be_closed
+  BEFORE UPDATE ON loanbook.term_versions
+  FOR EACH ROW EXECUTE FUNCTION loanbook.only_close_versions();
+"""
+
+# Nobody gets DELETE. The trigger above limits what an update of a version can do. desk_api and
 # desk_worker get no rights at all on loanbook, so neither can write a loan term.
 GRANTS = """
 GRANT USAGE ON SCHEMA audit TO filings_app, loanbook_app;
@@ -201,7 +241,7 @@ def _create_roles() -> str:
 
 
 def upgrade() -> None:
-    for script in (_create_roles(), TABLES, AUDIT_RULES, GRANTS):
+    for script in (_create_roles(), TABLES, AUDIT_RULES, LOAN_BOOK_RULES, GRANTS):
         op.get_bind().exec_driver_sql(script)
 
 

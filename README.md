@@ -50,8 +50,8 @@ flowchart LR
 
 - **Approving is the write.** Nothing else puts a term in the loan book. One transaction checks the decision, closes the old value, writes the new one and adds the audit row, so none of these can happen without the others.
 - **Every value can be traced.** `desk loan terms` shows who approved it, when, and the words in the filing it came from. A quote that isn't in the filing is refused when the change is proposed.
-- **The rules hold when things go wrong.** Sending the same proposal or decision twice changes nothing. You can't approve a job you started. A form that no longer matches the proposal is refused. A change built on a value that was rejected is set aside, and the other lines go on.
-- **The database enforces it too.** The roles that the planned job service will use have no rights on loan terms, and the loan book's own role can't delete or rewrite one. Audit rows can be added but not changed.
+- **The rules hold when things go wrong.** Sending the same proposal or decision twice changes nothing. You can't approve a job you started. A form that no longer matches the proposal is refused. A change built on a value that was rejected is marked as out of date and not written, and the other lines go on.
+- **The database enforces it too.** The roles that the planned job service will use have no rights on loan terms. The loan book's own role can't delete a term or change its value, its approver or its quote. Audit rows can be added but not changed.
 
 **What it doesn't do yet:** names are typed, and nothing checks them until sign-in arrives in phase 7. A rejected change isn't sent back to the agent to be corrected. The terminal shows the oldest filing first, but the loan book doesn't insist on that order yet. Both come in phase 8.
 
@@ -65,15 +65,16 @@ uv run desk demo review --as Dana   # approve (a) or reject (r) each one
 uv run desk loan terms              # the result
 ```
 
-The review shows each change like this. The third filing has a change that only takes effect once a condition is met, so it asks you for the date: any date after January 16, 2024, such as `2026-08-15`.
+The review shows each change like this. The third filing has a change that only takes effect once a condition is met, so it asks you for the date. Any date after January 16, 2024 works, such as `2026-08-15`.
 
 ```text
   Maturity date, Initial Term Loan
-    Old value   2028-01-16
-    New value   2029-06-30
-    Effective   2026-06-01
-    Sec. 1      “"Maturity Date" means, for the Initial Term Loan, June 30, 2029.”
-    Agent says  The amendment extends the maturity date again.
+    Old value     2028-01-16
+    New value     2029-06-30
+    Effective     2026-06-01
+    Sec. 1        “From June 1, 2026, "Maturity Date" means, for the Initial Term Loan, June 30,
+                  2029.”
+    Agent says    The amendment extends the maturity date again.
   Approve or reject? [a/r, q to stop] a
 ```
 
@@ -81,11 +82,12 @@ And the record afterwards, like this:
 
 ```text
   Maturity date, Initial Term Loan
-    Value       2029-06-30
-    In force    from 2026-06-01
-    Approved    by Dana, 2026-12-27 10:48 PM EST
-    Source      amendment-2, section 1
-    Quote       “"Maturity Date" means, for the Initial Term Loan, June 30, 2029.”
+    Value         2029-06-30
+    In force      from 2026-06-01
+    Approved      by Dana, 2026-12-27 11:05 PM EST
+    Source        amendment-2, section 1
+    Quote         “From June 1, 2026, "Maturity Date" means, for the Initial Term Loan, June 30,
+                  2029.”
 ```
 
 Things to try: `desk loan terms --as-of 2025-06-01` shows the terms on an earlier date, and `desk demo review --as Alice` is refused, because Alice started the job. To start over, run `docker compose down --volumes` and repeat the last two setup steps.
@@ -130,7 +132,7 @@ uv run desk loan seed loans/tiny-loan.toml     # adds the invented loan, without
 | `desk db migrate` | Creates or updates the tables. The Compose job above runs this |
 | `desk loan seed FILE` | Adds a loan, its facilities and the terms to track from a TOML file |
 | `desk loan terms [--loan ID] [--as-of DATE]` | Shows the approved terms on a date, today by default |
-| `desk demo run [--as NAME]` | Has the scripted agent propose changes for the invented loan, for Alice unless you say otherwise |
+| `desk demo run` | Alice has the scripted agent propose changes for the invented loan |
 | `desk demo review --as NAME` | Shows each proposal and records your decision |
 
 All of them are safe to repeat. Run them from the top folder of the repo.

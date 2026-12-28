@@ -12,8 +12,12 @@ WHOLE_LOAN = "all"  # the facility id for terms that aren't per facility
 
 Id = Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,63}$")]
 Text = Annotated[str, Field(min_length=1, max_length=5000)]
+Quote = Annotated[str, Field(min_length=10, max_length=5000)]  # long enough to mean something
 Sha256 = Annotated[str, Field(pattern="^[0-9a-f]{64}$")]
 SetStatus = Literal["draft", "pending", "decided", "no_changes", "expired", "withdrawn"]
+# What a line would replace: nothing, a written value, a value still waiting for a decision, or
+# a value that has been rejected or replaced since, so that the line can't be written.
+OldValueStatus = Literal["none", "written", "pending", "out_of_date"]
 LineStatus = Literal["pending", "applied", "rejected", "stale", "expired", "withdrawn"]
 RefusalCode = Literal[
     "already_decided",
@@ -67,14 +71,14 @@ class ProposedLine(_Frozen):
     new_value: TermValue
     effective_from: dt.date | None = None
     source_section: Text
-    source_quote: Text
+    source_quote: Quote
     agent_reason: Text
 
 
 class ProposedFacility(_Frozen):
     facility_id: Id
     name: Text
-    source_quote: Text
+    source_quote: Quote
 
 
 # --- What the approver sees and sends back ----------------------------------------------
@@ -86,8 +90,9 @@ class ChangeLine(_Frozen):
     facility_name: str
     term_key: str
     term_label: str
-    old_value: TermValue | None  # None when this is the first value
-    old_value_status: LineStatus | None  # 'applied' when it is written, or None if there is none
+    new_facility_quote: str | None  # set when approving the line also adds its facility
+    old_value: TermValue | None
+    old_value_status: OldValueStatus
     new_value: TermValue
     effective_from: dt.date | None
     decided_effective_from: dt.date | None

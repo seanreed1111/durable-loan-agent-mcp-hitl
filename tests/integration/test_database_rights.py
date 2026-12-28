@@ -65,9 +65,46 @@ async def test_the_loan_book_role_cant_rewrite_a_term(desk: Desk) -> None:
         "DELETE FROM loanbook.term_versions",
         "TRUNCATE loanbook.term_versions CASCADE",
         "UPDATE loanbook.term_definitions SET label = 'x'",
+        "UPDATE loanbook.loans SET borrower = 'x'",
+        "INSERT INTO loanbook.loans VALUES ('x', 'x', 'x')",
         "DELETE FROM loanbook.proposed_changes",
     ):
         assert "permission denied" in await _error(desk, "loanbook_app", statement)
+
+
+async def test_even_an_allowed_update_cant_rewrite_a_written_term_or_its_quote(desk: Desk) -> None:
+    agreement, *_ = await desk.run_agent()
+    await desk.decide(agreement)
+    can_only_end = "can only be given an end date, once"
+    for valid in ("[2090-01-01,)", "[2024-02-01,2025-01-01)", "[2024-01-16,)", "empty"):
+        statement = f"UPDATE loanbook.term_versions SET valid = '{valid}'"
+        assert can_only_end in await _error(desk, "loanbook_app", statement)
+    close = "UPDATE loanbook.term_versions SET valid = '[2024-01-16,2025-01-01)'"
+    assert can_only_end in await _error(desk, "loanbook_app", close, close)
+
+    for change in ("source_quote = 'Forged words'", "status = 'rejected'"):
+        for where in ("status = 'applied'", "true"):
+            statement = f"UPDATE loanbook.proposed_changes SET {change} WHERE {where}"
+            assert "can not be edited" in await _error(desk, "loanbook_app", statement)
+
+
+async def test_a_submitted_proposal_is_frozen_in_the_database_too(desk: Desk) -> None:
+    await desk.run_agent()
+    for change in (
+        "source_quote = 'Forged words'",
+        "new_value = '{}'",
+        "effective_from = effective_from + 1",
+    ):
+        statement = f"UPDATE loanbook.proposed_changes SET {change}"
+        assert "can not be edited" in await _error(desk, "loanbook_app", statement)
+
+
+async def test_the_audit_function_ignores_the_callers_search_path(desk: Desk) -> None:
+    (function,) = await desk.rows(
+        "SELECT prosecdef, proconfig FROM pg_proc WHERE oid = 'audit.append'::regproc"
+    )
+    assert function["prosecdef"]
+    assert function["proconfig"] == ["search_path=pg_catalog"]
 
 
 async def test_app_roles_append_to_the_audit_log_only_through_its_function(desk: Desk) -> None:

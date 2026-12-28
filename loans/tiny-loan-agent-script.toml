@@ -71,7 +71,7 @@ term_key = "maturity_date"
 new_value = { kind = "maturity", date = 2029-06-30 }
 effective_from = 2026-06-01
 source_section = "1"
-source_quote = '"Maturity Date" means, for the Initial Term Loan, June 30, 2029.'
+source_quote = 'From June 1, 2026, "Maturity Date" means, for the Initial Term Loan, June 30, 2029.'
 agent_reason = "The amendment extends the maturity date again."
 
 [[filings.lines]]

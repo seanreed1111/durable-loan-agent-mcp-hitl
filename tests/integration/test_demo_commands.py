@@ -66,6 +66,9 @@ def test_the_whole_demo(seeded: Shell) -> None:
     assert code == 0
     assert "The name is typed, and nothing checks it yet." in shown
     assert "Done: 3 filings decided." in shown
+    assert "3 approved, 0 rejected. Minimum liquidity changes on 2026-08-15." in shown
+    new = shown.split("Maturity date, Incremental Term Loan")[1].split("Old value")[0]
+    assert "New facility  \N{LEFT DOUBLE QUOTATION MARK}the Lender will make a further" in new
 
     code, shown = seeded("loan terms --as-of 2026-12-28")
     assert code == 0
@@ -74,7 +77,9 @@ def test_the_whole_demo(seeded: Shell) -> None:
     assert "by Dana, " in maturity
     assert maturity.count(" EST") == 1
     assert "amendment-2, section 1" in maturity
-    assert '"Maturity Date" means, for the Initial Term Loan, June 30, 2029.' in maturity
+    quote = 'From June 1, 2026, "Maturity Date" means, for the Initial Term Loan, June 30, 2029.'
+    assert quote in " ".join(maturity.split())
+    assert "Nothing checks them until sign-in exists." in shown
 
     before = seeded("loan terms --as-of 2025-06-01")[1]
     assert "2025-03-14 to 2026-05-31" in before
@@ -93,13 +98,13 @@ def test_running_everything_twice_changes_nothing(seeded: Shell) -> None:
 
 
 def test_the_person_who_started_the_job_cant_review_it(seeded: Shell) -> None:
-    seeded("demo run --as Dana")
-    code, shown = seeded("demo review --as DANA", APPROVE_ALL)
+    seeded("demo run")
+    code, shown = seeded("demo review --as ALICE", APPROVE_ALL)
     assert code == 1
     assert "refused (self_approval)" in shown
     with (seeded.folder / ".env").open("a") as env_file:
         env_file.write("DESK_ALLOWS_SELF_APPROVAL=true\n")
-    assert seeded("demo review --as DANA", APPROVE_ALL)[0] == 0
+    assert seeded("demo review --as ALICE", APPROVE_ALL)[0] == 0
 
 
 def test_rejecting_a_line_and_what_builds_on_it(seeded: Shell) -> None:
@@ -110,7 +115,8 @@ def test_rejecting_a_line_and_what_builds_on_it(seeded: Shell) -> None:
     )
     assert code == 0
     assert "A rejection needs a reason." in shown
-    assert "(rejected, so this line can't be written either)" in shown
+    assert "so this line can't be written" in " ".join(shown.split())
+    assert "1 approved, 1 rejected." in shown
     assert "Not written: Maturity date." in shown
     assert "2027-01-16" in seeded("loan terms --as-of 2026-12-28")[1]
 
@@ -151,5 +157,6 @@ def test_what_is_missing_is_explained(shell: Shell) -> None:
         assert code == 1
         assert expected in shown
         assert "FAKEFAKEFAKE" not in shown
+    assert "loans is a folder" in shell("loan seed loans")[1]
     (shell.folder / "loans").unlink()
     assert "top folder of the repo" in shell("demo run")[1]

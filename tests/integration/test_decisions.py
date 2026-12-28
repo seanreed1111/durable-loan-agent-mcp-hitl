@@ -9,10 +9,17 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError, ProgrammingError
 
 from loan_desk.clock import SystemClock
-from loan_desk.loanbook.models import ChangeSet, LineDecision, RefusalCode, Refused
-from loan_desk.loanbook.service import PostgresLoanBook
+from loan_desk.loanbook.models import (
+    ChangeSet,
+    LineDecision,
+    ProposedLine,
+    RefusalCode,
+    Refused,
+)
+from loan_desk.loanbook.service import PostgresLoanBook, payload_sha256
+from loan_desk.loanbook.values import MaturityValue
 from tests.integration.conftest import Desk, decision_on
-from tests.support import ALICE, BOB, DANA, LOAN
+from tests.support import ALICE, BOB, DANA, LOAN, FixedClock
 
 pytestmark = pytest.mark.integration
 
@@ -120,6 +127,8 @@ async def test_you_cant_approve_your_own_proposal_unless_it_is_allowed(desk: Des
         await desk.loan_book.decide_change_set(ALICE, decision_on(agreement))
     assert refused.value.code == "self_approval"
     assert await desk.count("loanbook.term_versions") == 0
+    (event,) = await desk.rows("SELECT * FROM audit.events WHERE outcome = 'refused'")
+    assert event["job_id"] == desk.job_id
 
     relaxed = PostgresLoanBook(desk.app, desk.filings, SystemClock(), allows_self_approval=True)
     result = await relaxed.decide_change_set(ALICE, decision_on(agreement))
@@ -197,7 +206,7 @@ async def test_a_stale_line_doesnt_block_the_others(desk: Desk) -> None:
     await desk.decide(first, reject(first, 0), approve(first, 1))
     # Amendment 2 moves the maturity date that was just rejected. Its other lines are fine.
     (shown,) = await desk.loan_book.get_change_sets(LOAN, status="pending")
-    assert shown.lines[0].old_value_status == "rejected"
+    assert shown.lines[0].old_value_status == "out_of_date"
     result = await desk.decide(
         second, approve(second, 0), approve(second, 1), approve(second, 2, MET)
     )
@@ -211,6 +220,64 @@ async def test_a_stale_line_doesnt_block_the_others(desk: Desk) -> None:
     assert str(maturity.value) == "2027-01-16"
 
 
+async def _from_another_job(desk: Desk, filing: str, starts: dt.date) -> ChangeSet:
+    """A proposal to move the maturity date, from a job that hasn't seen the first one's."""
+    job_id = uuid4()
+    line = ProposedLine(
+        facility_id="initial",
+        term_key="maturity_date",
+        new_value=MaturityValue(date=dt.date(2031, 1, 1)),
+        effective_from=starts,
+        source_section="1",
+        source_quote="for the Initial Term Loan",
+        agent_reason="For the test.",
+    )
+    await desk.loan_book.propose_changes(ALICE, job_id, LOAN, filing, [line])
+    return await desk.loan_book.submit_change_set(ALICE, job_id, LOAN, filing)
+
+
+@pytest.mark.parametrize("has_first_value", [False, True])
+async def test_a_line_is_stale_once_another_job_has_changed_the_term(
+    desk: Desk, has_first_value: bool
+) -> None:
+    agreement, first, _ = await desk.run_agent()
+    if has_first_value:
+        await desk.decide(agreement)
+    # It starts later than everything else, so only what it builds on can stop it.
+    other = await _from_another_job(desk, "amendment-2", dt.date(2027, 1, 1))
+    assert other.lines[0].old_value_status == ("written" if has_first_value else "none")
+    await desk.decide(first if has_first_value else agreement)
+
+    shown = [s for s in await desk.loan_book.get_change_sets(LOAN) if s.job_id == other.job_id]
+    assert shown[0].lines[0].old_value_status == "out_of_date"
+    result = await desk.decide(other)
+    assert [line.status for line in result.lines] == ["stale"]
+
+
+async def test_the_hash_covers_the_value_the_quote_and_the_date(desk: Desk) -> None:
+    agreement, *_ = await desk.run_agent()
+    line = agreement.lines[0]
+    for change in (
+        {"new_value": MaturityValue(date=dt.date(2099, 1, 1))},
+        {"source_quote": "Something else entirely"},
+        {"effective_from": dt.date(2024, 1, 17)},
+    ):
+        other = agreement.model_copy(update={"lines": (line.model_copy(update=change),)})
+        same = agreement.model_copy(update={"lines": (line,)})
+        assert payload_sha256(other) != payload_sha256(same)
+    assert payload_sha256(agreement) == agreement.payload_sha256
+
+
+async def test_a_term_records_when_it_was_approved(desk: Desk) -> None:
+    agreement, *_ = await desk.run_agent()
+    moment = dt.datetime(2026, 12, 28, 3, 0, tzinfo=dt.UTC)
+    loan_book = PostgresLoanBook(desk.app, desk.filings, FixedClock(moment))
+    result = await loan_book.decide_change_set(DANA, decision_on(agreement))
+    assert result.decided_at == moment
+    terms = await loan_book.get_terms(LOAN, dt.date(2026, 12, 28))
+    assert {term.approved_at for term in terms} == {moment}
+
+
 async def test_a_proposal_with_a_stale_line_has_to_be_redone(desk: Desk) -> None:
     agreement, *_ = await desk.run_agent()
     async with desk.owner.begin() as conn:  # phase 8 marks lines stale before a decision
@@ -221,6 +288,17 @@ async def test_a_proposal_with_a_stale_line_has_to_be_redone(desk: Desk) -> None
     with pytest.raises(Refused) as refused:
         await desk.decide(agreement)
     assert refused.value.code == "needs_redo"
+
+
+async def test_the_approver_is_told_when_a_line_adds_a_facility(desk: Desk) -> None:
+    agreement, first, second = await desk.run_agent()
+    assert [line.new_facility_quote is not None for line in second.lines] == [False, True, False]
+    assert "further term loan" in str(second.lines[1].new_facility_quote)
+    for change_set in (agreement, first):
+        await desk.decide(change_set)
+    await desk.decide(second, approve(second, 0), approve(second, 1), approve(second, 2, MET))
+    decided = (await desk.loan_book.get_change_sets(LOAN))[2]
+    assert decided.lines[1].new_facility_quote is None  # it exists now
 
 
 async def test_a_new_facility_is_written_with_its_first_approved_line(desk: Desk) -> None:

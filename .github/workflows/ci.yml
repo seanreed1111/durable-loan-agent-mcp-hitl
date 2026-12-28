@@ -108,10 +108,10 @@ jobs:
       - name: The new maturity date has Dana's name and the quote
         run: |
           uv run desk loan terms --as-of 2026-12-28 | tee "$RUNNER_TEMP/terms.txt"
-          grep -A 5 'Maturity date, Initial Term Loan' "$RUNNER_TEMP/terms.txt" > "$RUNNER_TEMP/maturity.txt"
+          grep -A 6 'Maturity date, Initial Term Loan' "$RUNNER_TEMP/terms.txt" > "$RUNNER_TEMP/maturity.txt"
           grep -q '2029-06-30' "$RUNNER_TEMP/maturity.txt"
           grep -q 'by Dana' "$RUNNER_TEMP/maturity.txt"
-          grep -q 'June 30, 2029' "$RUNNER_TEMP/maturity.txt"
+          grep -q 'From June 1, 2026' "$RUNNER_TEMP/maturity.txt"
       - name: Postgres log on failure
         if: failure()
         run: docker compose logs --no-color postgres

@@ -58,8 +58,8 @@ def _field(name: str, value: object) -> str:
     return textwrap.fill(
         printable(value),
         width=WIDTH,
-        initial_indent=f"    {name:<12}",
-        subsequent_indent=" " * 16,
+        initial_indent=f"    {name:<14}",
+        subsequent_indent=" " * 18,
         break_long_words=False,
         break_on_hyphens=False,
     )
@@ -120,7 +120,9 @@ async def review(
             )
         _show_proposal(change_set, len(pending), say)
         answers = tuple(_ask_about(line, ask, say) for line in change_set.lines)
-        if not _is_yes(ask, f"Record this decision as {approver.name}? [y/n] "):
+        say("")
+        say(_summary(change_set, answers))
+        if not _is_yes(ask, f"Record this as {approver.name}? It can't be undone. [y/n] "):
             say("Not recorded. Here it is again.")
             continue
         assert change_set.payload_sha256 is not None  # every pending set has one
@@ -136,7 +138,7 @@ async def review(
         except Refused as refused:
             if refused.code != "out_of_order":
                 raise
-            say(f"Refused: {refused} Decide this filing again.")
+            say(f"Refused: {printable(refused)} Decide this filing again.")
             continue
         decided += 1
         _show_result(change_set, result, say)
@@ -155,15 +157,13 @@ def _show_proposal(change_set: ChangeSet, waiting: int, say: Say) -> None:
         f"proposed by the agent for {printable(change_set.proposed_by_name)} "
         f"({_count(waiting, 'filing')} waiting) =="
     )
-    for facility in change_set.facilities:
-        say("")
-        say(f"  New facility: {printable(facility.name)}")
-        say(_field("Quote", _quoted(facility.source_quote)))
 
 
 def _ask_about(line: ChangeLine, ask: Ask, say: Say) -> LineDecision:
     say("")
     say(f"  {printable(line.term_label)}, {printable(line.facility_name)}")
+    if line.new_facility_quote is not None:
+        say(_field("New facility", _quoted(line.new_facility_quote)))
     say(_field("Old value", _old_value(line)))
     say(_field("New value", line.new_value))
     say(_field("Effective", line.effective_from or "only once its conditions are met"))
@@ -181,13 +181,12 @@ def _ask_about(line: ChangeLine, ask: Ask, say: Say) -> LineDecision:
 
 
 def _old_value(line: ChangeLine) -> str:
-    if line.old_value is None:
-        return "none yet"
-    if line.old_value_status == "applied":
-        return str(line.old_value)
-    if line.old_value_status == "pending":
-        return f"{line.old_value} (still waiting for a decision)"
-    return f"{line.old_value} ({line.old_value_status}, so this line can't be written either)"
+    old = "none yet" if line.old_value is None else str(line.old_value)
+    note = {
+        "pending": " (still waiting for a decision)",
+        "out_of_date": " when proposed. That has changed since, so this line can't be written",
+    }
+    return old + note.get(line.old_value_status, "")
 
 
 def _choose(ask: Ask, question: str, choices: tuple[str, ...]) -> str:
@@ -210,6 +209,16 @@ def _ask_date(ask: Ask, say: Say) -> dt.date:
             return dt.date.fromisoformat(answer)
         except ValueError:
             say("  Write the date like 2026-08-15.")
+
+
+def _summary(change_set: ChangeSet, answers: tuple[LineDecision, ...]) -> str:
+    approved = sum(answer.is_approved for answer in answers)
+    dates = "".join(
+        f" {printable(line.term_label)} changes on {answer.effective_from}."
+        for line, answer in zip(change_set.lines, answers, strict=True)
+        if answer.effective_from is not None
+    )
+    return f"{approved} approved, {len(answers) - approved} rejected.{dates}"
 
 
 def _show_result(change_set: ChangeSet, result: DecisionResult, say: Say) -> None:

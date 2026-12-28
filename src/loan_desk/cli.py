@@ -64,12 +64,12 @@ async def loan_terms(settings: Settings, args: argparse.Namespace) -> None:
             await demo.show_terms(loan_book, loan, args.as_of, print)
 
 
-async def demo_run(settings: Settings, args: argparse.Namespace) -> None:
+async def demo_run(settings: Settings, _: argparse.Namespace) -> None:
     loan_file = read_loan_file(TINY_LOAN)
     filings = HtmlFileFilings(loan_file)
     async with _open_loan_book(settings, filings) as loan_book:
         agent = ScriptedAgent(read_script(TINY_LOAN_SCRIPT), filings, loan_book)
-        await demo.run_agent(agent, demo.typed_actor(args.name), loan_file.loan.loan_id, print)
+        await demo.run_agent(agent, demo.typed_actor("Alice"), loan_file.loan.loan_id, print)
 
 
 async def demo_review(settings: Settings, args: argparse.Namespace) -> None:
@@ -127,15 +127,7 @@ def build_parser() -> argparse.ArgumentParser:
     tiny = groups.add_parser("demo", help="one invented loan, end to end").add_subparsers(
         required=True, metavar="..."
     )
-    command = tiny.add_parser("run", help="the scripted agent proposes changes; free")
-    command.add_argument(
-        "--as",
-        dest="name",
-        type=_name,
-        default="Alice",
-        metavar="NAME",
-        help="who starts the job (default: Alice)",
-    )
+    command = tiny.add_parser("run", help="Alice has the scripted agent propose changes; free")
     command.set_defaults(run=demo_run)
     command = tiny.add_parser("review", help="approve or reject what the agent proposed")
     command.add_argument(
@@ -144,7 +136,7 @@ def build_parser() -> argparse.ArgumentParser:
         type=_name,
         required=True,
         metavar="NAME",
-        help="who decides; not the person who started the job",
+        help="who decides; not Alice, who started the job",
     )
     command.set_defaults(run=demo_review)
     return parser
@@ -173,11 +165,13 @@ def _run(command: Command, settings: Settings, args: argparse.Namespace) -> int:
     except (EOFError, KeyboardInterrupt):
         problem = "stopped before the end. What you recorded is kept, and the rest still waits."
     except Refused as refused:
-        problem = f"refused ({refused.code}): {refused}"
+        problem = f"refused ({refused.code}): {demo.printable(refused)}"
     except (MissingPassword, SeedConflict) as error:
         problem = str(error)
     except FileNotFoundError as error:
         problem = f"can't find {error.filename}. Run desk from the top folder of the repo."
+    except IsADirectoryError as error:
+        problem = f"{error.filename} is a folder, not a file."
     except (tomllib.TOMLDecodeError, ValidationError) as error:
         problem = f"a loan file has a mistake in it: {error}"
     except OperationalError:
