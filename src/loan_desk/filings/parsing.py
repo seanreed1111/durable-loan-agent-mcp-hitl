@@ -2,15 +2,14 @@
 
 Adapted from github.com/seanreed1111/credit-agreement-rag (MIT) at
 0df65b905477fabc803207b38eea8bbde0b7d0e0, src/credit_agreement_rag/parsing.py. Changed: words are
-marked as deleted or inserted, cells aren't split inside a word, a table used for layout is read
-paragraph by paragraph, and the HTML is read with html5lib. lxml closes an ``<s>`` as soon as a
-paragraph opens inside it, which would turn a deleted paragraph into current text. html5lib
-follows the rules that browsers follow.
+marked as deleted or inserted, cells aren't split inside a word, a cell with several paragraphs
+is read paragraph by paragraph, and the HTML is read with html5lib. lxml closes an ``<s>`` as
+soon as a paragraph opens inside it, which would turn a deleted paragraph into current text.
+html5lib follows the rules that browsers follow.
 """
 
 import re
 from collections import Counter
-from collections.abc import Iterable
 from typing import Literal
 
 from bs4 import BeautifulSoup, NavigableString, Tag
@@ -46,11 +45,13 @@ _BLOCK_TAGS = frozenset(
     table caption thead tbody tfoot tr td th
     """.split()  # noqa: SIM905
 )
-# A class can strike text out or hide it from a style sheet. This parser reads inline styles only,
-# so it refuses such a file instead of taking deleted words for current ones.
-_CLASS_THAT_MATTERS = re.compile(
-    r"line-through|display\s*:\s*none|visibility\s*:\s*(hidden|collapse)", re.IGNORECASE
+# A style sheet can strike text out or hide it by class. This parser reads inline styles only, so
+# it refuses such a file, or one whose style sheet is elsewhere, instead of taking deleted words
+# for current ones.
+_RULE_THAT_MATTERS = re.compile(
+    r"line-through|display\s*:\s*none|visibility\s*:\s*(hidden|collapse)|@import", re.IGNORECASE
 )
+_RULE_BODY = re.compile(r"\{([^{}]*)\}")
 _SAMPLE_LENGTH = 60
 CELL_BORDER = " | "
 
@@ -89,6 +90,8 @@ class ParsedFiling(BaseModel):
 
     blocks: tuple[Block, ...]
     unknown_styles: tuple[UnknownStyle, ...]  # most frequent first
+    unknown_sheet_styles: tuple[str, ...]  # set by a style sheet, so for text that isn't known
+    hidden_elements: int  # left out, because a browser doesn't show them
 
 
 def parse_filing(html: bytes) -> ParsedFiling:
@@ -96,12 +99,31 @@ def parse_filing(html: bytes) -> ParsedFiling:
         soup = BeautifulSoup(html.decode("utf-8-sig"), "html5lib")
     except UnicodeDecodeError:
         soup = BeautifulSoup(html, "html5lib")  # the declared encoding, or Windows-1252
-    if any(_CLASS_THAT_MATTERS.search(str(sheet)) for sheet in soup.find_all("style")):
-        raise UnreadableFiling("its style sheet strikes out or hides text, not only inline styles")
+    sheets = [str(sheet) for sheet in soup.find_all("style")]
+    if soup.find("link", rel="stylesheet") or any(map(_RULE_THAT_MATTERS.search, sheets)):
+        raise UnreadableFiling(
+            "it has a style sheet that strikes out or hides text, or that is in another file, and "
+            "only inline styles are read"
+        )
     reader = _Reader()
     if soup.body is not None:
-        reader.read(soup.body, "plain", "paragraph")
-    return ParsedFiling(blocks=tuple(reader.blocks), unknown_styles=reader.unknown_styles())
+        try:
+            reader.read(soup.body, "plain", "paragraph")
+        except RecursionError:
+            raise UnreadableFiling("its tags are nested too deeply") from None
+    rules = [read_style(body) for sheet in sheets for body in _RULE_BODY.findall(sheet)]
+    return ParsedFiling(
+        blocks=tuple(reader.blocks),
+        unknown_styles=reader.unknown_styles(),
+        unknown_sheet_styles=tuple(sorted({u for rule in rules for u in unknown_styles("", rule)})),
+        hidden_elements=reader.hidden_elements,
+    )
+
+
+def _holds_a_block(element: Tag) -> bool:
+    return element.name in _BLOCK_TAGS or any(
+        isinstance(inner, Tag) and inner.name in _BLOCK_TAGS for inner in element.descendants
+    )
 
 
 class _Reader:
@@ -109,6 +131,7 @@ class _Reader:
 
     def __init__(self) -> None:
         self.blocks: list[Block] = []
+        self.hidden_elements = 0
         self._styles: Counter[tuple[str, Mark]] = Counter()
         self._samples: dict[tuple[str, Mark], str] = {}
 
@@ -117,15 +140,13 @@ class _Reader:
         mark = self._enter(element, around)
         if mark is None:
             return
-        if element.name == "tr" and element.find("table") is None:
-            self._add("table_row", self._row(element, mark))
+        if element.name == "tr":
+            self._read_row(element, mark)
             return
         kind = _KINDS.get(element.name, kind)
-        loose: list[Run] = []  # text that isn't in a block of its own
+        loose: list[tuple[Mark, str]] = []  # text that isn't in a block of its own
         for child in element.children:
-            if isinstance(child, Tag) and (
-                child.name in _BLOCK_TAGS or child.find(_BLOCK_TAGS) is not None
-            ):
+            if isinstance(child, Tag) and _holds_a_block(child):
                 self._add(kind, even_out(loose))
                 loose = []
                 self.read(child, mark, kind)
@@ -159,8 +180,11 @@ class _Reader:
         """The mark for the element's text, or None if nobody can see it. Notes its styles."""
         style = read_style(str(element.get("style") or ""))
         if element.name == "font" and element.get("color"):
-            style = read_style(f"color: {element['color']}") | style
-        if element.name in _DROPPED or element.has_attr("hidden") or is_hidden(style):
+            style = read_style(f"color: {element['color']}; {element.get('style') or ''}")
+        if element.name in _DROPPED:
+            return None
+        if element.has_attr("hidden") or is_hidden(style):
+            self.hidden_elements += 1
             return None
         mark = mark_of(element.name, style, around)
         for name in unknown_styles(element.name, style):
@@ -171,41 +195,50 @@ class _Reader:
                     self._samples[name, mark] = sample
         return mark
 
-    def _words(self, node: object, around: Mark) -> list[Run]:
-        """All the text in a node, in one piece. Blocks inside it are set apart by a space."""
+    def _words(self, node: object, around: Mark) -> list[tuple[Mark, str]]:
+        """The text of a node that has no blocks in it."""
         if type(node) is NavigableString:  # not a comment, which is a subclass
-            return [Run(mark=around, text=drop_invisible(node))]
+            return [(around, drop_invisible(node))]
         if not isinstance(node, Tag):
             return []
         if node.name == "br":
-            return [Run(mark=around, text=LINE_BREAK)]
+            return [(around, LINE_BREAK)]
         mark = self._enter(node, around)
         if mark is None:
             return []
-        words = [run for child in node.children for run in self._words(child, mark)]
-        if node.name in _BLOCK_TAGS:
-            space = Run(mark=mark, text=" ")
-            return [space, *words, space]
-        return words
+        return [piece for child in node.children for piece in self._words(child, mark)]
 
-    def _row(self, row: Tag, mark: Mark) -> tuple[Run, ...]:
-        """One table row as "cell | cell". Empty cells are left out."""
-        cells = [
-            even_out(
-                run.model_copy(update={"text": run.text.replace(LINE_BREAK, " ")})
-                for run in self._words(cell, mark)
-            )
-            for cell in row.find_all(["td", "th"], recursive=False)
-        ]
-        return join_runs(_between_borders([cell for cell in cells if cell]))
+    def _read_row(self, row: Tag, mark: Mark) -> None:
+        """Add a table row as "cell | cell", without its empty cells.
+
+        Tables are used for layout too: a number in one cell, several paragraphs in the next. After
+        a cell with more than one block, its other blocks follow on their own.
+        """
+        before, self.blocks = self.blocks, []
+        cells: list[tuple[Run, ...]] = []
+        for child in row.children:  # mostly cells, but broken HTML can have anything here
+            if isinstance(child, Tag):
+                self.read(child, mark, "paragraph")
+            else:
+                self._add("paragraph", even_out(self._words(child, mark)))
+            blocks, self.blocks = self.blocks, []
+            if blocks:
+                cells.append(blocks[0].runs)
+            if len(blocks) > 1:
+                before += [Block(kind="table_row", runs=_joined(cells)), *blocks[1:]]
+                cells = []
+        self.blocks = before
+        self._add("table_row", _joined(cells))
 
 
-def _between_borders(cells: list[tuple[Run, ...]]) -> Iterable[Run]:
+def _joined(cells: list[tuple[Run, ...]]) -> tuple[Run, ...]:
     """A border goes with the cell after it, so a deleted cell takes one border along."""
+    pieces: list[tuple[Mark, str]] = []
     has_current_text = False
     for number, cell in enumerate(cells):
         stays = bool(current_text(cell))
         if number:
-            yield Run(mark="plain" if has_current_text and stays else "deleted", text=CELL_BORDER)
+            pieces.append(("plain" if has_current_text and stays else "deleted", CELL_BORDER))
         has_current_text = has_current_text or stays
-        yield from cell
+        pieces += [(run.mark, run.text) for run in cell]
+    return join_runs(pieces)

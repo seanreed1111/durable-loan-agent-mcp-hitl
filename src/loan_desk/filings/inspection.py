@@ -25,7 +25,7 @@ def find_files(paths: Iterable[Path]) -> list[Path]:
     return files
 
 
-def inspect_files(files: Iterable[Path], say: Say) -> bool:
+def inspect_files(files: Iterable[Path], say: Say, *, lists_sections: bool = False) -> bool:
     """True if every file could be read."""
     all_read = True
     for file in files:
@@ -36,22 +36,36 @@ def inspect_files(files: Iterable[Path], say: Say) -> bool:
             say(f"  Can't be read: {error}.")
             all_read = False
         else:
-            _show(filing, say)
+            _show(filing, say, lists_sections)
         say("")
     return all_read
 
 
-def _show(filing: ParsedFiling, say: Say) -> None:
+def _show(filing: ParsedFiling, say: Say, lists_sections: bool) -> None:
     runs = [run for block in filing.blocks for run in block.runs]
     marks = [run.mark for run in runs]
-    say(f"  Sections {len(outline(filing.blocks))}, blocks {len(filing.blocks)}")
-    say(f"  Deleted passages {marks.count('deleted')}, inserted {marks.count('inserted')}")
-    if not filing.unknown_styles:
+    deleted = sum(len(run.text) for run in runs if run.mark == "deleted")
+    share = deleted / max(1, sum(len(run.text) for run in runs))
+    sections = outline(filing.blocks)
+    say(f"  Sections {len(sections)}, blocks {len(filing.blocks)}")
+    say(
+        f"  Deleted passages {marks.count('deleted')} ({share:.0%} of the text), "
+        f"inserted {marks.count('inserted')}, hidden elements left out {filing.hidden_elements}"
+    )
+    if lists_sections:
+        say("  Section ids and headings:")
+        for section in sections:
+            say(f"    {section.section_id:<22}  {printable(section.heading)}")
+    if filing.unknown_styles:
+        say("  Inline styles the parser doesn't know, and how it marked the text that has them:")
+        for style in filing.unknown_styles:
+            say(f"    {_line(style)}")
+    else:
         say("  Every inline style is one the parser knows.")
-        return
-    say("  Inline styles the parser doesn't know, and how it marked the text that has them:")
-    for style in filing.unknown_styles:
-        say(f"    {_line(style)}")
+    if filing.unknown_sheet_styles:
+        say("  Styles it doesn't know in a style sheet, which it doesn't apply:")
+        for sheet_style in filing.unknown_sheet_styles:
+            say(f"    {printable(sheet_style)[:80]}")
 
 
 def _line(style: UnknownStyle) -> str:

@@ -13,6 +13,7 @@ from loan_desk.filings.redlines import (
     current_text,
     even_out,
     full_text,
+    mark_of,
     read_style,
     unknown_styles,
 )
@@ -64,7 +65,7 @@ def test_current_plus_deleted_text_rebuilds_the_whole_paragraph(
 
 
 def _runs(*pieces: tuple[Mark, str]) -> tuple[Run, ...]:
-    return even_out(Run(mark=mark, text=text) for mark, text in pieces)
+    return even_out(pieces)
 
 
 def test_leaving_deleted_words_out_doesnt_glue_the_others_together() -> None:
@@ -74,10 +75,41 @@ def test_leaving_deleted_words_out_doesnt_glue_the_others_together() -> None:
     assert current_text(_runs(("plain", "a "), ("deleted", "b"), ("plain", " c"))) == "a c"
 
 
-def test_the_last_declaration_wins() -> None:
-    assert read_style("Color: RED; color : rgb(0, 0, 0) !important; broken; /* a: b */") == {
+def test_a_line_break_survives_in_the_part_that_stays() -> None:
+    runs = _runs(("plain", "a"), ("deleted", " b\x00"), ("plain", " \x00 c"))
+    assert full_text(runs) == "a b\nc"
+    assert current_text(runs) == "a\nc"
+    assert current_text(_runs(("plain", "a \x00"), ("deleted", "b"), ("plain", " c"))) == "a\nc"
+
+
+def test_the_last_declaration_wins_unless_an_earlier_one_is_important() -> None:
+    assert read_style("Color: RED; color : rgb(0, 0, 0); broken; /* a: b */").values == {
         "color": "rgb(0,0,0)"
     }
+    assert read_style("color:red !important; color:black").values == {"color": "red"}
+
+
+@pytest.mark.parametrize(
+    ("style", "mark"),
+    [
+        ("text-decoration:line-through !important; text-decoration:none", "deleted"),
+        ("text-decoration:line-through; text-decoration:strikethru", "deleted"),
+        ("text-decoration:line-through; text-decoration-line:inherit", "deleted"),
+        ("text-decoration:line-through; text-decoration:none", "plain"),
+        ("text-decoration-line:line-through; text-decoration:underline", "plain"),
+        ("text-decoration-style:double; text-decoration-line:underline", "inserted"),
+        ("text-decoration:underline double; text-decoration:underline", "plain"),
+    ],
+)
+def test_conflicting_decorations_end_as_a_browser_would_show_them(style: str, mark: Mark) -> None:
+    assert mark_of("span", read_style(style), "plain") == mark
+
+
+def test_a_mark_is_passed_on_to_what_is_inside() -> None:
+    nothing = read_style("")
+    assert mark_of("b", nothing, "inserted") == "inserted"
+    assert mark_of("s", nothing, "inserted") == "deleted"
+    assert mark_of("ins", nothing, "deleted") == "deleted"
 
 
 @pytest.mark.parametrize(
@@ -93,6 +125,11 @@ def test_the_last_declaration_wins() -> None:
         ("span", "color:#FF0000", ["color: #ff0000"]),
         ("span", "background:yellow", ["background: yellow"]),
         ("span", "font-size:0pt", ["font-size: 0pt"]),
+        ("span", "font:0/0 a", ["font: 0/0 a"]),
+        ("p", "font:10pt/12pt Arial; text-indent:-36pt", []),
+        ("p", "text-indent:-9999px", ["text-indent: -9999px"]),
+        ("span", "text-decoration:strikethrough", ["text-decoration: strikethrough"]),
+        ("s", "text-decoration:none", ["<s> without its line"]),
         ("span", "position:absolute; left:-999px", ["position: absolute", "left: -999px"]),
     ],
 )

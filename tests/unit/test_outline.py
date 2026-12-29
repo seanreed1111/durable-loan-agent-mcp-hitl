@@ -33,8 +33,8 @@ def _sections(html: str) -> tuple[FilingSection, ...]:
         ("7.12 | Fiscal Year", "7.12", "7.12 Fiscal Year"),
         ("6.5 [Reserved]", "6.5", "6.5 [Reserved]"),
         ("Recital A", "recital-a", "Recital A"),
-        ("Exhibit A-1 Form of Note", "exhibit-a-1", "Exhibit A-1 Form of Note"),
-        ("SCHEDULE 1.1 Commitments", "schedule-1.1", "SCHEDULE 1.1 Commitments"),
+        ("1. Amendments to Credit Agreement", "1", "1. Amendments to Credit Agreement"),
+        ("Section 2.01 — Term Loans. The", "2.01", "Section 2.01 — Term Loans"),
     ],
 )
 def test_a_numbered_line_starts_a_section(line: str, section_id: str, heading: str) -> None:
@@ -77,6 +77,19 @@ def test_a_deleted_heading_stays_in_the_section_before_it() -> None:
     assert second.section_id == "7.2"
 
 
+@pytest.mark.parametrize(
+    ("line", "section_id"),
+    [
+        ("Exhibit A-1 Form of Note", "exhibit-a-1"),
+        ("SCHEDULE 1.1 Commitments", "schedule-1.1"),
+        ("Annex II", "annex-ii"),
+    ],
+)
+def test_an_attachment_starts_a_section_after_the_numbered_ones(line: str, section_id: str) -> None:
+    assert _outline("1.1 Terms", line, "Body.")[1] == (section_id, line)
+    assert _ids(line, "1.1 Terms") == ["preamble", "1.1"]
+
+
 def test_an_exhibit_with_its_own_numbers_doesnt_clash() -> None:
     assert _ids(
         "Section 1. Amendments", "Exhibit A Credit Agreement", "Text.", "ARTICLE I", "1.1 Terms",
@@ -91,13 +104,31 @@ def test_a_number_used_twice_gets_a_count() -> None:
     ]  # fmt: skip
 
 
-def test_tables_of_contents_and_lists_of_exhibits_start_no_sections() -> None:
-    assert _ids(
-        "ARTICLE I | DEFINITIONS | 1", "1.1 Accounting Terms.....1", "1.2 | General Terms | 23",
-        "Exhibit A Form of Note", "Exhibit B Form of Notice", "Schedule 1.1 Commitments",
-        "ARTICLE I DEFINITIONS", "1.1 Accounting Terms",
-    ) == ["preamble", "article-i", "1.1"]  # fmt: skip
-    assert _ids("2.1 Payments to Tranche 1", "Body.") == ["2.1"]
+@pytest.mark.parametrize(
+    "contents",
+    [
+        ("ARTICLE I | DEFINITIONS | 1", "1.1 Accounting Terms.....1", "Exhibit A Form of Note"),
+        ("ARTICLE I DEFINITIONS", "1.1 Accounting Terms", "2.1 Loans", "2.9 Dropped since"),
+    ],
+)
+def test_a_table_of_contents_starts_no_sections(contents: tuple[str, ...]) -> None:
+    agreement = ("ARTICLE I DEFINITIONS", "1.1 Accounting Terms", "Body.", "2.1 Loans", "Body.")
+    expected = ["preamble", "article-i", "1.1", "2.1"]
+    assert _ids("CREDIT AGREEMENT", *contents, *agreement) == expected
+    assert _ids("CREDIT AGREEMENT", *contents, "EXHIBITS", "Exhibit A Note", *agreement) == expected
+
+
+def test_real_headings_in_a_row_all_start_sections() -> None:
+    assert _ids("2.1 Payments to Tranche 1", "2.2 Payments to Tranche 2", "2.3 [Reserved]") == [
+        "2.1", "2.2", "2.3",
+    ]  # fmt: skip
+    long = "The Borrower represents that this sentence is far too long to be the name of a section."
+    amendment = [f"1.{n} {long}" for n in (1, 2, 3)]
+    assert _ids(*amendment, "Exhibit A Agreement", "1.1 Terms", "Body.")[:3] == [
+        "1.1",
+        "1.2",
+        "1.3",
+    ]
 
 
 def test_a_long_heading_is_cut_at_a_word() -> None:

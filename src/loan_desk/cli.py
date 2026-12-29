@@ -61,7 +61,7 @@ async def filings_inspect(_: Settings, args: argparse.Namespace) -> None:
     files = find_files(args.path)
     if not files:
         raise UnreadableFiling("there are no .htm or .html files there.")
-    if not inspect_files(files, print):
+    if not inspect_files(files, print, lists_sections=args.sections):
         raise UnreadableFiling("some files can't be read. The list above says why.")
 
 
@@ -166,6 +166,7 @@ def build_parser() -> argparse.ArgumentParser:
     command.add_argument(
         "path", type=Path, nargs="+", metavar="PATH", help="an HTML file, or a folder of them"
     )
+    command.add_argument("--sections", action="store_true", help="also list the section ids")
     command.set_defaults(run=filings_inspect)
 
     tiny = groups.add_parser("demo", help="one invented loan, end to end").add_subparsers(
@@ -218,7 +219,11 @@ def _run(command: Command, settings: Settings, args: argparse.Namespace) -> int:
         problem = f"{error.filename} is a folder, not a file."
     except (tomllib.TOMLDecodeError, ValidationError) as error:
         problem = f"a loan file has a mistake in it: {error}"
-    except OperationalError:
+    except OperationalError as error:
+        # No code: the server wasn't reached. 28 is a wrong password, 3D no such database, 57 a
+        # server that is starting or stopping. Anything else isn't about signing in.
+        if (getattr(error.orig, "sqlstate", None) or "08")[:2] not in {"08", "28", "3D", "57"}:
+            raise
         problem = (
             f"can't sign in to Postgres at {settings.db_host}:{settings.db_port}. "
             "Start it and set it up with: docker compose run --build --rm migrate"

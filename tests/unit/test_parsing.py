@@ -1,6 +1,9 @@
 """HTML to blocks. The two files in fixtures/parser are the parser's samples."""
 
 import pytest
+from bs4 import BeautifulSoup
+from hypothesis import given
+from hypothesis import strategies as st
 
 from loan_desk.filings.parsing import Block, UnreadableFiling, parse_filing
 from tests.support import ROOT
@@ -77,12 +80,24 @@ def test_a_deleted_cell_takes_its_border_along() -> None:
     assert block.full_text == "Margin | 8.75% | 7.00%"
 
 
-def test_a_cell_isnt_split_inside_a_word_but_is_between_paragraphs() -> None:
-    cell = "<table><tr><td>LI<b>BOR</b><p>and</p><p>SOFR</p></td></tr></table>"
-    assert _current(cell) == ["LIBOR and SOFR"]
+def test_a_cell_isnt_split_inside_a_word() -> None:
+    assert _current("<table><tr><td>LI<b>BOR</b></td><td>x</td></tr></table>") == ["LIBOR | x"]
 
 
-def test_a_table_used_for_layout_is_read_paragraph_by_paragraph() -> None:
+def test_a_cell_with_several_paragraphs_is_read_paragraph_by_paragraph() -> None:
+    blocks = parse_filing(
+        b"<table><tr><td>2.1</td><td><p>Term Loans.</p><p>(a) One</p><li>(b) Two</li></td>"
+        b"<td>last</td></tr></table>"
+    ).blocks
+    assert [(block.kind, block.current_text) for block in blocks] == [
+        ("table_row", "2.1 | Term Loans."),
+        ("paragraph", "(a) One"),
+        ("list_item", "(b) Two"),
+        ("table_row", "last"),
+    ]
+
+
+def test_a_table_inside_a_cell_keeps_its_place() -> None:
     inner = "<table><tr><td>a</td><td>b</td></tr></table>"
     assert _current(f"<table><tr><td><p>one</p>{inner}<p>two</p></td></tr></table>") == [
         "one",
@@ -98,13 +113,22 @@ def test_old_windows_quotes_and_invisible_characters() -> None:
 @pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig", "windows-1252"])
 def test_the_encoding_doesnt_have_to_be_declared(encoding: str) -> None:
     (block,) = parse_filing("<p>“Café”</p>".encode(encoding)).blocks
-    assert block.current_text == "“Café”"
+    assert block.full_text == "“Café”"
 
 
-@pytest.mark.parametrize("rule", ["text-decoration:line-through", "display : none"])
-def test_a_style_sheet_that_could_hide_a_deletion_is_refused(rule: str) -> None:
+@pytest.mark.parametrize(
+    "sheet",
+    [
+        "<style>.x{text-decoration:line-through}</style>",
+        "<style>.x{display : none}</style>",
+        "<style>.x{visibility:hidden}</style>",
+        "<style>@import url(other.css);</style>",
+        '<link rel="stylesheet" href="other.css">',
+    ],
+)
+def test_a_style_sheet_that_could_hide_a_deletion_is_refused(sheet: str) -> None:
     with pytest.raises(UnreadableFiling, match="style sheet"):
-        parse_filing(f"<style>.x{{{rule}}}</style><p class=x>old</p>".encode())
+        parse_filing(f"{sheet}<p class=x>old</p>".encode())
 
 
 def test_unknown_styles_are_counted_by_how_their_text_was_marked() -> None:
@@ -117,6 +141,47 @@ def test_unknown_styles_are_counted_by_how_their_text_was_marked() -> None:
     assert (first.style, first.counts) == ("color: red", {"plain": 3, "deleted": 1})
     assert first.sample == "maybe old"
     assert (second.style, second.counts, second.sample) == ("<u>", {"plain": 1}, "title")
+
+
+def test_paragraphs_inside_an_inline_tag_stay_apart() -> None:
+    assert _current('<font size="2">a<p>b</p><h3>c</h3></font>') == ["a", "b", "c"]
+    assert parse_filing(b"<h3>c</h3>").blocks[0].kind == "heading"
+
+
+def test_hidden_elements_and_sheet_styles_are_reported() -> None:
+    filing = parse_filing(
+        b"<style>.r{color:red;margin:0} .b{color:black}</style><p hidden>x<s hidden>y</s></p>"
+        b"<p style='visibility:hidden'>z</p><p class=r>text</p>"
+    )
+    assert filing.hidden_elements == 2
+    assert filing.unknown_sheet_styles == ("color: red",)
+
+
+@pytest.mark.parametrize("tag", ["div", "page"])
+def test_tags_nested_too_deeply_are_refused(tag: str) -> None:
+    with pytest.raises(UnreadableFiling, match="nested too deeply"):
+        parse_filing((f"<{tag}>" * 3000 + "text").encode())
+
+
+TAGS = "p div s ins li ul table tr td th b font h2 br center".split()  # noqa: SIM905
+
+
+@given(
+    st.lists(
+        st.one_of(
+            st.sampled_from([f"<{tag}>" for tag in TAGS] + [f"</{tag}>" for tag in TAGS]),
+            st.text("abc ", min_size=1, max_size=4),
+        ),
+        max_size=25,
+    )
+)
+def test_no_word_is_lost_or_read_twice_however_broken_the_html(pieces: list[str]) -> None:
+    html = "".join(pieces)
+    body = BeautifulSoup(html, "html5lib").body
+    assert body is not None
+    read = "".join(block.full_text for block in parse_filing(html.encode()).blocks)
+    letters = str.maketrans("", "", " \n|")
+    assert read.translate(letters) == body.get_text().translate(letters)
 
 
 def test_an_empty_file_has_no_blocks() -> None:

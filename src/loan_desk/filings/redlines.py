@@ -12,6 +12,9 @@ either way.
 
 import re
 from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
+from itertools import groupby
+from operator import itemgetter
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict
@@ -26,7 +29,7 @@ DELETED_TAGS = frozenset({"s", "strike", "del"})
 # colour alone, and neither is anything that could move text out of sight.
 _LAYOUT = re.compile(
     r"""
-    (font|font-(family|size|style|weight|variant|stretch|kerning)|line-height|letter-spacing
+    (font-(family|style|weight|variant|stretch|kerning)|line-height|letter-spacing
     |word-spacing|white-space|text-(align|align-last|indent|transform|justify)|vertical-align
     |(margin|padding)(-(top|right|bottom|left))?|border(-.+)?|table-layout|empty-cells
     |(min-|max-)?(width|height)|box-sizing|float|clear|list-style(-.+)?
@@ -38,7 +41,10 @@ _VISIBLE_DISPLAY = re.compile(r"block|inline(-block)?|list-item|(inline-)?table(
 _BLACK = re.compile(r"black|windowtext|inherit|#0{3}|#0{6}|rgb\(0,0,0\)")
 _NO_BACKGROUND = re.compile(r"none|transparent|inherit|white|#f{3}|#f{6}|rgb\(255,255,255\)")
 _ZERO = re.compile(r"0*(\.0*)?(px|pt|em|rem|%|in|cm|mm)?")
-_DECORATIONS = ("text-decoration", "text-decoration-line", "text-decoration-style")
+_FAR_OFF = re.compile(r"-\d{3,}")  # text-indent:-9999px moves text out of sight
+_NO_SIZE = re.compile(r"(^|.*\s)0[a-z%]*(/.*|\s.*)")  # font:0/0 a
+_LINES = frozenset({"underline", "overline", "line-through", "blink"})
+_SAME_AS_AROUND = frozenset({"inherit", "initial", "unset", "revert"})
 
 _BLANK = re.compile(r"[\s\x00]")
 _TOKENS = re.compile(r"[\s\x00]+|[^\s\x00]+")
@@ -57,92 +63,132 @@ class Run(BaseModel):
 # --- Styles -----------------------------------------------------------------------------
 
 
-def read_style(style: str) -> dict[str, str]:
-    """The declarations of a style attribute, lower case. The last one for a property wins."""
-    declarations: dict[str, str] = {}
-    for declaration in re.sub(r"/\*.*?\*/", "", style, flags=re.DOTALL).split(";"):
+@dataclass(frozen=True)
+class Style:
+    """An element's own inline style, as a browser would settle it."""
+
+    values: Mapping[str, str]  # by property, without the text decorations
+    lines: frozenset[str] | None  # what is drawn on the text, or None if the style doesn't say
+    is_double: bool
+    unread: tuple[str, ...]  # text decorations that this module can't make out
+
+
+def read_style(style: str) -> Style:
+    """The last declaration of a property wins, unless an earlier one is ``!important``."""
+    normal: list[tuple[str, str]] = []
+    important: list[tuple[str, str]] = []
+    for declaration in re.sub(r"/\*.*?\*/", "", style, flags=re.DOTALL).lower().split(";"):
         name, colon, value = declaration.partition(":")
         if colon and name.strip():
-            value = " ".join(value.lower().replace("!important", "").split())
-            declarations[name.strip().lower()] = re.sub(r"\s*,\s*", ",", value)
-    return declarations
+            value, mark, _ = value.partition("!")
+            value = re.sub(r"\s*,\s*", ",", " ".join(value.split()))
+            (important if mark else normal).append((name.strip(), value))
+
+    values: dict[str, str] = {}
+    lines: frozenset[str] | None = None
+    is_double = False
+    unread: list[str] = []
+    for name, value in normal + important:
+        words = set(value.split())
+        if name == "text-decoration-style":
+            is_double = "double" in words
+        elif name in {"text-decoration", "text-decoration-line"}:
+            if words & (_LINES | {"none"}):
+                lines = frozenset(words & _LINES)
+                is_double = "double" in words or (is_double and name.endswith("line"))
+            elif not words <= _SAME_AS_AROUND:
+                unread.append(f"{name}: {value}")  # a browser skips "strikethrough" as a mistake
+        elif not name.startswith("text-decoration"):
+            values[name] = value
+    return Style(values=values, lines=lines, is_double=is_double, unread=tuple(unread))
 
 
-def _decoration(style: Mapping[str, str]) -> set[str]:
-    return {word for name in _DECORATIONS for word in style.get(name, "").split()}
+def is_hidden(style: Style) -> bool:
+    return style.values.get("display") == "none" or (
+        style.values.get("visibility") in {"hidden", "collapse"}
+    )
 
 
-def is_hidden(style: Mapping[str, str]) -> bool:
-    return style.get("display") == "none" or style.get("visibility") in {"hidden", "collapse"}
-
-
-def mark_of(tag: str, style: Mapping[str, str], around: Mark) -> Mark:
+def mark_of(tag: str, style: Style, around: Mark) -> Mark:
     """The mark for an element's text. Deleted wins, whatever is around it or inside it."""
-    decoration = _decoration(style)
-    if around == "deleted" or tag in DELETED_TAGS or "line-through" in decoration:
+    lines = style.lines or frozenset()
+    if around == "deleted" or tag in DELETED_TAGS or "line-through" in lines:
         return "deleted"
-    if around == "inserted" or tag == "ins" or {"underline", "double"} <= decoration:
+    if around == "inserted" or tag == "ins" or ("underline" in lines and style.is_double):
         return "inserted"
     return "plain"
 
 
-def unknown_styles(tag: str, style: Mapping[str, str]) -> list[str]:
+def unknown_styles(tag: str, style: Style) -> list[str]:
     """What an element's formatting could mean that this module doesn't know, as "name: value"."""
     unknown = ["<u>"] if tag == "u" else []
-    for name, value in style.items():
-        if name in _DECORATIONS:
-            continue
-        known = (
-            (name == "color" and _BLACK.fullmatch(value))
-            or (name in {"background", "background-color"} and _NO_BACKGROUND.fullmatch(value))
-            or (name == "display" and (value == "none" or _VISIBLE_DISPLAY.fullmatch(value)))
-            or (name == "visibility" and value in {"visible", "hidden", "collapse"})
-            or (_LAYOUT.fullmatch(name) and not (name == "font-size" and _ZERO.fullmatch(value)))
-        )
-        if not known:
-            unknown.append(f"{name}: {value}")
-    decoration = _decoration(style)
-    if "underline" in decoration and not decoration & {"double", "line-through"}:
+    unknown += [
+        f"{name}: {value}" for name, value in style.values.items() if not _is_known(name, value)
+    ]
+    unknown += style.unread
+    lines = style.lines
+    if tag in DELETED_TAGS and lines is not None and "line-through" not in lines:
+        unknown.append(
+            f"<{tag}> without its line"
+        )  # marked deleted, but a browser shows it as normal
+    if lines and "underline" in lines and not style.is_double and "line-through" not in lines:
         unknown.append("text-decoration: underline")
-    unknown += [f"text-decoration: {word}" for word in ("overline", "blink") if word in decoration]
+    unknown += [
+        f"text-decoration: {line}" for line in ("overline", "blink") if line in (lines or ())
+    ]
     return unknown
+
+
+def _is_known(name: str, value: str) -> bool:
+    match name:
+        case "color":
+            return bool(_BLACK.fullmatch(value))
+        case "background" | "background-color":
+            return bool(_NO_BACKGROUND.fullmatch(value))
+        case "display":
+            return value == "none" or bool(_VISIBLE_DISPLAY.fullmatch(value))
+        case "visibility":
+            return value in {"visible", "hidden", "collapse"}
+        case "font-size":
+            return not _ZERO.fullmatch(value)
+        case "font":
+            return not _NO_SIZE.fullmatch(value)
+        case _:
+            return bool(_LAYOUT.fullmatch(name)) and not _FAR_OFF.search(value)
 
 
 # --- Runs -------------------------------------------------------------------------------
 
 
-def join_runs(runs: Iterable[Run]) -> tuple[Run, ...]:
-    """Without empty runs, and with neighbours of the same mark made one."""
-    joined: list[Run] = []
-    for run in runs:
-        if joined and joined[-1].mark == run.mark:
-            joined[-1] = Run(mark=run.mark, text=joined[-1].text + run.text)
-        elif run.text:
-            joined.append(run)
-    return tuple(joined)
+def join_runs(pieces: Iterable[tuple[Mark, str]]) -> tuple[Run, ...]:
+    """Neighbours with the same mark become one run."""
+    return tuple(
+        Run(mark=mark, text="".join(text for _, text in same))
+        for mark, same in groupby((piece for piece in pieces if piece[1]), key=itemgetter(0))
+    )
 
 
-def even_out(runs: Iterable[Run]) -> tuple[Run, ...]:
+def even_out(pieces: Iterable[tuple[Mark, str]]) -> tuple[Run, ...]:
     """One space between words, a line break where the filing has ``<br>``, none at the ends.
 
-    Where white space is partly deleted, the space that is left belongs to the part that stays,
-    so that leaving the deleted words out never glues two others together.
+    Where only a part of the white space is deleted, the space that is left belongs to the part
+    that stays. So "the<s> old </s> new" is "the new" without its deleted word, not "thenew".
     """
-    evened: list[Run] = []
-    gap: Run | None = None
-    for run in runs:
-        for token in _TOKENS.findall(run.text):
+    evened: list[tuple[Mark, str]] = []
+    gap: tuple[Mark, str] | None = None
+    for mark, raw in pieces:
+        for token in _TOKENS.findall(raw):
             if not _BLANK.match(token):
                 if gap is not None and evened:
                     evened.append(gap)
                 gap = None
-                evened.append(Run(mark=run.mark, text=token))
+                evened.append((mark, token))
                 continue
-            space = Run(mark=run.mark, text="\n" if LINE_BREAK in token else " ")
-            if gap is None or (gap.mark == "deleted" and run.mark != "deleted"):
-                gap = space
-            elif (gap.mark == "deleted") == (run.mark == "deleted") and space.text == "\n":
-                gap = Run(mark=gap.mark, text="\n")
+            space = "\n" if LINE_BREAK in token else " "
+            if gap is None or (gap[0] == "deleted" and mark != "deleted"):
+                gap = (mark, space)
+            elif space == "\n" and (gap[0] == "deleted") == (mark == "deleted"):
+                gap = (gap[0], space)
     return join_runs(evened)
 
 

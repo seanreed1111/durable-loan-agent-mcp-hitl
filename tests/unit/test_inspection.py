@@ -19,9 +19,16 @@ def test_the_report_lists_unknown_styles_with_counts(capsys: pytest.CaptureFixtu
     assert main(["filings", "inspect", str(SAMPLES / "redline.htm")]) == 0
     shown = capsys.readouterr().out
     assert "Sections 2, blocks 4" in shown
-    assert "Deleted passages 3, inserted 2" in shown
+    assert "Deleted passages 3 (32% of the text), inserted 2, hidden elements left out 0" in shown
     assert "1  <u>  (1 plain)  'with respect to all Loans, September 18, 2028'" in shown
     assert "1  color: red  (1 deleted)  '8.75%'" in shown
+
+
+def test_the_section_ids_can_be_listed(capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["filings", "inspect", "--sections", str(SAMPLES / "redline.htm")]) == 0
+    lines = [" ".join(line.split()) for line in capsys.readouterr().out.splitlines()]
+    assert "1.2 Section 1.2 Definitions" in lines
+    assert "3.2 3.2 SOFR Provisions" in lines
 
 
 def test_a_folder_is_read_file_by_file(capsys: pytest.CaptureFixture[str]) -> None:
@@ -48,7 +55,7 @@ def test_an_unreadable_file_doesnt_stop_the_others(
     (tmp_path / "notes.txt").write_text("not a filing")
     assert main(["filings", "inspect", str(tmp_path)]) == 1
     shown = capsys.readouterr()
-    assert "Can't be read: its style sheet" in shown.out
+    assert "Can't be read: it has a style sheet" in shown.out
     assert "Sections 1, blocks 1" in shown.out
     assert "notes" not in shown.out
     assert "some files can't be read" in shown.err

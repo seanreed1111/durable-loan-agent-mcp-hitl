@@ -105,14 +105,16 @@ uv run desk filings inspect tests/fixtures/parser/redline.htm   # a file, or a f
 ```text
 tests/fixtures/parser/redline.htm
   Sections 2, blocks 4
-  Deleted passages 3, inserted 2
+  Deleted passages 3 (32% of the text), inserted 2, hidden elements left out 0
   Inline styles the parser doesn't know, and how it marked the text that has them:
         1  <u>  (1 plain)  'with respect to all Loans, September 18, 2028'
         1  color: blue  (1 inserted)  '7.00%'
         1  color: red  (1 deleted)  '8.75%'
 ```
 
-The parser takes strikethrough as deleted, and `<ins>` and double underlines as inserted. Some filings might use only a colour, which looks the same as decoration to a program. So this command lists every inline style that the parser doesn't know, for a person to judge. Here the red text was struck out as well, so it was marked correctly. Red text marked `plain` would be worth a look. The command needs no database.
+The parser takes strikethrough as deleted, and `<ins>` and double underlines as inserted. Some filings might use only a colour, which looks the same as decoration to a program. So this command lists every inline style that the parser doesn't know, for a person to judge. Here the red text was struck out as well, so it was marked correctly. Red text marked `plain` would be worth a look. Add `--sections` to list the section ids. The command needs no database.
+
+The parser reads inline styles only. A file whose style sheet strikes out or hides text is refused, by this command and by `desk loan seed`, because its deleted words could pass for current ones.
 
 ## How it will work (planned)
 
@@ -156,7 +158,7 @@ If your database is from phase 1, pull, run `uv sync`, and repeat the last two s
 | `desk db migrate` | Creates or updates the tables. The Compose job above runs this |
 | `desk loan seed FILE` | Adds a loan, its facilities, the terms to track and its filings from a TOML file |
 | `desk loan terms [--loan ID] [--as-of DATE]` | Shows the approved terms on a date, today by default |
-| `desk filings inspect PATH...` | Shows what the parser makes of HTML files, and which inline styles it doesn't know |
+| `desk filings inspect [--sections] PATH...` | Shows what the parser makes of HTML files, and which inline styles it doesn't know |
 | `desk demo run` | Alice has the scripted agent propose changes for the invented loan |
 | `desk demo review --as NAME` | Shows each proposal and records your decision |
 
