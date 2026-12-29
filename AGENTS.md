@@ -26,6 +26,7 @@ uv run pytest -m integration # a real Postgres 18, in Docker
 - **Swappable parts** are `typing.Protocol` classes in `ports.py`. Every implementation passes the same checks, in `tests/contracts.py`.
 - **Loan terms** are written by `decide_change_set` in `loanbook/service.py` and nowhere else, in one transaction with the audit row. Agent code is given a `ProposalBook`, which can't approve.
 - **Database rights** are part of the design. A new table needs its grants in the same migration and a test in `tests/integration/test_database_rights.py`. Migrations only go forward, and a merged one is never edited.
+- **Filings** are read once, by `desk loan seed`, into sections and marked text. Everything else reads them through `FilingStore`. Current text leaves out deleted words, and quotes are checked against it. Parse HTML with html5lib: lxml drops an `<s>` around a paragraph, which turns deleted text into current text. Don't teach the parser a new redline style without a real example: `desk filings inspect` finds them.
 - **Text from a filing** is untrusted. Print it only through `demo.printable`.
 - **Libraries:** SQL is written out with `sqlalchemy.text()`, HTTP uses `httpx2`, logs use structlog and never hold tokens. Add a dependency in the phase that first uses it, pinned to an exact version.
 - **Copied code:** copy from the earlier repos, never import from them. Keep a header with the source repo and commit.

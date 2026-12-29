@@ -52,7 +52,8 @@ def shell(
 
 @pytest.fixture
 def seeded(shell: Shell) -> Shell:
-    assert shell("loan seed loans/tiny-loan.toml") == (0, "Added tiny-loan.\n")
+    added = "Added tiny-loan.\nFilings added: 3.\n"
+    assert shell("loan seed loans/tiny-loan.toml") == (0, added)
     return shell
 
 
@@ -145,6 +146,7 @@ def test_stopping_halfway_keeps_what_was_recorded(seeded: Shell) -> None:
 
 def test_what_is_missing_is_explained(shell: Shell) -> None:
     assert "adds a loan" in shell("demo run")[1]
+    assert "desk loan seed loans/tiny-loan.toml" in shell("demo run")[1]
     assert "adds one" in shell("loan terms")[1]
     env = (shell.folder / ".env").read_text()
     for change, expected in (

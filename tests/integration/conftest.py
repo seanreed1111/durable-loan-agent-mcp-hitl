@@ -21,7 +21,8 @@ from testcontainers.community.postgres import PostgresContainer
 from loan_desk.agent.scripted import ScriptedAgent, read_script
 from loan_desk.clock import SystemClock
 from loan_desk.db import migrate, open_engine
-from loan_desk.filings.html_files import HtmlFileFilings
+from loan_desk.filings.load import load_filings, read_filings
+from loan_desk.filings.store import PostgresFilingStore
 from loan_desk.loanbook.models import ChangeSet, Decision, DecisionResult, LineDecision
 from loan_desk.loanbook.seed import seed_loan
 from loan_desk.loanbook.service import PostgresLoanBook
@@ -85,14 +86,14 @@ async def owner(settings: Settings) -> AsyncGenerator[AsyncEngine]:
 
 
 class Desk:
-    """The tiny loan, seeded, with the loan book and the scripted agent on it."""
+    """The tiny loan and its filings, with the loan book and the scripted agent on it."""
 
     def __init__(self, settings: Settings, app: AsyncEngine, owner: AsyncEngine) -> None:
         self.settings = settings
         self.app = app
         self.owner = owner
         self.job_id = uuid4()
-        self.filings = HtmlFileFilings(tiny_loan())
+        self.filings = PostgresFilingStore(app)
         self.loan_book = PostgresLoanBook(app, self.filings, SystemClock())
         self.agent = ScriptedAgent(read_script(TINY_LOAN_SCRIPT), self.filings, self.loan_book)
 
@@ -126,5 +127,6 @@ def decision_on(change_set: ChangeSet, *lines: LineDecision) -> Decision:
 @pytest.fixture
 async def desk(settings: Settings, owner: AsyncEngine) -> AsyncGenerator[Desk]:
     await seed_loan(owner, tiny_loan())
+    await load_filings(owner, LOAN, read_filings(tiny_loan()))
     async with open_engine(settings, "loanbook_app") as app:
         yield Desk(settings, app, owner)
