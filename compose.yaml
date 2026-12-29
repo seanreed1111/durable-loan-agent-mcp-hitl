@@ -1,0 +1,39 @@
+# Postgres, and the one-off job that creates its tables. Start both with:
+#   docker compose run --build --rm migrate
+# Remove everything, the loan terms and the audit log included, with:
+#   docker compose down --volumes
+name: loan-desk
+
+services:
+  postgres:
+    image: postgres:18.7
+    environment:
+      POSTGRES_USER: desk_owner
+      POSTGRES_PASSWORD: ${DESK_OWNER_DB_PASSWORD:?copy .env.example to .env first}
+      POSTGRES_DB: ${DESK_DB_NAME:-desk}
+    volumes:
+      - postgres-data:/var/lib/postgresql # where version 18 keeps its data
+    ports:
+      - "127.0.0.1:${DESK_DB_PORT:-5433}:5432" # only this computer can connect
+    healthcheck:
+      # Over TCP, because the server that runs during first-time setup only has a socket.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U desk_owner"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  migrate:
+    build: .
+    command: ["desk", "db", "migrate"]
+    environment:
+      DESK_DB_HOST: postgres
+      DESK_DB_PORT: "5432"
+      DESK_DB_NAME: ${DESK_DB_NAME:-desk}
+      DESK_OWNER_DB_PASSWORD: ${DESK_OWNER_DB_PASSWORD:?copy .env.example to .env first}
+      DESK_LOANBOOK_DB_PASSWORD: ${DESK_LOANBOOK_DB_PASSWORD:?copy .env.example to .env first}
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+volumes:
+  postgres-data:

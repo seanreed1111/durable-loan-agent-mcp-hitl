@@ -70,6 +70,52 @@ jobs:
       - run: uv run desk --version
       - run: uv run pytest -q
 
+  # The same tests a person runs locally: a real Postgres 18 in Docker, and a new database
+  # for every test.
+  integration:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: false
+      - run: uv sync --locked
+      - run: uv run pytest -m integration -q
+
+  # The README's commands, on the Compose stack, with the answers typed in by a script.
+  demo:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: false
+      - run: uv sync --locked
+      - run: cp .env.example .env
+      - run: docker compose run --build --rm migrate
+      - run: uv run desk loan seed loans/tiny-loan.toml
+      - run: uv run desk demo run
+      - name: Review as Dana
+        run: printf '%s\n' a a a y a a y a a a 2026-08-15 y | uv run desk demo review --as Dana
+      - name: The new maturity date has Dana's name and the quote
+        run: |
+          uv run desk loan terms --as-of 2026-12-28 | tee "$RUNNER_TEMP/terms.txt"
+          grep -A 6 'Maturity date, Initial Term Loan' "$RUNNER_TEMP/terms.txt" > "$RUNNER_TEMP/maturity.txt"
+          grep -q '2029-06-30' "$RUNNER_TEMP/maturity.txt"
+          grep -q 'by Dana' "$RUNNER_TEMP/maturity.txt"
+          grep -q 'From June 1, 2026' "$RUNNER_TEMP/maturity.txt"
+      - name: Postgres log on failure
+        if: failure()
+        run: docker compose logs --no-color postgres
+
   # gitleaks over the full history and the checked-out tree, with .gitleaks.toml. A fake
   # secret passes only if it contains FAKEFAKEFAKE; a gitleaks:allow comment changes nothing. The binary is pinned by version and
   # SHA-256 from that release's checksums file.

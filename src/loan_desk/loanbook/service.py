@@ -1,0 +1,1046 @@
+"""The loan book on Postgres: the only code that writes a loan term.
+
+Each public method that writes is one transaction, audit row included, and takes a lock on the
+loan first, so two calls for the same loan never interleave. A refusal undoes everything and then
+leaves an audit row of its own. The SQL is written out so that every rule can be read here.
+
+In place so far, of the checks a decision has to pass: a repeated decision, the hash of what the
+approver saw, no approving your own proposal, a complete answer for every line, and whether each
+line still builds on the current term. Redos, expiry and approving filings in order come in
+phase 8.
+"""
+
+import datetime as dt
+import hashlib
+import json
+from collections.abc import AsyncGenerator, Sequence
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from typing import Any
+from uuid import UUID
+
+from pydantic import BaseModel
+from sqlalchemy import RowMapping, text
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
+
+from loan_desk.loanbook.models import (
+    WHOLE_LOAN,
+    Actor,
+    ChangeLine,
+    ChangeSet,
+    Decision,
+    DecisionResult,
+    LineDecision,
+    LineStatus,
+    Loan,
+    LoanTerm,
+    ProposedFacility,
+    ProposedLine,
+    Refused,
+    SetStatus,
+)
+from loan_desk.loanbook.values import TermValue
+from loan_desk.ports import Clock, Filing, FilingStore, Section
+
+SERVER = "loanbook"  # how the audit log names this part of the system
+
+
+def sha256_of(data: object) -> str:
+    """Hash of the data as canonical JSON, so the same content always gives the same hash."""
+    if isinstance(data, BaseModel):
+        data = data.model_dump(mode="json")
+    canonical = json.dumps(data, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def payload_sha256(change_set: ChangeSet) -> str:
+    """Hash of everything that was proposed. Leaves out what can change while it waits."""
+    moving = {
+        "status",
+        "reject_reason",
+        "decided_effective_from",
+        "old_value_status",
+        "new_facility_quote",
+    }
+    return sha256_of(
+        change_set.model_dump(
+            mode="json",
+            exclude={"status": True, "payload_sha256": True, "lines": {"__all__": moving}},
+        )
+    )
+
+
+def _decision_sha256(decision: Decision) -> str:
+    lines = sorted(decision.lines, key=lambda line: line.change_id)
+    return sha256_of(decision.model_copy(update={"lines": tuple(lines)}))
+
+
+def _contains_quote(section: Section, quote: str) -> bool:
+    """Exact words in order. Only line breaks and runs of spaces may differ."""
+    return " ".join(quote.split()) in " ".join(section.text.split())
+
+
+def _value_json(value: TermValue) -> str:
+    return value.model_dump_json()
+
+
+@dataclass
+class _Call:
+    """One call to the loan book, as the audit log will record it."""
+
+    actor: Actor
+    tool: str
+    arguments: object
+    ids: dict[str, Any]
+    job_id: UUID | None = None
+
+
+@dataclass(frozen=True)
+class _Written:
+    """The newest written version of a term."""
+
+    term_version_id: int
+    change_id: UUID
+    starts: dt.date
+    document_order: int
+    value_kind: str
+
+
+@dataclass(frozen=True)
+class _Base:
+    """What a proposed line builds on: a written version, or a pending line of the same job."""
+
+    term_version_id: int | None = None
+    change_id: UUID | None = None
+    starts: dt.date | None = None  # unknown while the line it builds on is conditional
+    value_kind: str = "removed"  # nothing to build on is the same as a removed value
+
+
+class PostgresLoanBook:
+    def __init__(
+        self,
+        engine: AsyncEngine,
+        filings: FilingStore,
+        clock: Clock,
+        *,
+        allows_self_approval: bool = False,
+    ) -> None:
+        self._engine = engine
+        self._filings = filings
+        self._clock = clock
+        self._allows_self_approval = allows_self_approval
+
+    # --- Reading ------------------------------------------------------------------------
+
+    async def list_loans(self) -> Sequence[Loan]:
+        async with self._engine.connect() as conn:
+            rows = await conn.execute(
+                text("SELECT loan_id, borrower, title FROM loanbook.loans ORDER BY loan_id")
+            )
+            return [Loan.model_validate(dict(row)) for row in rows.mappings()]
+
+    async def get_change_sets(
+        self, loan_id: str, *, status: SetStatus | None = None
+    ) -> Sequence[ChangeSet]:
+        async with self._engine.connect() as conn:
+            ids = await conn.scalars(
+                text(
+                    """
+                    SELECT change_set_id FROM loanbook.change_sets
+                    WHERE loan_id = :loan_id
+                      AND (CAST(:status AS text) IS NULL OR status = :status)
+                    ORDER BY document_order, change_set_id
+                    """
+                ),
+                {"loan_id": loan_id, "status": status},
+            )
+            return [await _load_change_set(conn, change_set_id) for change_set_id in ids.all()]
+
+    async def get_terms(self, loan_id: str, as_of: dt.date) -> Sequence[LoanTerm]:
+        async with self._engine.connect() as conn:
+            rows = await conn.execute(
+                text(
+                    """
+                    SELECT v.facility_id, f.name AS facility_name, v.term_key,
+                           d.label AS term_label, v.value,
+                           lower(v.valid) AS starts, upper(v.valid) AS ends,
+                           s.document_id, c.source_section, c.source_quote,
+                           v.approved_by_name, v.approved_at
+                    FROM loanbook.term_versions v
+                    JOIN loanbook.facilities f USING (loan_id, facility_id)
+                    JOIN loanbook.term_definitions d USING (term_key)
+                    JOIN loanbook.proposed_changes c USING (change_id)
+                    JOIN loanbook.change_sets s USING (change_set_id)
+                    WHERE v.loan_id = :loan_id
+                      AND v.valid @> CAST(:as_of AS date)
+                      AND v.value ->> 'kind' <> 'removed'
+                    ORDER BY v.facility_id = 'all', f.name, d.label
+                    """
+                ),
+                {"loan_id": loan_id, "as_of": as_of},
+            )
+            return [LoanTerm.model_validate(dict(row)) for row in rows.mappings()]
+
+    # --- Proposing ----------------------------------------------------------------------
+
+    async def propose_changes(
+        self,
+        actor: Actor,
+        job_id: UUID,
+        loan_id: str,
+        document_id: str,
+        lines: Sequence[ProposedLine],
+        facilities: Sequence[ProposedFacility] = (),
+    ) -> ChangeSet:
+        arguments = {
+            "loan_id": loan_id,
+            "document_id": document_id,
+            "lines": [line.model_dump(mode="json") for line in lines],
+            "facilities": [facility.model_dump(mode="json") for facility in facilities],
+        }
+        call = _Call(
+            actor,
+            "propose_changes",
+            arguments,
+            {"loan_id": loan_id, "document_id": document_id},
+            job_id,
+        )
+        async with self._transaction(call) as conn:
+            if not lines:
+                raise Refused("no_lines", "Send at least one changed term.")
+            filing = await self._find_filing(loan_id, document_id)
+            await _lock_loan(conn, loan_id)
+
+            existing = await _find_change_set(conn, actor, job_id, loan_id, document_id)
+            if existing is not None:
+                call.ids["change_set_id"] = str(existing.change_set_id)
+            if existing is not None and existing.status != "draft":
+                if _is_already_in(existing, lines, facilities):
+                    return existing
+                raise Refused(
+                    "already_submitted",
+                    f"The proposal for {document_id} was submitted and can't change any more.",
+                )
+
+            sections = await self._filings.list_sections(loan_id, document_id)
+            change_set_id = (
+                existing.change_set_id
+                if existing is not None
+                else await _insert_change_set(conn, actor, job_id, loan_id, filing, "draft")
+            )
+            for facility in facilities:
+                await _save_facility(conn, loan_id, change_set_id, facility, sections)
+            for line in lines:
+                await _save_line(
+                    conn, actor, job_id, loan_id, filing, change_set_id, line, sections
+                )
+
+            saved = await _load_change_set(conn, change_set_id)
+            if saved != existing:  # a repeat changes nothing, so there is nothing to log
+                call.ids["change_set_id"] = str(change_set_id)
+                call.ids["change_ids"] = [str(line.change_id) for line in saved.lines]
+                await _audit(conn, call, "ok")
+            return saved
+
+    async def submit_change_set(
+        self,
+        actor: Actor,
+        job_id: UUID,
+        loan_id: str,
+        document_id: str,
+        *,
+        has_no_changes: bool = False,
+    ) -> ChangeSet:
+        arguments = {
+            "loan_id": loan_id,
+            "document_id": document_id,
+            "has_no_changes": has_no_changes,
+        }
+        call = _Call(
+            actor,
+            "submit_change_set",
+            arguments,
+            {"loan_id": loan_id, "document_id": document_id},
+            job_id,
+        )
+        async with self._transaction(call) as conn:
+            filing = await self._find_filing(loan_id, document_id)
+            await _lock_loan(conn, loan_id)
+            existing = await _find_change_set(conn, actor, job_id, loan_id, document_id)
+
+            if has_no_changes:
+                if existing is not None and existing.status == "no_changes":
+                    return existing
+                if existing is not None:
+                    raise Refused(
+                        "has_lines", f"There are already proposed changes for {document_id}."
+                    )
+                change_set_id = await _insert_change_set(
+                    conn, actor, job_id, loan_id, filing, "no_changes"
+                )
+            else:
+                if existing is None:
+                    raise Refused("no_lines", f"Nothing was proposed for {document_id} yet.")
+                if existing.status == "no_changes":
+                    raise Refused(
+                        "already_submitted", f"{document_id} was recorded as changing nothing."
+                    )
+                if existing.status != "draft":
+                    return existing
+                change_set_id = existing.change_set_id
+                for line in existing.lines:
+                    await _refresh_base(conn, actor, job_id, loan_id, filing, line)
+                fresh = await _load_change_set(conn, change_set_id)
+                await conn.execute(
+                    text(
+                        """
+                        UPDATE loanbook.change_sets
+                        SET status = 'pending', payload_sha256 = :payload_sha256
+                        WHERE change_set_id = :change_set_id
+                        """
+                    ),
+                    {"change_set_id": change_set_id, "payload_sha256": payload_sha256(fresh)},
+                )
+
+            call.ids["change_set_id"] = str(change_set_id)
+            await _audit(conn, call, "ok")
+            return await _load_change_set(conn, change_set_id)
+
+    # --- Deciding -----------------------------------------------------------------------
+
+    async def decide_change_set(self, actor: Actor, decision: Decision) -> DecisionResult:
+        decision_sha256 = _decision_sha256(decision)
+        call = _Call(
+            actor,
+            "decide_change_set",
+            decision.model_dump(mode="json"),
+            {"change_set_id": str(decision.change_set_id)},
+        )
+        async with self._transaction(call) as conn:
+            rows = await conn.execute(
+                text("SELECT loan_id, job_id FROM loanbook.change_sets WHERE change_set_id = :id"),
+                {"id": decision.change_set_id},
+            )
+            found = rows.mappings().one_or_none()
+            if found is None:
+                raise Refused("not_found", "There is no such proposal.")
+            loan_id, call.job_id = found["loan_id"], found["job_id"]
+            call.ids["loan_id"] = loan_id
+            await _lock_loan(conn, loan_id)
+            change_set = await _load_change_set(conn, decision.change_set_id)
+
+            if change_set.status == "decided":
+                return await _repeat_result(conn, actor, change_set, decision_sha256)
+            self._check_may_decide(actor, change_set, decision)
+            answers = _check_every_line_is_answered(change_set, decision)
+
+            # Work everything out first. A refusal here leaves every line as it was.
+            outcomes = {
+                line.change_id: await _judge(conn, loan_id, line, answers[line.change_id])
+                for line in change_set.lines
+            }
+
+            now = self._clock.now()
+            versions: dict[UUID, int] = {}
+            for line in change_set.lines:
+                answer = answers[line.change_id]
+                if outcomes[line.change_id] == "applied":
+                    versions[line.change_id] = await _write_version(
+                        conn, actor, now, change_set, line, answer
+                    )
+                await conn.execute(
+                    text(
+                        """
+                        UPDATE loanbook.proposed_changes
+                        SET status = :status, reject_reason = :reject_reason,
+                            decided_effective_from = :decided_effective_from
+                        WHERE change_id = :change_id
+                        """
+                    ),
+                    {
+                        "change_id": line.change_id,
+                        "status": outcomes[line.change_id],
+                        "reject_reason": answer.reject_reason or None,
+                        "decided_effective_from": answer.effective_from,
+                    },
+                )
+            await conn.execute(
+                text(
+                    """
+                    UPDATE loanbook.change_sets
+                    SET status = 'decided', decided_by = :subject, decided_by_name = :name,
+                        decided_at = :now, decision_sha256 = :decision_sha256
+                    WHERE change_set_id = :change_set_id
+                    """
+                ),
+                {
+                    "change_set_id": change_set.change_set_id,
+                    "subject": actor.subject,
+                    "name": actor.name,
+                    "now": now,
+                    "decision_sha256": decision_sha256,
+                },
+            )
+            call.ids["lines"] = [
+                {
+                    "change_id": str(change_id),
+                    "status": status,
+                    "term_version_id": versions.get(change_id),
+                }
+                for change_id, status in outcomes.items()
+            ]
+            await _audit(conn, call, "ok")
+            return await _load_result(conn, change_set.change_set_id)
+
+    def _check_may_decide(self, actor: Actor, change_set: ChangeSet, decision: Decision) -> None:
+        if change_set.status != "pending":
+            raise Refused("not_pending", f"This proposal is {change_set.status}, not pending.")
+        if decision.payload_sha256 != change_set.payload_sha256:
+            raise Refused("payload_changed", "The proposal isn't the one you were shown.")
+        if any(line.status == "stale" for line in change_set.lines):
+            raise Refused("needs_redo", "An earlier decision made part of this out of date.")
+        if change_set.proposed_by == actor.subject and not self._allows_self_approval:
+            raise Refused(
+                "self_approval",
+                f"{actor.name} started the job that proposed this, so someone else has to decide.",
+            )
+
+    # --- Shared steps -------------------------------------------------------------------
+
+    async def _find_filing(self, loan_id: str, document_id: str) -> Filing:
+        for filing in await self._filings.list_filings(loan_id):
+            if filing.document_id == document_id:
+                return filing
+        raise Refused("not_found", f"Loan {loan_id} has no filing {document_id}.")
+
+    @asynccontextmanager
+    async def _transaction(self, call: _Call) -> AsyncGenerator[AsyncConnection]:
+        """One transaction. If the call is refused, undo it all, then log the refusal."""
+        try:
+            async with self._engine.begin() as conn:
+                yield conn
+        except Refused as refused:
+            call.ids["refusal"] = refused.code
+            async with self._engine.begin() as conn:
+                await _audit(conn, call, "refused")
+            raise
+
+
+async def _lock_loan(conn: AsyncConnection, loan_id: str) -> None:
+    """Held until the transaction ends. An advisory lock needs no right to change the loan."""
+    await conn.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended('loan ' || :loan_id, 0))"),
+        {"loan_id": loan_id},
+    )
+    found = await conn.scalar(
+        text("SELECT EXISTS (SELECT FROM loanbook.loans WHERE loan_id = :loan_id)"),
+        {"loan_id": loan_id},
+    )
+    if not found:
+        raise Refused("not_found", f"The loan book has no {loan_id}. `desk loan seed` adds a loan.")
+
+
+async def _audit(conn: AsyncConnection, call: _Call, outcome: str) -> None:
+    await conn.execute(
+        text(
+            """
+            SELECT audit.append(
+              :subject, :name, :client_id, :server, :tool, :outcome,
+              CAST(:job_id AS uuid), NULL, CAST(:subject_ids AS jsonb), :arguments_sha256)
+            """
+        ),
+        {
+            "subject": call.actor.subject,
+            "name": call.actor.name,
+            "client_id": call.actor.client_id,
+            "server": SERVER,
+            "tool": call.tool,
+            "outcome": outcome,
+            "job_id": call.job_id,
+            "subject_ids": json.dumps(call.ids),
+            "arguments_sha256": sha256_of(call.arguments),
+        },
+    )
+
+
+# --- Loading ----------------------------------------------------------------------------
+
+
+async def _find_change_set(
+    conn: AsyncConnection, actor: Actor, job_id: UUID, loan_id: str, document_id: str
+) -> ChangeSet | None:
+    """This person's newest set for the filing in this job. Nobody else's can be reached."""
+    change_set_id = await conn.scalar(
+        text(
+            """
+            SELECT change_set_id FROM loanbook.change_sets
+            WHERE proposed_by = :subject AND job_id = :job_id
+              AND loan_id = :loan_id AND document_id = :document_id
+            ORDER BY revision DESC LIMIT 1
+            """
+        ),
+        {
+            "subject": actor.subject,
+            "job_id": job_id,
+            "loan_id": loan_id,
+            "document_id": document_id,
+        },
+    )
+    return None if change_set_id is None else await _load_change_set(conn, change_set_id)
+
+
+async def _load_change_set(conn: AsyncConnection, change_set_id: UUID) -> ChangeSet:
+    found = await conn.execute(
+        text(
+            """
+            SELECT change_set_id, loan_id, document_id, document_order, job_id, revision,
+                   proposed_by, proposed_by_name, status, payload_sha256
+            FROM loanbook.change_sets WHERE change_set_id = :id
+            """
+        ),
+        {"id": change_set_id},
+    )
+    facilities = await conn.execute(
+        text(
+            """
+            SELECT facility_id, name, source_quote FROM loanbook.proposed_facilities
+            WHERE change_set_id = :id ORDER BY facility_id
+            """
+        ),
+        {"id": change_set_id},
+    )
+    # The old value is the one the line builds on. It is out of date when the newest written
+    # version isn't that one, unless the line it builds on is still waiting for a decision.
+    # A new facility has its name in this set, or in an earlier set of the same person and job.
+    # change_id is a version 7 UUID, so sorting by it gives the order the lines were proposed in.
+    lines = await conn.execute(
+        text(
+            """
+            SELECT c.change_id, c.facility_id, c.term_key, d.label AS term_label,
+                   coalesce(f.name, new_facility.name) AS facility_name,
+                   coalesce(v.value, earlier.new_value) AS old_value,
+                   CASE WHEN earlier.status = 'pending' THEN 'pending'
+                        WHEN (current.term_version_id = c.base_term_version_id
+                              OR current.change_id = c.base_change_id) THEN 'written'
+                        WHEN coalesce(c.base_change_id, current.change_id) IS NULL
+                             AND c.base_term_version_id IS NULL THEN 'none'
+                        ELSE 'out_of_date' END AS old_value_status,
+                   CASE WHEN f.name IS NULL THEN new_facility.source_quote END
+                     AS new_facility_quote,
+                   c.new_value, c.effective_from, c.decided_effective_from,
+                   c.base_term_version_id, c.base_change_id,
+                   c.source_section, c.source_quote, c.agent_reason, c.status, c.reject_reason
+            FROM loanbook.proposed_changes c
+            JOIN loanbook.change_sets s USING (change_set_id)
+            JOIN loanbook.term_definitions d USING (term_key)
+            LEFT JOIN loanbook.term_versions v ON v.term_version_id = c.base_term_version_id
+            LEFT JOIN loanbook.proposed_changes earlier ON earlier.change_id = c.base_change_id
+            LEFT JOIN LATERAL (
+              SELECT n.term_version_id, n.change_id FROM loanbook.term_versions n
+              WHERE n.loan_id = s.loan_id AND n.facility_id = c.facility_id
+                AND n.term_key = c.term_key
+              ORDER BY lower(n.valid) DESC LIMIT 1
+            ) current ON true
+            LEFT JOIN loanbook.facilities f
+              ON f.loan_id = s.loan_id AND f.facility_id = c.facility_id
+            LEFT JOIN LATERAL (
+              SELECT p.name, p.source_quote FROM loanbook.proposed_facilities p
+              JOIN loanbook.change_sets ps USING (change_set_id)
+              WHERE p.facility_id = c.facility_id
+                AND ps.proposed_by = s.proposed_by AND ps.job_id = s.job_id
+                AND ps.loan_id = s.loan_id AND ps.document_order <= s.document_order
+              ORDER BY ps.document_order DESC, ps.revision DESC LIMIT 1
+            ) new_facility ON true
+            WHERE c.change_set_id = :id
+            ORDER BY c.change_id
+            """
+        ),
+        {"id": change_set_id},
+    )
+    return ChangeSet.model_validate(
+        {
+            **found.mappings().one(),
+            "facilities": [dict(row) for row in facilities.mappings()],
+            "lines": [dict(row) for row in lines.mappings()],
+        }
+    )
+
+
+async def _newest_written(
+    conn: AsyncConnection, loan_id: str, facility_id: str, term_key: str
+) -> _Written | None:
+    rows = await conn.execute(
+        text(
+            """
+            SELECT v.term_version_id, v.change_id, lower(v.valid) AS starts, s.document_order,
+                   v.value ->> 'kind' AS value_kind
+            FROM loanbook.term_versions v
+            JOIN loanbook.proposed_changes c USING (change_id)
+            JOIN loanbook.change_sets s USING (change_set_id)
+            WHERE v.loan_id = :loan_id AND v.facility_id = :facility_id AND v.term_key = :term_key
+            ORDER BY lower(v.valid) DESC LIMIT 1
+            """
+        ),
+        {"loan_id": loan_id, "facility_id": facility_id, "term_key": term_key},
+    )
+    row = rows.mappings().one_or_none()
+    return None if row is None else _Written(**row)
+
+
+# --- Saving a proposal ------------------------------------------------------------------
+
+
+async def _insert_change_set(
+    conn: AsyncConnection,
+    actor: Actor,
+    job_id: UUID,
+    loan_id: str,
+    filing: Filing,
+    status: SetStatus,
+) -> UUID:
+    row = await conn.execute(
+        text(
+            """
+            INSERT INTO loanbook.change_sets
+              (change_set_id, loan_id, document_id, document_order, job_id,
+               proposed_by, proposed_by_name, status)
+            VALUES (uuidv7(), :loan_id, :document_id, :document_order, :job_id,
+                    :subject, :name, :status)
+            RETURNING change_set_id
+            """
+        ),
+        {
+            "loan_id": loan_id,
+            "document_id": filing.document_id,
+            "document_order": filing.document_order,
+            "job_id": job_id,
+            "subject": actor.subject,
+            "name": actor.name,
+            "status": status,
+        },
+    )
+    return row.scalar_one()
+
+
+def _is_already_in(
+    change_set: ChangeSet,
+    lines: Sequence[ProposedLine],
+    facilities: Sequence[ProposedFacility],
+) -> bool:
+    saved = [_as_proposed(line) for line in change_set.lines]
+    return all(line in saved for line in lines) and all(
+        facility in change_set.facilities for facility in facilities
+    )
+
+
+def _as_proposed(line: ChangeLine) -> ProposedLine:
+    return ProposedLine.model_validate(line.model_dump(include=set(ProposedLine.model_fields)))
+
+
+async def _save_facility(
+    conn: AsyncConnection,
+    loan_id: str,
+    change_set_id: UUID,
+    facility: ProposedFacility,
+    sections: Sequence[Section],
+) -> None:
+    if not any(_contains_quote(section, facility.source_quote) for section in sections):
+        raise Refused(
+            "quote_not_found", f"The quote for facility {facility.facility_id} isn't in the filing."
+        )
+    if await _facility_exists(conn, loan_id, facility.facility_id):
+        raise Refused("wrong_facility", f"Facility {facility.facility_id} already exists.")
+    await conn.execute(
+        text(
+            """
+            INSERT INTO loanbook.proposed_facilities
+              (change_set_id, facility_id, name, source_quote)
+            VALUES (:change_set_id, :facility_id, :name, :source_quote)
+            ON CONFLICT (change_set_id, facility_id)
+              DO UPDATE SET name = excluded.name, source_quote = excluded.source_quote
+            """
+        ),
+        {"change_set_id": change_set_id, **facility.model_dump()},
+    )
+
+
+async def _facility_exists(conn: AsyncConnection, loan_id: str, facility_id: str) -> bool:
+    found = await conn.scalar(
+        text(
+            """
+            SELECT EXISTS (SELECT FROM loanbook.facilities
+                           WHERE loan_id = :loan_id AND facility_id = :facility_id)
+            """
+        ),
+        {"loan_id": loan_id, "facility_id": facility_id},
+    )
+    return bool(found)
+
+
+async def _save_line(
+    conn: AsyncConnection,
+    actor: Actor,
+    job_id: UUID,
+    loan_id: str,
+    filing: Filing,
+    change_set_id: UUID,
+    line: ProposedLine,
+    sections: Sequence[Section],
+) -> None:
+    """Check one line and save it in the draft, replacing an earlier line for the same term."""
+    await _check_term(conn, line)
+    await _check_facility(conn, actor, job_id, loan_id, filing, line.facility_id)
+    _check_quote(line, sections)
+    base = await _find_base(
+        conn, actor, job_id, loan_id, filing, line.facility_id, line.term_key, line.effective_from
+    )
+    if line.new_value.kind == base.value_kind == "removed":
+        raise Refused("nothing_to_remove", f"{line.term_key} has no value to remove.")
+    await conn.execute(
+        text(
+            """
+            INSERT INTO loanbook.proposed_changes
+              (change_id, change_set_id, facility_id, term_key, new_value, is_conditional,
+               effective_from, base_term_version_id, base_change_id,
+               source_section, source_quote, agent_reason, status)
+            VALUES (uuidv7(), :change_set_id, :facility_id, :term_key, CAST(:new_value AS jsonb),
+                    :is_conditional, :effective_from, :base_term_version_id, :base_change_id,
+                    :source_section, :source_quote, :agent_reason, 'pending')
+            ON CONFLICT (change_set_id, facility_id, term_key) DO UPDATE SET
+              new_value = excluded.new_value, is_conditional = excluded.is_conditional,
+              effective_from = excluded.effective_from,
+              base_term_version_id = excluded.base_term_version_id,
+              base_change_id = excluded.base_change_id,
+              source_section = excluded.source_section, source_quote = excluded.source_quote,
+              agent_reason = excluded.agent_reason
+            """
+        ),
+        {
+            "change_set_id": change_set_id,
+            "facility_id": line.facility_id,
+            "term_key": line.term_key,
+            "new_value": _value_json(line.new_value),
+            "is_conditional": line.effective_from is None,
+            "effective_from": line.effective_from,
+            "base_term_version_id": base.term_version_id,
+            "base_change_id": base.change_id,
+            "source_section": line.source_section,
+            "source_quote": line.source_quote,
+            "agent_reason": line.agent_reason,
+        },
+    )
+
+
+async def _refresh_base(
+    conn: AsyncConnection,
+    actor: Actor,
+    job_id: UUID,
+    loan_id: str,
+    filing: Filing,
+    line: ChangeLine,
+) -> None:
+    """Look again at what a draft line builds on, in case a decision was made since."""
+    base = await _find_base(
+        conn, actor, job_id, loan_id, filing, line.facility_id, line.term_key, line.effective_from
+    )
+    await conn.execute(
+        text(
+            """
+            UPDATE loanbook.proposed_changes
+            SET base_term_version_id = :term_version_id, base_change_id = :base_change_id
+            WHERE change_id = :change_id
+            """
+        ),
+        {
+            "change_id": line.change_id,
+            "term_version_id": base.term_version_id,
+            "base_change_id": base.change_id,
+        },
+    )
+
+
+async def _check_term(conn: AsyncConnection, line: ProposedLine) -> None:
+    rows = await conn.execute(
+        text(
+            """
+            SELECT value_kind, is_per_facility FROM loanbook.term_definitions
+            WHERE term_key = :term_key
+            """
+        ),
+        {"term_key": line.term_key},
+    )
+    definition: RowMapping | None = rows.mappings().one_or_none()
+    if definition is None:
+        raise Refused("not_found", f"The loan book doesn't track a term called {line.term_key}.")
+    if line.new_value.kind not in (definition["value_kind"], "removed"):
+        raise Refused(
+            "wrong_kind",
+            f"{line.term_key} takes a value of kind {definition['value_kind']}, "
+            f"not {line.new_value.kind}.",
+        )
+    if definition["is_per_facility"] == (line.facility_id == WHOLE_LOAN):
+        wanted = "names one facility" if definition["is_per_facility"] else "uses 'all'"
+        raise Refused("wrong_facility", f"{line.term_key} {wanted}, not '{line.facility_id}'.")
+
+
+async def _check_facility(
+    conn: AsyncConnection,
+    actor: Actor,
+    job_id: UUID,
+    loan_id: str,
+    filing: Filing,
+    facility_id: str,
+) -> None:
+    """It exists, or this person's job proposed it in this filing or an earlier one."""
+    if await _facility_exists(conn, loan_id, facility_id):
+        return
+    is_proposed = await conn.scalar(
+        text(
+            """
+            SELECT EXISTS (
+              SELECT FROM loanbook.proposed_facilities p
+              JOIN loanbook.change_sets s USING (change_set_id)
+              WHERE p.facility_id = :facility_id AND s.loan_id = :loan_id
+                AND s.proposed_by = :subject AND s.job_id = :job_id
+                AND s.document_order <= :document_order)
+            """
+        ),
+        {
+            "facility_id": facility_id,
+            "loan_id": loan_id,
+            "subject": actor.subject,
+            "job_id": job_id,
+            "document_order": filing.document_order,
+        },
+    )
+    if not is_proposed:
+        raise Refused(
+            "unknown_facility",
+            f"There is no facility {facility_id}. Propose it with its name and a quote first.",
+        )
+
+
+def _check_quote(line: ProposedLine, sections: Sequence[Section]) -> None:
+    section = next((s for s in sections if s.section_id == line.source_section), None)
+    if section is None:
+        raise Refused("quote_not_found", f"The filing has no section {line.source_section}.")
+    if not _contains_quote(section, line.source_quote):
+        raise Refused(
+            "quote_not_found",
+            f"The quote for {line.term_key} isn't in section {line.source_section}, word for word.",
+        )
+
+
+async def _find_base(
+    conn: AsyncConnection,
+    actor: Actor,
+    job_id: UUID,
+    loan_id: str,
+    filing: Filing,
+    facility_id: str,
+    term_key: str,
+    effective_from: dt.date | None,
+) -> _Base:
+    """The newest earlier value of the term, written or still pending in the same job."""
+    written = await _newest_written(conn, loan_id, facility_id, term_key)
+    if written is not None and written.document_order == filing.document_order:
+        raise Refused("already_written", f"The {term_key} from this filing is already written.")
+    if written is not None and written.document_order > filing.document_order:
+        raise Refused("out_of_order", f"A later filing already changed {term_key}.")
+
+    rows = await conn.execute(
+        text(
+            """
+            SELECT c.change_id, c.effective_from, s.document_order,
+                   c.new_value ->> 'kind' AS value_kind
+            FROM loanbook.proposed_changes c
+            JOIN loanbook.change_sets s USING (change_set_id)
+            WHERE s.loan_id = :loan_id AND s.proposed_by = :subject AND s.job_id = :job_id
+              AND c.facility_id = :facility_id AND c.term_key = :term_key
+              AND s.status = 'pending' AND c.status = 'pending'
+              AND s.document_order < :document_order
+            ORDER BY s.document_order DESC, s.revision DESC LIMIT 1
+            """
+        ),
+        {
+            "loan_id": loan_id,
+            "subject": actor.subject,
+            "job_id": job_id,
+            "facility_id": facility_id,
+            "term_key": term_key,
+            "document_order": filing.document_order,
+        },
+    )
+    pending = rows.mappings().one_or_none()
+    if pending is not None and (
+        written is None or pending["document_order"] > written.document_order
+    ):
+        base = _Base(None, pending["change_id"], pending["effective_from"], pending["value_kind"])
+    elif written is not None:
+        base = _Base(written.term_version_id, None, written.starts, written.value_kind)
+    else:
+        base = _Base()
+    if effective_from is not None and base.starts is not None and effective_from <= base.starts:
+        raise Refused(
+            "out_of_order",
+            f"{term_key} would change on {effective_from}, but the value before it "
+            f"starts on {base.starts}.",
+        )
+    return base
+
+
+# --- Writing a decision -----------------------------------------------------------------
+
+
+def _check_every_line_is_answered(
+    change_set: ChangeSet, decision: Decision
+) -> dict[UUID, LineDecision]:
+    """A complete answer by line. Raises before anything is written if it isn't one."""
+    answers = {answer.change_id: answer for answer in decision.lines}
+    if len(answers) != len(decision.lines) or answers.keys() != {
+        line.change_id for line in change_set.lines
+    }:
+        raise Refused("decision_incomplete", "Decide every line of the proposal, once each.")
+    for line in change_set.lines:
+        answer = answers[line.change_id]
+        needs_date = answer.is_approved and line.is_conditional
+        if needs_date and answer.effective_from is None:
+            raise Refused(
+                "decision_incomplete", f"{line.term_label} needs the date its conditions were met."
+            )
+        if not needs_date and answer.effective_from is not None:
+            raise Refused(
+                "decision_incomplete",
+                f"{line.term_label} takes a date only when a conditional change is approved.",
+            )
+        if answer.is_approved == bool(answer.reject_reason):
+            raise Refused(
+                "decision_incomplete",
+                f"{line.term_label} takes a reason when it is rejected, and only then.",
+            )
+    return answers
+
+
+async def _judge(
+    conn: AsyncConnection, loan_id: str, line: ChangeLine, answer: LineDecision
+) -> LineStatus:
+    """What becomes of one line. An approved line must build on the term as it is now."""
+    if not answer.is_approved:
+        return "rejected"
+    if line.old_value_status not in ("none", "written"):
+        return "stale"
+    current = await _newest_written(conn, loan_id, line.facility_id, line.term_key)
+    starts = line.effective_from or answer.effective_from
+    if current is not None and starts is not None and starts <= current.starts:
+        raise Refused(
+            "out_of_order",
+            f"{line.term_label} ({line.facility_name}) can't change on {starts}, because its "
+            f"current value starts on {current.starts}. Nothing was written.",
+        )
+    return "applied"
+
+
+async def _write_version(
+    conn: AsyncConnection,
+    actor: Actor,
+    now: dt.datetime,
+    change_set: ChangeSet,
+    line: ChangeLine,
+    answer: LineDecision,
+) -> int:
+    """Close the current version on the day the new one starts, then write the new one."""
+    term = {
+        "loan_id": change_set.loan_id,
+        "facility_id": line.facility_id,
+        "term_key": line.term_key,
+        "starts": line.effective_from or answer.effective_from,
+    }
+    if not await _facility_exists(conn, change_set.loan_id, line.facility_id):
+        await conn.execute(
+            text(
+                "INSERT INTO loanbook.facilities (loan_id, facility_id, name) "
+                "VALUES (:loan_id, :facility_id, :name)"
+            ),
+            {
+                "loan_id": change_set.loan_id,
+                "facility_id": line.facility_id,
+                "name": line.facility_name,
+            },
+        )
+    await conn.execute(
+        text(
+            """
+            UPDATE loanbook.term_versions
+            SET valid = daterange(lower(valid), :starts)
+            WHERE loan_id = :loan_id AND facility_id = :facility_id AND term_key = :term_key
+              AND upper_inf(valid)
+            """
+        ),
+        term,
+    )
+    written = await conn.execute(
+        text(
+            """
+            INSERT INTO loanbook.term_versions
+              (loan_id, facility_id, term_key, value, valid, change_id,
+               approved_by, approved_by_name, approved_at)
+            VALUES (:loan_id, :facility_id, :term_key, CAST(:value AS jsonb),
+                    daterange(:starts, NULL), :change_id, :subject, :name, :now)
+            RETURNING term_version_id
+            """
+        ),
+        {
+            **term,
+            "value": _value_json(line.new_value),
+            "change_id": line.change_id,
+            "subject": actor.subject,
+            "name": actor.name,
+            "now": now,
+        },
+    )
+    return written.scalar_one()
+
+
+async def _repeat_result(
+    conn: AsyncConnection, actor: Actor, change_set: ChangeSet, decision_sha256: str
+) -> DecisionResult:
+    """The same person sending the same decision again gets the first result back."""
+    rows = await conn.execute(
+        text(
+            """
+            SELECT decided_by, decided_by_name, decision_sha256
+            FROM loanbook.change_sets WHERE change_set_id = :id
+            """
+        ),
+        {"id": change_set.change_set_id},
+    )
+    first = rows.mappings().one()
+    if first["decided_by"] == actor.subject and first["decision_sha256"] == decision_sha256:
+        return await _load_result(conn, change_set.change_set_id)
+    raise Refused("already_decided", f"{first['decided_by_name']} already decided this one.")
+
+
+async def _load_result(conn: AsyncConnection, change_set_id: UUID) -> DecisionResult:
+    decided = await conn.execute(
+        text(
+            """
+            SELECT change_set_id, decided_by_name, decided_at
+            FROM loanbook.change_sets WHERE change_set_id = :id
+            """
+        ),
+        {"id": change_set_id},
+    )
+    lines = await conn.execute(
+        text(
+            """
+            SELECT c.change_id, c.status, v.term_version_id
+            FROM loanbook.proposed_changes c
+            LEFT JOIN loanbook.term_versions v USING (change_id)
+            WHERE c.change_set_id = :id ORDER BY c.change_id
+            """
+        ),
+        {"id": change_set_id},
+    )
+    return DecisionResult.model_validate(
+        {**decided.mappings().one(), "lines": [dict(row) for row in lines.mappings()]}
+    )

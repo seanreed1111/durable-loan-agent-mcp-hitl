@@ -1,0 +1,168 @@
+"""The database keeps the roles apart, whatever the Python code does."""
+
+import psycopg
+import pytest
+from pydantic import SecretStr
+from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError, OperationalError
+
+from loan_desk.db import migrate, open_engine
+from loan_desk.settings import Settings
+from tests.integration.conftest import Desk
+
+pytestmark = pytest.mark.integration
+
+LOANBOOK_TABLES = (
+    "loans",
+    "facilities",
+    "term_definitions",
+    "change_sets",
+    "proposed_facilities",
+    "proposed_changes",
+    "term_versions",
+)
+
+
+async def _error(desk: Desk, role: str, *statements: str) -> str:
+    """Run the statements as a role, and return what Postgres said to the last one."""
+    async with desk.owner.connect() as conn:
+        await conn.execute(text(f"SET ROLE {role}"))
+        for statement in statements[:-1]:
+            await conn.execute(text(statement))
+        with pytest.raises(DBAPIError) as refused:
+            await conn.execute(text(statements[-1]))
+    return str(refused.value.orig)
+
+
+@pytest.mark.parametrize("role", ["desk_api", "desk_worker", "filings_app"])
+async def test_no_other_role_can_touch_the_loan_book(desk: Desk, role: str) -> None:
+    for table in LOANBOOK_TABLES:
+        for statement in (
+            f"SELECT * FROM loanbook.{table}",
+            f"INSERT INTO loanbook.{table} DEFAULT VALUES",
+            f"UPDATE loanbook.{table} SET loan_id = 'x'",
+            f"DELETE FROM loanbook.{table}",
+            f"TRUNCATE loanbook.{table}",
+        ):
+            assert "permission denied for schema loanbook" in await _error(desk, role, statement)
+
+
+@pytest.mark.parametrize("role", ["desk_api", "desk_worker"])
+async def test_the_desk_roles_cant_touch_the_audit_log(desk: Desk, role: str) -> None:
+    for statement in (
+        "SELECT * FROM audit.events",
+        "SELECT audit.append('x','x','x','x','x','ok',NULL,NULL,'{}','x')",
+    ):
+        assert "permission denied for schema audit" in await _error(desk, role, statement)
+
+
+async def test_the_loan_book_role_cant_rewrite_a_term(desk: Desk) -> None:
+    agreement, *_ = await desk.run_agent()
+    await desk.decide(agreement)
+    for statement in (
+        "UPDATE loanbook.term_versions SET value = '{}'",
+        "UPDATE loanbook.term_versions SET approved_by_name = 'Somebody else'",
+        "DELETE FROM loanbook.term_versions",
+        "TRUNCATE loanbook.term_versions CASCADE",
+        "UPDATE loanbook.term_definitions SET label = 'x'",
+        "UPDATE loanbook.loans SET borrower = 'x'",
+        "INSERT INTO loanbook.loans VALUES ('x', 'x', 'x')",
+        "DELETE FROM loanbook.proposed_changes",
+    ):
+        assert "permission denied" in await _error(desk, "loanbook_app", statement)
+
+
+async def test_even_an_allowed_update_cant_rewrite_a_written_term_or_its_quote(desk: Desk) -> None:
+    agreement, *_ = await desk.run_agent()
+    await desk.decide(agreement)
+    can_only_end = "can only be given an end date, once"
+    for valid in ("[2090-01-01,)", "[2024-02-01,2025-01-01)", "[2024-01-16,)", "empty"):
+        statement = f"UPDATE loanbook.term_versions SET valid = '{valid}'"
+        assert can_only_end in await _error(desk, "loanbook_app", statement)
+    close = "UPDATE loanbook.term_versions SET valid = '[2024-01-16,2025-01-01)'"
+    assert can_only_end in await _error(desk, "loanbook_app", close, close)
+
+    for change in ("source_quote = 'Forged words'", "status = 'rejected'"):
+        for where in ("status = 'applied'", "true"):
+            statement = f"UPDATE loanbook.proposed_changes SET {change} WHERE {where}"
+            assert "can not be edited" in await _error(desk, "loanbook_app", statement)
+
+
+async def test_a_submitted_proposal_is_frozen_in_the_database_too(desk: Desk) -> None:
+    await desk.run_agent()
+    for change in (
+        "source_quote = 'Forged words'",
+        "new_value = '{}'",
+        "effective_from = effective_from + 1",
+    ):
+        statement = f"UPDATE loanbook.proposed_changes SET {change}"
+        assert "can not be edited" in await _error(desk, "loanbook_app", statement)
+
+
+async def test_the_audit_function_ignores_the_callers_search_path(desk: Desk) -> None:
+    (function,) = await desk.rows(
+        "SELECT prosecdef, proconfig FROM pg_proc WHERE oid = 'audit.append'::regproc"
+    )
+    assert function["prosecdef"]
+    assert function["proconfig"] == ["search_path=pg_catalog"]
+
+
+async def test_app_roles_append_to_the_audit_log_only_through_its_function(desk: Desk) -> None:
+    append = "SELECT audit.append('s','n','c','filings','t','ok',NULL,NULL,'{}','x')"
+    async with desk.owner.begin() as conn:
+        await conn.execute(text("SET LOCAL ROLE filings_app"))
+        await conn.execute(text(append))
+    for role in ("filings_app", "loanbook_app"):
+        for statement in (
+            "INSERT INTO audit.events (server, tool, outcome, subject_ids, arguments_sha256) "
+            "VALUES ('x', 'x', 'ok', '{}', 'x')",
+            "UPDATE audit.events SET outcome = 'ok'",
+            "DELETE FROM audit.events",
+            "TRUNCATE audit.events",
+        ):
+            assert "permission denied" in await _error(desk, role, statement)
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "UPDATE audit.events SET actor_name = 'Nobody'",
+        "UPDATE audit.events SET actor_name = 'Nobody' WHERE false",
+        "DELETE FROM audit.events",
+        "TRUNCATE audit.events",
+    ],
+)
+async def test_even_the_owner_cant_change_an_audit_row_by_accident(
+    desk: Desk, statement: str
+) -> None:
+    assert await desk.count("audit.events") == 1  # the seed
+    replica = "SET session_replication_role = replica"  # switches ordinary triggers off
+    for statements in ((statement,), (replica, statement)):
+        assert "append-only" in await _error(desk, "desk_owner", *statements)
+    assert await desk.count("audit.events") == 1
+
+
+async def test_migrating_again_changes_nothing_but_the_password(settings: Settings) -> None:
+    await migrate(settings)
+    changed = settings.model_copy(update={"loanbook_db_password": SecretStr("new-FAKEFAKEFAKE")})
+    await migrate(changed)
+    try:
+        async with open_engine(changed, "loanbook_app") as engine, engine.connect() as conn:
+            assert await conn.scalar(text("SELECT current_user")) == "loanbook_app"
+        with pytest.raises(OperationalError, match="password authentication failed"):
+            async with open_engine(settings, "loanbook_app") as engine, engine.connect():
+                pass
+    finally:
+        await migrate(settings)  # the role belongs to the whole server, so put it back
+
+
+def test_a_role_without_a_password_cant_sign_in(settings: Settings) -> None:
+    for role in ("filings_app", "desk_api", "desk_worker"):
+        with pytest.raises(psycopg.OperationalError):
+            psycopg.connect(
+                host=settings.db_host,
+                port=settings.db_port,
+                dbname=settings.db_name,
+                user=role,
+                password="FAKEFAKEFAKE",
+            )

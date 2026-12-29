@@ -29,3 +29,8 @@ def test_ignores_variables_without_the_prefix(tmp_path: Path) -> None:
 def test_refuses_every_model_source_but_the_script(source: str) -> None:
     with pytest.raises(ValidationError):
         Settings.model_validate({"model_source": source})
+
+
+def test_self_approval_is_off_unless_switched_on() -> None:
+    assert Settings(_env_file=None).allows_self_approval is False
+    assert Settings.model_validate({"allows_self_approval": "true"}).allows_self_approval is True

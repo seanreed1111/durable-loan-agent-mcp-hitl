@@ -15,16 +15,18 @@ uv sync                      # uv 0.14.0; it installs Python 3.13
 uv run ruff check
 uv run ruff format --check
 uv run ty check
-uv run pytest                # free and offline: no API key, no model
+uv run pytest                # free and offline: no API key, no model, no Docker
+uv run pytest -m integration # a real Postgres 18, in Docker
 ```
-
-From phase 1 on, also `uv run pytest -m integration`.
 
 ## Conventions
 
 - **Settings:** one `Settings` class with the prefix `DESK_`, built once in each entry point and passed down. Never read or write environment variables anywhere else, tests included: ruff and `tests/unit/test_no_env_access.py` fail if you do. A setting with two choices is a boolean that reads as a true sentence and defaults to `false`.
 - **Model source:** `DESK_MODEL_SOURCE` is `scripted`, `local` or `claude`. Only `scripted` is accepted so far.
-- **Swappable parts** are `typing.Protocol` classes in `ports.py`, from phase 1. Every implementation passes the same contract tests.
+- **Swappable parts** are `typing.Protocol` classes in `ports.py`. Every implementation passes the same checks, in `tests/contracts.py`.
+- **Loan terms** are written by `decide_change_set` in `loanbook/service.py` and nowhere else, in one transaction with the audit row. Agent code is given a `ProposalBook`, which can't approve.
+- **Database rights** are part of the design. A new table needs its grants in the same migration and a test in `tests/integration/test_database_rights.py`. Migrations only go forward, and a merged one is never edited.
+- **Text from a filing** is untrusted. Print it only through `demo.printable`.
 - **Libraries:** SQL is written out with `sqlalchemy.text()`, HTTP uses `httpx2`, logs use structlog and never hold tokens. Add a dependency in the phase that first uses it, pinned to an exact version.
 - **Copied code:** copy from the earlier repos, never import from them. Keep a header with the source repo and commit.
 - **Secrets:** every fake key or password contains `FAKEFAKEFAKE`. No other fake secret gets past gitleaks, and a `gitleaks:allow` comment doesn't work here. Never commit a realistic one, not even in a test.

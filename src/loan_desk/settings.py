@@ -7,7 +7,7 @@ anything does. Tests build their own ``Settings`` with keyword arguments.
 
 from typing import Literal
 
-from pydantic import Field, field_validator
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 ModelSource = Literal["scripted", "local", "claude"]
@@ -26,6 +26,22 @@ class Settings(BaseSettings):
     model_source: ModelSource = Field(
         default="scripted",
         description="What plays the model: a free script, a local model, or Claude (billed).",
+    )
+    allows_self_approval: bool = Field(
+        default=False,
+        description="Lets the person whose job proposed a change also approve it.",
+    )
+
+    db_host: str = "127.0.0.1"
+    db_port: int = Field(default=5433, description="Not 5432, which is often taken already.")
+    db_name: str = "desk"
+    owner_db_password: SecretStr | None = Field(
+        default=None,
+        description="For desk_owner, which runs migrations and seeds loans. No service uses it.",
+    )
+    loanbook_db_password: SecretStr | None = Field(
+        default=None,
+        description="For loanbook_app, the only role that can write loan terms.",
     )
 
     @field_validator("model_source")

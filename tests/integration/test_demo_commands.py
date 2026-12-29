@@ -1,0 +1,162 @@
+"""The whole demo through the real `desk` command, answers typed on standard input."""
+
+import io
+from pathlib import Path
+
+import pytest
+
+from loan_desk.cli import main
+from loan_desk.settings import Settings
+from tests.support import ROOT
+
+pytestmark = pytest.mark.integration
+
+APPROVE_ALL = "a\na\na\ny\n" + "a\na\ny\n" + "a\na\na\n2026-08-15\ny\n"
+
+
+class Shell:
+    """Runs `desk` in a folder that looks like the repo and has its own .env."""
+
+    def __init__(
+        self, folder: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        self.folder = folder
+        self._monkeypatch = monkeypatch
+        self._capsys = capsys
+
+    def __call__(self, command: str, typed: str = "") -> tuple[int, str]:
+        self._monkeypatch.setattr("sys.stdin", io.StringIO(typed))
+        code = main(command.split())
+        shown = self._capsys.readouterr()
+        return code, shown.out + shown.err
+
+
+@pytest.fixture
+def shell(
+    settings: Settings,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> Shell:
+    (tmp_path / "loans").symlink_to(ROOT / "loans")
+    (tmp_path / ".env").write_text(
+        f"DESK_DB_HOST={settings.db_host}\n"
+        f"DESK_DB_PORT={settings.db_port}\n"
+        f"DESK_DB_NAME={settings.db_name}\n"
+        "DESK_OWNER_DB_PASSWORD=owner-FAKEFAKEFAKE\n"
+        "DESK_LOANBOOK_DB_PASSWORD=loanbook-FAKEFAKEFAKE\n"
+    )
+    monkeypatch.chdir(tmp_path)
+    return Shell(tmp_path, monkeypatch, capsys)
+
+
+@pytest.fixture
+def seeded(shell: Shell) -> Shell:
+    assert shell("loan seed loans/tiny-loan.toml") == (0, "Added tiny-loan.\n")
+    return shell
+
+
+def test_the_whole_demo(seeded: Shell) -> None:
+    code, shown = seeded("demo run")
+    assert code == 0
+    assert "3 proposed changes, waiting for a person" in shown
+    assert "No approved terms" in seeded("loan terms")[1]
+
+    code, shown = seeded("demo review --as Dana", APPROVE_ALL)
+    assert code == 0
+    assert "The name is typed, and nothing checks it yet." in shown
+    assert "Done: 3 filings decided." in shown
+    assert "3 approved, 0 rejected. Minimum liquidity changes on 2026-08-15." in shown
+    new = shown.split("Maturity date, Incremental Term Loan")[1].split("Old value")[0]
+    assert "New facility  \N{LEFT DOUBLE QUOTATION MARK}the Lender will make a further" in new
+
+    code, shown = seeded("loan terms --as-of 2026-12-28")
+    assert code == 0
+    maturity = shown.split("Maturity date, Initial Term Loan")[1].split("\n\n")[0]
+    assert "2029-06-30" in maturity
+    assert "by Dana, " in maturity
+    assert maturity.count(" EST") == 1
+    assert "amendment-2, section 1" in maturity
+    quote = 'From June 1, 2026, "Maturity Date" means, for the Initial Term Loan, June 30, 2029.'
+    assert quote in " ".join(maturity.split())
+    assert "Nothing checks them until sign-in exists." in shown
+
+    before = seeded("loan terms --as-of 2025-06-01")[1]
+    assert "2025-03-14 to 2026-05-31" in before
+    assert "2029-06-30" not in before
+
+
+def test_running_everything_twice_changes_nothing(seeded: Shell) -> None:
+    assert seeded("loan seed loans/tiny-loan.toml")[1].endswith("Nothing changed.\n")
+    first = seeded("demo run")
+    assert seeded("demo run") == first
+    seeded("demo review --as Dana", APPROVE_ALL)
+    terms = seeded("loan terms")
+    assert "already decided" in seeded("demo run")[1]
+    assert "Nothing is waiting" in seeded("demo review --as Dana")[1]
+    assert seeded("loan terms") == terms
+
+
+def test_the_person_who_started_the_job_cant_review_it(seeded: Shell) -> None:
+    seeded("demo run")
+    code, shown = seeded("demo review --as ALICE", APPROVE_ALL)
+    assert code == 1
+    assert "refused (self_approval)" in shown
+    with (seeded.folder / ".env").open("a") as env_file:
+        env_file.write("DESK_ALLOWS_SELF_APPROVAL=true\n")
+    assert seeded("demo review --as ALICE", APPROVE_ALL)[0] == 0
+
+
+def test_rejecting_a_line_and_what_builds_on_it(seeded: Shell) -> None:
+    seeded("demo run")
+    code, shown = seeded(
+        "demo review --as Dana",
+        "a\na\na\ny\n" + "r\n\nNot signed.\na\ny\n" + "a\na\nr\nConditions not met.\ny\n",
+    )
+    assert code == 0
+    assert "A rejection needs a reason." in shown
+    assert "so this line can't be written" in " ".join(shown.split())
+    assert "1 approved, 1 rejected." in shown
+    assert "Not written: Maturity date." in shown
+    assert "2027-01-16" in seeded("loan terms --as-of 2026-12-28")[1]
+
+
+def test_a_date_that_is_too_early_is_asked_for_again(seeded: Shell) -> None:
+    seeded("demo run")
+    second = "a\na\na\n{}\ny\n"
+    typed = "a\na\na\ny\n" + "a\na\ny\n" + second.format("soon\n2020-01-01")
+    code, shown = seeded("demo review --as Dana", typed + second.format("2026-08-15"))
+    assert code == 0
+    assert "Write the date like" in shown
+    assert "Refused: Minimum liquidity (Whole loan) can't change on 2020-01-01" in shown
+
+
+def test_stopping_halfway_keeps_what_was_recorded(seeded: Shell) -> None:
+    seeded("demo run")
+    code, shown = seeded("demo review --as Dana", "a\na\na\ny\na\nq\n")
+    assert code == 0
+    assert "Stopped." in shown
+    code, shown = seeded("demo review --as Dana", "a\na\nn\na\n")  # the input ends here
+    assert code == 1
+    assert "Not recorded." in shown
+    assert "2 filings waiting" in shown
+    assert "2027-01-16" in seeded("loan terms --as-of 2026-12-28")[1]
+
+
+def test_what_is_missing_is_explained(shell: Shell) -> None:
+    assert "adds a loan" in shell("demo run")[1]
+    assert "adds one" in shell("loan terms")[1]
+    env = (shell.folder / ".env").read_text()
+    for change, expected in (
+        (("loanbook-FAKE", "wrong-FAKE"), "can't sign in to Postgres"),
+        (("DESK_LOANBOOK_DB_PASSWORD", "UNUSED"), "DESK_LOANBOOK_DB_PASSWORD is not set"),
+        (("DESK_DB_NAME=desk_test", "DESK_DB_NAME=postgres #"), "tables are missing"),
+    ):
+        (shell.folder / ".env").write_text(env.replace(*change))
+        code, shown = shell("loan terms")
+        assert code == 1
+        assert expected in shown
+        assert "FAKEFAKEFAKE" not in shown
+    assert "loans is a folder" in shell("loan seed loans")[1]
+    (shell.folder / "loans").unlink()
+    assert "top folder of the repo" in shell("demo run")[1]
