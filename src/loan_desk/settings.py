@@ -5,6 +5,7 @@ variables: ruff's banned-api rule and ``tests/unit/test_no_env_access.py`` fail 
 anything does. Tests build their own ``Settings`` with keyword arguments.
 """
 
+from pathlib import Path
 from typing import Literal
 
 from pydantic import Field, SecretStr, field_validator
@@ -32,6 +33,15 @@ class Settings(BaseSettings):
         description="Lets the person whose job proposed a change also approve it.",
     )
 
+    agent_folder: Path = Field(
+        default=Path.home() / ".cache" / "loan-desk" / "agent",
+        description="An empty folder that the agent runs in. It can't read or write files.",
+    )
+    allows_dev_identity: bool = Field(
+        default=False,
+        description="Lets the MCP servers believe the name in a header, until sign-in exists.",
+    )
+
     db_host: str = "127.0.0.1"
     db_port: int = Field(default=5433, description="Not 5432, which is often taken already.")
     db_name: str = "desk"
@@ -42,6 +52,10 @@ class Settings(BaseSettings):
     loanbook_db_password: SecretStr | None = Field(
         default=None,
         description="For loanbook_app, the only role that can write loan terms.",
+    )
+    filings_db_password: SecretStr | None = Field(
+        default=None,
+        description="For filings_app, which can read filings and nothing else.",
     )
 
     @field_validator("model_source")

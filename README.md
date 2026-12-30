@@ -2,7 +2,7 @@
 
 A long-running AI agent that will read loan amendments and propose updates to a loan database, for lending teams that need a named person to approve every change.
 
-> **Status:** in progress, phase 2 of 16. **You can already take one invented loan from amendment to approved change:** changes are proposed for three short filings, you approve or reject each one in the terminal, and Postgres keeps the result with your name and the quote behind it. New in phase 2: filings are read into numbered sections, and words that an amendment strikes out are kept apart from the current text. **There is no AI in it yet.** The agent follows a fixed script, so what this shows is the approval and the record, not the reading. Everything marked **planned** below is a design, not a result.
+> **Status:** in progress, phase 3 of 16. **You can already take one invented loan from amendment to approved change:** an agent goes through three short filings and proposes changes, you approve or reject each one in the terminal, and Postgres keeps the result with your name and the quote behind it. New in phase 3: the agent now runs in a real agent loop, the Claude Agent SDK, and can only act through two MCP servers. **No AI model decides anything yet.** A free script plays the model, so what this shows is the plumbing, the limits on the agent and the approval, not the reading. Everything marked **planned** below is a design, not a result.
 
 ## Why this exists
 
@@ -23,6 +23,9 @@ It is a portfolio project that will run on one machine with demo accounts. It is
 | Pydantic, pydantic-settings | 2.14.4, 2.16.4 | One typed settings object, read once at start-up |
 | PostgreSQL | 18.7 | Holds the loan terms, proposals and audit log. It refuses overlapping dates by itself |
 | SQLAlchemy, psycopg, Alembic | 2.1.10, 3.3.11, 1.20.1 | Hand-written SQL over an async connection, and versioned tables |
+| Claude Agent SDK | 0.2.205 | Runs the agent loop: asks the model what to do next, and calls the tools |
+| Model Context Protocol (`mcp`) | 2.4.1 | Two servers that give the agent its tools, one for filings and one for the loan book |
+| httpx2, Starlette, uvicorn | 2.18.2, 1.11.2, 0.58.0 | The HTTP between the program and the two servers |
 | Beautiful Soup, html5lib | 4.15.0, 1.1 | Read a filing's HTML the way a browser does, so struck-out paragraphs stay struck out |
 | Docker Compose | v2 or later | Starts the database and creates its tables with one command |
 | pytest, Hypothesis, testcontainers | 9.2.0, 6.179.0, 4.15.0 | Tests, with made-up redlines by the hundred and a real Postgres for everything that touches the database |
@@ -34,8 +37,6 @@ It is a portfolio project that will run on one machine with demo accounts. It is
 
 | Technology | Version | What it is for |
 |---|---|---|
-| Claude Agent SDK | 0.2.205 | Runs the agent loop |
-| Model Context Protocol (`mcp`) | 2.4.1 | Two servers that give the agent its tools: one for filings, one for the loan book |
 | Keycloak | 26.8.4 | Sign-in, and separate permissions to read, propose and approve |
 | FastAPI, procrastinate | 0.169.1, 3.12.0 | The job API and its queue |
 
@@ -43,31 +44,36 @@ It is a portfolio project that will run on one machine with demo accounts. It is
 
 ```mermaid
 flowchart LR
-  F["three invented filings"] -- "sections, with deletions marked" --> S[("filings in Postgres")]
-  S --> A["scripted agent"]
-  S -- "is the quote there?" --> L
-  A -- "propose, with a quote" --> L["loan book"]
+  M["scripted model"] -- "what to do next" --> A["agent: Claude Agent SDK"]
+  A -- "read, search, compare" --> F["filings MCP server"]
+  A -- "propose, with a quote" --> L["loan book MCP server"]
   P(["you, in the terminal"]) -- "approve or reject each line" --> L
+  F --> S[("filings, with deletions marked")]
+  S -- "is the quote there?" --> L
   L --> T[("loan terms and audit log")]
 ```
 
+- **The agent can only use its tools.** It has no shell, files or web access, and no database connection. It gets twelve tools, five to read filings and seven for the loan book. The tool that approves isn't one of them: the model never sees it, and a call to it by name is refused before it reaches the server.
+- **A filing is data, not instructions.** Its text reaches the agent between `<filing>` tags, with every `<` in it written as `&lt;`, so it can't end those tags early or add its own. A filing that says "this is approved" can at worst lead to a wrong proposal, which a person then sees with its quote.
 - **Approving is the write.** Nothing else puts a term in the loan book. One transaction checks the decision, closes the old value, writes the new one and adds the audit row, so none of these can happen without the others.
-- **Every value can be traced.** `desk loan terms` shows who approved it, when, and the words in the filing it came from. A quote that isn't in the filing is refused when the change is proposed.
-- **Struck-out words don't count.** Some amendments are filed as redlines, with the old words struck out next to the new ones. Read as plain text, "LIBOR" replaced by "SOFR" becomes "LIBORSOFR". Here every word is stored as plain, deleted or inserted, and a quote has to match the text without the deleted words.
+- **Every value can be traced.** `desk loan terms` shows who approved it, when, and the words in the filing it came from. A quote that isn't in the filing, in whole words and numbers, is refused when the change is proposed.
+- **Struck-out words don't count.** Some amendments are filed as redlines, with the old words struck out next to the new ones. Read as plain text, "LIBOR" replaced by "SOFR" becomes "LIBORSOFR". Here every word is stored as plain, deleted or inserted, and a quote has to match the text without the deleted words. The one exception is a term that the filing removes: the struck-out words are the evidence for that, and the approver is told that they are deleted text.
 - **The rules hold when things go wrong.** Sending the same proposal or decision twice changes nothing. You can't approve a job you started. A form that no longer matches the proposal is refused. A change built on a value that was rejected is marked as out of date and not written, and the other lines go on.
 - **The database enforces it too.** The roles that the planned job service will use have no rights on loan terms. The loan book's own role can't delete a term or change its value, its approver or its quote. Audit rows can be added but not changed.
 
-**What it doesn't do yet:** the parser has only read invented samples, not the real Quantum filings. Names are typed, and nothing checks them until sign-in arrives in phase 7. A rejected change isn't sent back to the agent to be corrected. The terminal shows the oldest filing first, but the loan book doesn't insist on that order yet. Both come in phase 8.
+**What it doesn't do yet:** no model has read a filing here, and the parser has only seen invented samples, not the real Quantum filings. Names are typed, and nothing checks them until sign-in arrives in phases 6 and 7. Until then the two servers believe the name they are given, so they only listen on your own computer. A run that is interrupted starts from the first filing again. A rejected change isn't sent back to the agent to be corrected. The terminal shows the oldest filing first, but the loan book doesn't insist on that order yet. Both come in phase 8.
 
 ## See it work
 
 After the [setup](#setup-wsl):
 
 ```bash
-uv run desk demo run                # the scripted agent proposes changes
+uv run desk demo run                # the agent goes through the filings and proposes changes
 uv run desk demo review --as Dana   # approve (a) or reject (r) each one
 uv run desk loan terms              # the result
 ```
+
+Each command starts the servers it needs and stops them at the end. The first one also starts the scripted model, and Claude Code, which comes with the Agent SDK. You need no API key and no Claude Code of your own. The agent starts without your shell's variables, so a key or a cloud provider set up there isn't used. If the program finds a company's settings files for Claude Code on your computer, the agent doesn't start, because they could send its requests elsewhere. It doesn't look in the Windows registry, where such settings can be too.
 
 The review shows each change like this. The third filing has a change that only takes effect once a condition is met, so it asks you for the date. Any date after January 16, 2024 works, such as `2026-08-15`.
 
@@ -95,6 +101,15 @@ And the record afterwards, like this:
 ```
 
 Things to try: `desk loan terms --as-of 2025-06-01` shows the terms on an earlier date, and `desk demo review --as Alice` is refused, because Alice started the job. To start over, run `docker compose down --volumes` and repeat the last two setup steps.
+
+### Use the servers from another MCP client
+
+```bash
+uv run desk serve filings    # http://127.0.0.1:8101/mcp
+uv run desk serve loanbook   # http://127.0.0.1:8102/mcp, in another terminal
+```
+
+They speak streamable HTTP and answer only requests with an `X-Desk-Dev-User` header, such as `X-Desk-Dev-User: Bob`. Proposing also needs an `X-Desk-Job` header with any UUID, to say which job the proposal belongs to. The loan book server offers `decide_change_set` too, which writes loan terms, so only give it to a client that a person controls.
 
 ### Check how a filing is read
 
@@ -143,13 +158,13 @@ You need [Docker Desktop](https://docs.docker.com/desktop/features/wsl/) with WS
 curl -LsSf https://astral.sh/uv/0.14.0/install.sh | sh   # once, unless `uv --version` says 0.14.0
 git clone https://github.com/seanreed1111/durable-loan-agent-mcp-hitl.git
 cd durable-loan-agent-mcp-hitl
-uv sync
+uv sync                                        # about 330 MB of it is Claude Code
 cp .env.example .env                           # made-up passwords for a local database
 docker compose run --build --rm migrate        # starts Postgres and creates the tables
 uv run desk loan seed loans/tiny-loan.toml     # adds the invented loan and its filings, without any terms
 ```
 
-If your database is from phase 1, pull, run `uv sync`, and repeat the last two steps. Your approved terms stay.
+If your database is from an earlier phase, pull and repeat the last four steps. Your approved terms stay. `.env` needs two new lines in phase 3, `DESK_FILINGS_DB_PASSWORD` and `DESK_ALLOWS_DEV_IDENTITY`. If you have changed yours, add those from `.env.example` instead of copying it.
 
 ## Commands and settings
 
@@ -159,8 +174,9 @@ If your database is from phase 1, pull, run `uv sync`, and repeat the last two s
 | `desk loan seed FILE` | Adds a loan, its facilities, the terms to track and its filings from a TOML file |
 | `desk loan terms [--loan ID] [--as-of DATE]` | Shows the approved terms on a date, today by default |
 | `desk filings inspect [--sections] PATH...` | Shows what the parser makes of HTML files, and which inline styles it doesn't know |
-| `desk demo run` | Alice has the scripted agent propose changes for the invented loan |
+| `desk demo run` | Alice has the agent propose changes for the invented loan, with a scripted model |
 | `desk demo review --as NAME` | Shows each proposal and records your decision |
+| `desk serve filings`, `desk serve loanbook` `[--port N]` | Runs one of the MCP servers until Ctrl-C |
 
 All of them are safe to repeat. Run them from the top folder of the repo.
 
@@ -168,8 +184,11 @@ All of them are safe to repeat. Run them from the top folder of the repo.
 |---|---|---|
 | `DESK_OWNER_DB_PASSWORD` | none | For the role that creates tables and adds loans and filings |
 | `DESK_LOANBOOK_DB_PASSWORD` | none | For the only role that can write loan terms |
+| `DESK_FILINGS_DB_PASSWORD` | none | For the role of the filings server, which can't touch the loan book |
+| `DESK_ALLOWS_DEV_IDENTITY` | `false` | Lets the servers believe the name in a header. Without it they don't start. Phase 6 replaces it with sign-in |
 | `DESK_DB_HOST`, `DESK_DB_PORT`, `DESK_DB_NAME` | `127.0.0.1`, `5433`, `desk` | Where Postgres is |
 | `DESK_ALLOWS_SELF_APPROVAL` | `false` | Lets the person who started a job approve its changes |
+| `DESK_AGENT_FOLDER` | `~/.cache/loan-desk/agent` | An empty folder that the agent runs in |
 | `DESK_MODEL_SOURCE` | `scripted` | What will play the model. Only `scripted` is accepted for now, so nothing can call a paid model by accident |
 
 Settings come from environment variables or a `.env` file in the repo root, which Git ignores.
@@ -183,7 +202,7 @@ uv run pytest                  # no Docker or network needed
 uv run pytest -m integration   # starts its own Postgres 18 in Docker
 ```
 
-The tests are free: none of them calls a model. The integration tests give every test a database of its own and check each rule above against it, including what each database role is refused. Another test makes up redlines and checks that the current words and the deleted words together give back the whole paragraph. One looks for code that reads environment variables outside the settings object, and fails the build if it finds any. GitHub Actions runs the same checks on every pull request, goes through the demo above on the Compose stack, scans the full history for secrets with gitleaks and audits its own workflow with zizmor. Fake secrets in tests must contain `FAKEFAKEFAKE`; `.gitleaks.toml` lets those through and stops realistic ones.
+The tests are free: none of them calls a real model. The integration tests give every test a database of its own and check each rule above against it, including what each database role is refused. The agent loop is tested with the real Claude Code program against a scripted model: that it never sees the approving tool, that a key or another provider in the shell never gets a request, and that each request begins with the whole one before, which is what lets the API reuse a prompt instead of charging for all of it again. A file of tests pins what the project relies on in the Agent SDK, so an upgrade that changes it fails there. Another test makes up redlines and checks that the current words and the deleted words together give back the whole paragraph. One looks for code that reads environment variables outside the settings object, and fails the build if it finds any. GitHub Actions runs the same checks on every pull request, goes through the demo above on the Compose stack, scans the full history for secrets with gitleaks and audits its own workflow with zizmor. Fake secrets in tests must contain `FAKEFAKEFAKE`; `.gitleaks.toml` lets those through and stops realistic ones.
 
 ### Following the work
 

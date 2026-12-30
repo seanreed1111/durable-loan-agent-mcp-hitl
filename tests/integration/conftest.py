@@ -18,7 +18,8 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
 from testcontainers.community.postgres import PostgresContainer
 
-from loan_desk.agent.scripted import ScriptedAgent, read_script
+from loan_desk.agent.options import ServerUrls
+from loan_desk.agent.scripted import read_script
 from loan_desk.clock import SystemClock
 from loan_desk.db import migrate, open_engine
 from loan_desk.filings.load import load_filings, read_filings
@@ -26,7 +27,9 @@ from loan_desk.filings.store import PostgresFilingStore
 from loan_desk.loanbook.models import ChangeSet, Decision, DecisionResult, LineDecision
 from loan_desk.loanbook.seed import seed_loan
 from loan_desk.loanbook.service import PostgresLoanBook
+from loan_desk.mcp_servers.serving import serve_filings, serve_loan_book
 from loan_desk.settings import Settings
+from tests.direct_agent import DirectAgent
 from tests.support import ALICE, DANA, LOAN, TINY_LOAN_SCRIPT, tiny_loan
 
 IMAGE = "postgres:18.7"  # the same as compose.yaml
@@ -58,6 +61,8 @@ def template() -> Generator[Settings]:
                 "db_name": TEMPLATE,
                 "owner_db_password": "owner-FAKEFAKEFAKE",
                 "loanbook_db_password": "loanbook-FAKEFAKEFAKE",
+                "filings_db_password": "filings-FAKEFAKEFAKE",
+                "allows_dev_identity": True,
             }
         )
         asyncio.run(migrate(settings))
@@ -95,7 +100,7 @@ class Desk:
         self.job_id = uuid4()
         self.filings = PostgresFilingStore(app)
         self.loan_book = PostgresLoanBook(app, self.filings, SystemClock())
-        self.agent = ScriptedAgent(read_script(TINY_LOAN_SCRIPT), self.filings, self.loan_book)
+        self.agent = DirectAgent(read_script(TINY_LOAN_SCRIPT), self.filings, self.loan_book)
 
     async def run_agent(self) -> list[ChangeSet]:
         return list((await self.agent.run(ALICE, self.job_id, LOAN)).change_sets)
@@ -130,3 +135,13 @@ async def desk(settings: Settings, owner: AsyncEngine) -> AsyncGenerator[Desk]:
     await load_filings(owner, LOAN, read_filings(tiny_loan()))
     async with open_engine(settings, "loanbook_app") as app:
         yield Desk(settings, app, owner)
+
+
+@pytest.fixture
+async def servers(desk: Desk) -> AsyncGenerator[ServerUrls]:
+    """Both MCP servers over HTTP, on the test's database."""
+    async with (
+        serve_filings(desk.settings) as filings,
+        serve_loan_book(desk.settings) as loan_book,
+    ):
+        yield ServerUrls(filings=filings, loan_book=loan_book)

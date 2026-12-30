@@ -1,18 +1,26 @@
-"""An agent that follows a script. It costs nothing and always proposes the same changes.
+"""A model that follows a script, for the free runs. It always proposes the same changes.
 
-It stands in for a model: it goes through the loan's filings in order and proposes what the
-script says about each. It doesn't understand the text. The loan book treats it like any other
-agent, so a quote that isn't in the filing is refused. Phase 3 puts a real agent loop here.
+It plays the model in a real agent loop: Claude Code asks it what to do next, and it answers with a
+tool call. It doesn't understand the text. The loan book treats its proposals like any others, so
+a quote that isn't in the filing is refused.
+
+It keeps no state. What comes next follows from the conversation in the request, so a conversation
+that is carried on somewhere else goes on in the same place.
 """
 
+import re
 import tomllib
+from collections.abc import Iterator
 from pathlib import Path
-from uuid import UUID
+from typing import Any
 
 from pydantic import BaseModel, ConfigDict
 
-from loan_desk.loanbook.models import Actor, ChangeSet, ProposedFacility, ProposedLine
-from loan_desk.ports import AgentReport, FilingStore, ProposalBook
+from loan_desk.agent.scripted_api import Block, Request, call, say
+from loan_desk.loanbook.models import ProposedFacility, ProposedLine
+
+_PROMPT = re.compile(r"^Loan: (?P<loan_id>\S+)\nFiling: (?P<document_id>\S+)$", re.MULTILINE)
+_DATED = re.compile(r"^Dated: (\S+)$", re.MULTILINE)
 
 
 class ScriptedFiling(BaseModel):
@@ -33,31 +41,64 @@ def read_script(path: Path) -> Script:
     return Script.model_validate(tomllib.loads(path.read_text(encoding="utf-8")))
 
 
-class ScriptedAgent:
-    """Works through every filing without waiting for approvals in between."""
-
-    def __init__(self, script: Script, filings: FilingStore, loan_book: ProposalBook) -> None:
+class ScriptedModel:
+    def __init__(self, script: Script) -> None:
         self._script = {filing.document_id: filing for filing in script.filings}
-        self._filings = filings
-        self._loan_book = loan_book
 
-    async def run(self, actor: Actor, job_id: UUID, loan_id: str) -> AgentReport:
-        change_sets: list[ChangeSet] = []
-        for filing in await self._filings.list_filings(loan_id):
-            found = self._script.get(filing.document_id)
-            if found is None:
-                raise LookupError(f"The script has nothing for {filing.document_id}.")
-            if found.lines:
-                await self._loan_book.propose_changes(
-                    actor, job_id, loan_id, filing.document_id, found.lines, found.facilities
-                )
-            change_sets.append(
-                await self._loan_book.submit_change_set(
-                    actor,
-                    job_id,
-                    loan_id,
-                    filing.document_id,
-                    has_no_changes=not found.lines,
-                )
+    def __call__(self, request: Request) -> list[Block]:
+        blocks = list(_blocks(request))
+        prompts = [i for i, (_, b) in enumerate(blocks) if _PROMPT.search(b.get("text", ""))]
+        if not prompts:
+            return [say("There is no filing to work on.")]
+        prompt = blocks[prompts[-1]][1]["text"]
+        since = [block for _, block in blocks[prompts[-1] :]]
+        failed = [b for b in since if b["type"] == "tool_result" and b.get("is_error")]
+        if failed:
+            return [say(f"I can't go on. A tool answered: {_text(failed[-1])}")]
+
+        steps = self._steps(prompt, is_first=len(prompts) == 1)
+        done = sum(block["type"] == "tool_use" for block in since)
+        return [steps[done]] if done < len(steps) else [say("This filing is done.")]
+
+    def _steps(self, prompt: str, *, is_first: bool) -> list[Block]:
+        """The tool calls for one filing, in order."""
+        found, dated = _PROMPT.search(prompt), _DATED.search(prompt)
+        assert found is not None
+        names = found.groupdict()
+        filing = self._script.get(names["document_id"])
+        if filing is None:
+            return [say(f"The script has nothing for {names['document_id']}.")]
+        loan = {"loan_id": names["loan_id"]}
+        steps = [call("mcp__loanbook__list_term_definitions", **loan)] if is_first else []
+        steps.append(call("mcp__filings__get_outline", **names))
+        steps += [
+            call("mcp__filings__read_section", **names, section_id=section_id)
+            for section_id in dict.fromkeys(line.source_section for line in filing.lines)
+        ]
+        if dated:
+            steps.append(
+                call("mcp__loanbook__get_terms", **loan, as_of=dated[1], includes_pending=True)
             )
-        return AgentReport(change_sets=tuple(change_sets))
+        if filing.lines:
+            proposal = filing.model_dump(mode="json", include={"lines", "facilities"})
+            steps.append(call("mcp__loanbook__propose_changes", **names, **proposal))
+        steps.append(
+            call("mcp__loanbook__submit_change_set", **names, has_no_changes=not filing.lines)
+        )
+        return steps
+
+
+def _blocks(request: Request) -> Iterator[tuple[str, dict[str, Any]]]:
+    for message in request["messages"]:
+        content = message["content"]
+        if isinstance(content, str):
+            content = [{"type": "text", "text": content}]
+        for block in content:
+            yield message["role"], block
+
+
+def _text(result: Block) -> str:
+    content = result.get("content", "")
+    if isinstance(content, str):
+        return content
+    return " ".join(block.get("text", "") for block in content)

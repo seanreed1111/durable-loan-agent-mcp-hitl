@@ -74,6 +74,21 @@ async def test_the_loan_book_role_cant_rewrite_a_term(desk: Desk) -> None:
         assert "permission denied" in await _error(desk, "loanbook_app", statement)
 
 
+async def test_only_a_removed_term_can_be_stored_with_a_quote_of_deleted_text(desk: Desk) -> None:
+    await desk.run_agent()
+    statement = "UPDATE loanbook.proposed_changes SET quotes_deleted_text = true"
+    assert "can not be edited" in await _error(desk, "loanbook_app", statement)
+    copy = """
+        INSERT INTO loanbook.proposed_changes
+          (change_id, change_set_id, facility_id, term_key, new_value, is_conditional,
+           source_section, source_quote, quotes_deleted_text, agent_reason, status)
+        SELECT uuidv7(), change_set_id, 'other', term_key, new_value, true, source_section,
+               source_quote, true, agent_reason, 'pending'
+        FROM loanbook.proposed_changes LIMIT 1
+    """
+    assert "only_a_removed_term_quotes" in await _error(desk, "loanbook_app", copy)
+
+
 async def test_even_an_allowed_update_cant_rewrite_a_written_term_or_its_quote(desk: Desk) -> None:
     agreement, *_ = await desk.run_agent()
     await desk.decide(agreement)

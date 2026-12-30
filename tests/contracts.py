@@ -6,8 +6,10 @@ A new implementation calls the same check from its own test.
 import datetime as dt
 from uuid import uuid4
 
-from loan_desk.loanbook.models import Actor, Decision, LineDecision
-from loan_desk.ports import AgentRunner, Clock, FilingStore, LoanBook
+import pytest
+
+from loan_desk.loanbook.models import Actor, Decision, LineDecision, Refused
+from loan_desk.ports import AgentRunner, ApprovalBook, Clock, FilingStore, LoanBook
 
 
 def check_clock(clock: Clock) -> None:
@@ -27,9 +29,26 @@ async def check_filing_store(store: FilingStore, loan_id: str) -> None:
         assert sections
         assert all(section.text for section in sections)
         assert len({section.section_id for section in sections}) == len(sections)
+        outline = await store.get_outline(loan_id, filing.document_id)
+        assert [(s.section_id, s.heading) for s in outline] == [
+            (s.section_id, s.heading) for s in sections
+        ]
+        assert all(summary.length > 0 for summary in outline)
+        for section in sections:
+            assert section == await store.read_section(
+                loan_id, filing.document_id, section.section_id
+            )
+            heading = section.text.splitlines()[0]
+            hits = await store.search(loan_id, f'"{heading}"', document_id=filing.document_id)
+            assert section.section_id in {hit.section_id for hit in hits}
     assert await store.list_filings("no-such-loan") == []
     assert await store.list_sections(loan_id, "no-such-filing") == []
     assert await store.list_sections("no-such-loan", filings[0].document_id) == []
+    assert await store.get_outline(loan_id, "no-such-filing") == []
+    assert await store.read_section(loan_id, filings[0].document_id, "no-such-section") is None
+    assert await store.search(loan_id, "xylophone") == []
+    assert await store.search("no-such-loan", "maturity") == []
+    assert len(await store.search(loan_id, "maturity or agreement", limit=2)) == 2
 
 
 async def check_agent_runner(agent: AgentRunner, store: FilingStore, actor: Actor) -> None:
@@ -49,20 +68,44 @@ async def check_loan_book(
     loan_id, today = "tiny-loan", dt.date(2026, 12, 28)
     assert loan_id in {loan.loan_id for loan in await loan_book.list_loans()}
 
+    tracked = await loan_book.get_tracked_terms(loan_id)
+    assert {"all", "initial"} == {facility.facility_id for facility in tracked.facilities}
+
     first = (await agent.run(analyst, uuid4(), loan_id)).change_sets[0]
     assert first in await loan_book.get_change_sets(loan_id, status="pending")
+    assert {line.term_key for line in first.lines} <= {term.term_key for term in tracked.terms}
     assert await loan_book.get_terms(loan_id, today) == []
 
+    await check_approval_book(loan_book, loan_book, approver)
+    terms = await loan_book.get_terms(loan_id, today)
+    assert {t.term_key for t in terms} == {line.term_key for line in first.lines}
+    assert {t.approved_by_name for t in terms} == {approver.name}
+    assert {t.source_quote for t in terms} == {line.source_quote for line in first.lines}
+    for term in terms:
+        history = await loan_book.get_term_history(loan_id, term.facility_id, term.term_key)
+        assert history == [term]
+    assert await loan_book.get_term_history(loan_id, "initial", "no_such_term") == []
+
+
+async def check_approval_book(book: ApprovalBook, record: LoanBook, approver: Actor) -> None:
+    """The oldest pending proposal can be read, approved once, and found in the record."""
+    loan_id, today = "tiny-loan", dt.date(2026, 12, 28)
+    first, *others = await book.get_change_sets(loan_id, status="pending")
     assert first.payload_sha256 is not None
     decision = Decision(
         change_set_id=first.change_set_id,
         payload_sha256=first.payload_sha256,
         lines=tuple(LineDecision(change_id=x.change_id, is_approved=True) for x in first.lines),
     )
-    result = await loan_book.decide_change_set(approver, decision)
-    assert await loan_book.decide_change_set(approver, decision) == result
+    with pytest.raises(Refused) as refused:
+        await book.decide_change_set(approver, decision.model_copy(update={"lines": ()}))
+    assert refused.value.code == "decision_incomplete"
+    assert await record.get_terms(loan_id, today) == []
 
-    terms = await loan_book.get_terms(loan_id, today)
-    assert {t.term_key for t in terms} == {line.term_key for line in first.lines}
+    result = await book.decide_change_set(approver, decision)
+    assert {line.status for line in result.lines} == {"applied"}
+    assert await book.decide_change_set(approver, decision) == result
+    assert await book.get_change_sets(loan_id, status="decided") != []
+    assert len(await book.get_change_sets(loan_id, status="pending")) == len(others)
+    terms = await record.get_terms(loan_id, today)
     assert {t.approved_by_name for t in terms} == {approver.name}
-    assert {t.source_quote for t in terms} == {line.source_quote for line in first.lines}
