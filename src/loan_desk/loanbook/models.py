@@ -25,6 +25,7 @@ RefusalCode = Literal[
     "already_written",
     "decision_incomplete",
     "has_lines",
+    "is_built_on",
     "needs_redo",
     "no_lines",
     "not_found",

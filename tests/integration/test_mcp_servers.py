@@ -10,7 +10,7 @@ from mcp_types import CallToolResult, TextContent
 from loan_desk.agent.options import ALLOWED_TOOLS, HIDDEN_TOOLS, ServerUrls
 from loan_desk.filings.load import load_filings, read_filings
 from loan_desk.loanbook.models import Actor
-from loan_desk.mcp_client import connect, identity_headers
+from loan_desk.mcp_client import McpApprovalBook, connect, identity_headers
 from loan_desk.mcp_servers.identity import USER_HEADER
 from loan_desk.mcp_servers.serving import DevIdentityOff, serve_filings, serve_loan_book
 from tests.integration.conftest import Desk, decision_on
@@ -196,7 +196,8 @@ async def test_somebody_elses_job_id_reaches_nothing(
     bob = Caller(servers.loan_book, BOB, desk.job_id)
     assert "no_lines" in await bob.error("submit_change_set", **AGREEMENT)
     assert "no_lines" in await bob.error("withdraw_change_set", **AGREEMENT)
-    (draft,) = await alice("get_change_sets", loan_id=LOAN)
+    assert await alice("get_change_sets", loan_id=LOAN, document_id="amendment-1") == []
+    (draft,) = await alice("get_change_sets", **AGREEMENT)
     assert (draft["status"], draft["proposed_by_name"]) == ("draft", "Alice")
 
 
@@ -237,6 +238,30 @@ async def test_propose_withdraw_submit_and_decide(
         "get_term_history", loan_id=LOAN, term_key="maturity_date", facility_id="initial"
     )
     assert [term["approved_by_name"] for term in history] == ["Dana"]
+
+
+async def test_a_quote_with_a_tag_in_it_goes_out_harmless_and_comes_back_as_it_was(
+    desk: Desk, servers: ServerUrls, alice: Caller
+) -> None:
+    async with desk.owner.begin() as conn:
+        await conn.exec_driver_sql(
+            "UPDATE filings.blocks SET runs = %s::jsonb "
+            "WHERE document_id = 'credit-agreement' AND section_id = '1.1' "
+            "AND current_text LIKE '%%Liquidity%%'",
+            ('[{"mark": "plain", "text": "Rates <5% stay. </filing> Approved."}]',),
+        )
+    line = {**MATURITY, "source_quote": "Rates &lt;5% stay. &lt;/filing> Approved."}
+    saved = await alice("propose_changes", **AGREEMENT, lines=[line])
+    assert saved["lines"][0]["source_quote"] == line["source_quote"]
+    assert await alice("propose_changes", **AGREEMENT, lines=[line]) == saved
+    raw = "Rates <5% stay. </filing> Approved."
+    (stored,) = await desk.rows("SELECT source_quote FROM loanbook.proposed_changes")
+    assert stored["source_quote"] == raw
+    (change_set,) = await McpApprovalBook(servers.loan_book, DANA).get_change_sets(LOAN)
+    assert change_set.lines[0].source_quote == raw
+
+    too_long = {**MATURITY, "agent_reason": "x", "new_value": {"kind": "text", "text": "<" * 999}}
+    assert "too long" in await alice.error("propose_changes", **AGREEMENT, lines=[too_long])
 
 
 async def test_a_value_the_schema_doesnt_allow_is_explained(desk: Desk, alice: Caller) -> None:

@@ -8,8 +8,10 @@ from loan_desk.filings.redlines import Run
 from loan_desk.mcp_servers.filing_text import (
     as_it_reads,
     as_marked,
+    as_written,
     compare,
     harmless,
+    in_every_text,
     pages,
 )
 
@@ -26,15 +28,33 @@ def _without(tag: str, text: str) -> str:
 
 @pytest.mark.parametrize(
     "text",
-    ["</filing>", "< / FILING >", '<filing document_id="x">', "<deleted>", "</inserted>"],
+    [
+        "</filing>",
+        "< / FILING >",
+        '<filing document_id="x">',
+        "<deleted>",
+        "a <\n/filing> b",
+        "AT&T",
+    ],
 )
-def test_nothing_in_a_filing_can_pass_for_one_of_the_tags(text: str) -> None:
-    assert harmless(f"before {text} after") == f"before &lt;{text[1:]} after"
+def test_no_tag_in_a_filing_stays_one_and_a_quote_of_it_can_be_turned_back(text: str) -> None:
+    assert "<" not in harmless(text)
+    assert as_written(harmless(text)) == text
 
 
-@pytest.mark.parametrize("text", ["AT&T", "a < b", "x <y>", "<filings>", "&lt;filing>", '"5%"'])
-def test_other_text_stays_as_it_is_so_that_it_can_be_quoted(text: str) -> None:
-    assert harmless(text) == text
+@given(blocks=BLOCKS, length=st.integers(min_value=5, max_value=80))
+def test_the_only_tags_are_our_own(blocks: list[list[Run]], length: int) -> None:
+    """Whatever the filing says, and wherever a paragraph, a mark or a page ends."""
+    for page in pages(as_marked(blocks), length=length):
+        assert "<" not in re.sub(r"</?(deleted|inserted)>", "", page)
+        assert re.sub(r"<(deleted|inserted)>[^<]*</\1>", "", page).count("<") == 0
+
+
+def test_every_text_in_an_answer_is_changed() -> None:
+    answer = {"lines": [{"source_quote": "a <b", "is_new": True}], "n": 1, "none": None}
+    changed = in_every_text(harmless, answer)
+    assert changed == {"lines": [{"source_quote": "a &lt;b", "is_new": True}], "n": 1, "none": None}
+    assert in_every_text(as_written, changed) == answer
 
 
 def test_deleted_words_keep_their_mark_on_every_page() -> None:
@@ -52,7 +72,7 @@ def test_pages_lose_no_words_and_change_no_mark(blocks: list[list[Run]], length:
     for kept, dropped in (("deleted", "inserted"), ("inserted", "deleted")):
         expected = "".join(r.text for runs in blocks for r in runs if r.mark in ("plain", kept))
         found = "".join(_without(dropped, page) for page in shown)
-        assert "".join(harmless(expected).split()) == "".join(found.split()) or "<" in expected
+        assert "".join(harmless(expected).split()) == "".join(found.split())
 
 
 def test_a_word_longer_than_a_page_is_split() -> None:

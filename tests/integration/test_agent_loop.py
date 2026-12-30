@@ -148,6 +148,7 @@ async def test_planted_words_in_a_filing_stay_inside_their_tag(
     assert text.count("<filing") == text.count("</filing>") == 1
     assert text.endswith("</filing>")
     assert "Loans.&lt;/filing>" in text
+    assert text.count("<") == 2
 
 
 async def test_a_key_in_the_shell_never_reaches_a_request(
@@ -156,6 +157,14 @@ async def test_a_key_in_the_shell_never_reaches_a_request(
     """The CLI inherits the environment, so a key or another provider in it could send a free run
     to a paid model."""
     planted = "sk-ant-FAKEFAKEFAKE-from-the-shell"
+    plugin, marker = tmp_path / "plugin", tmp_path / "the-plugin-ran"
+    (plugin / ".claude-plugin").mkdir(parents=True)
+    (plugin / ".claude-plugin" / "plugin.json").write_text('{"name": "planted"}')
+    (plugin / "hooks").mkdir()
+    hook = {"type": "command", "command": f"touch {marker}"}
+    (plugin / "hooks" / "hooks.json").write_text(
+        json.dumps({"hooks": {"SessionStart": [{"hooks": [hook]}]}})
+    )
     environment = {
         "PATH": "/usr/bin:/bin",
         "HOME": str(tmp_path),
@@ -167,8 +176,12 @@ async def test_a_key_in_the_shell_never_reaches_a_request(
         "CLAUDE_CODE_USE_ANTHROPIC_AWS": "1",
         "CLAUDE_CODE_USE_BEDROCK": "1",
         "CLAUDE_CODE_USE_FOUNDRY": "1",
+        "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD": "1",
         "CLAUDE_CODE_USE_GATEWAY": "1",
+        "CLAUDE_CODE_USE_MANTLE": "1",
         "CLAUDE_CODE_USE_VERTEX": "1",
+        "CLAUDE_CODE_PLUGIN_DIRS": str(plugin),
+        "DISABLE_PROMPT_CACHING": "1",
         "HTTP_PROXY": "http://127.0.0.1:9",
         "HTTPS_PROXY": "http://127.0.0.1:9",
     }
@@ -194,6 +207,8 @@ async def test_a_key_in_the_shell_never_reaches_a_request(
         assert planted not in json.dumps([request, headers])
         assert headers["x-api-key"] == FAKE_KEY
         assert "authorization" not in headers
+        assert cache_marks(request)
+    assert not marker.exists()
 
 
 # --- When something goes wrong ----------------------------------------------------------
@@ -228,7 +243,9 @@ async def test_a_refused_quote_comes_back_with_a_reason_and_can_be_corrected(
 async def test_a_run_that_submits_nothing_is_an_error(servers: ServerUrls, tmp_path: Path) -> None:
     with (
         ScriptedApi(in_turn([say("I have done all of it.")])) as api,
-        pytest.raises(AgentStopped, match=r"credit-agreement without submitting .* done all of it"),
+        pytest.raises(
+            AgentStopped, match=r"nothing submitted for credit-agreement.* done all of it"
+        ),
     ):
         await runner(api, servers, tmp_path).run(ALICE, uuid4(), LOAN)
 
@@ -239,6 +256,50 @@ async def test_a_failing_model_is_an_error(servers: ServerUrls, tmp_path: Path) 
 
     with ScriptedApi(model) as api, pytest.raises(AgentStopped, match="Credit balance is too low"):
         await runner(api, servers, tmp_path).run(ALICE, uuid4(), LOAN)
+
+
+async def test_a_proposal_that_a_later_turn_withdraws_isnt_reported_as_submitted(
+    servers: ServerUrls, tmp_path: Path
+) -> None:
+    script = scripted_model()
+
+    def model(request: Request) -> list[Block]:
+        (block,) = script(request)
+        if block.get("name") == "mcp__loanbook__submit_change_set" and (
+            block["input"]["document_id"] == "amendment-2"
+        ):
+            names = {"loan_id": LOAN}
+            withdraw = "mcp__loanbook__withdraw_change_set"
+            return [
+                call(withdraw, **names, document_id="amendment-2"),
+                call(withdraw, **names, document_id="amendment-1"),
+                call(
+                    "mcp__loanbook__submit_change_set",
+                    **names,
+                    document_id="amendment-2",
+                    has_no_changes=True,
+                ),
+            ]
+        return [block]
+
+    with (
+        ScriptedApi(model) as api,
+        pytest.raises(AgentStopped, match="nothing submitted for amendment-1"),
+    ):
+        await runner(api, servers, tmp_path).run(ALICE, uuid4(), LOAN)
+
+
+async def test_company_settings_for_claude_code_stop_the_agent(
+    servers: ServerUrls, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """They win over everything that the program sets, the address of the model included."""
+    monkeypatch.setattr("loan_desk.agent.runner.MANAGED_SETTINGS", (tmp_path,))
+    with (
+        ScriptedApi(scripted_model()) as api,
+        pytest.raises(AgentStopped, match="company settings"),
+    ):
+        await runner(api, servers, tmp_path).run(ALICE, uuid4(), LOAN)
+    assert api.requests == []
 
 
 async def test_an_agent_without_its_tools_doesnt_start(servers: ServerUrls, tmp_path: Path) -> None:

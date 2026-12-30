@@ -11,6 +11,7 @@ from uuid import UUID, uuid4
 from claude_agent_sdk import ClaudeAgentOptions, ClaudeSDKClient, Message
 from mcp.server.mcpserver import Context, MCPServer
 
+from loan_desk.agent.launcher import write_launcher
 from loan_desk.agent.options import ModelConnection, ServerUrls, agent_options
 from loan_desk.agent.prompts import SYSTEM_PROMPT
 from loan_desk.agent.scripted_api import Block, Request
@@ -71,7 +72,8 @@ def options_for(
         config_folder=config_folder,
         system_prompt=system_prompt,
     )
-    return replace(options, env={**options.env, **(env or {})}, **changes)
+    env = {**options.env, **(env or {})}
+    return replace(options, env=env, cli_path=write_launcher(config_folder, env), **changes)
 
 
 async def run(options: ClaudeAgentOptions, *prompts: str) -> list[Message]:

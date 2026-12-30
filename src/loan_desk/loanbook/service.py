@@ -376,6 +376,12 @@ class PostgresLoanBook:
                     f"The proposal for {document_id} is {existing.status}, so it can't be "
                     "withdrawn.",
                 )
+            if later := await _find_what_builds_on(conn, existing.change_set_id):
+                raise Refused(
+                    "is_built_on",
+                    f"The proposal for {', '.join(later)} builds on the one for {document_id}. "
+                    f"Withdraw {later[0]} first, and propose both again.",
+                )
             for table in ("proposed_changes", "change_sets"):
                 await conn.execute(
                     text(
@@ -600,18 +606,17 @@ async def _load_change_set(conn: AsyncConnection, change_set_id: UUID) -> Change
     )
     # The old value is the one the line builds on. It is out of date when the newest written
     # version isn't that one, unless the line it builds on is still waiting for a decision.
-    # A new facility has its name in this set, or in an earlier set of the same person and job. If
-    # that set has been withdrawn, the line can't be written either.
+    # A facility that the loan doesn't have yet is named by the proposal that the line points to.
+    # The line is out of date too if the loan has that facility by now under another name.
     # change_id is a version 7 UUID, so sorting by it gives the order the lines were proposed in.
     lines = await conn.execute(
         text(
             """
             SELECT c.change_id, c.facility_id, c.term_key, d.label AS term_label,
-                   coalesce(f.name, new_facility.name) AS facility_name,
+                   coalesce(new_facility.name, f.name) AS facility_name,
                    coalesce(v.value, earlier.new_value) AS old_value,
-                   CASE WHEN earlier.status = 'pending' AND NOT (f.name IS NULL
-                             AND new_facility.is_withdrawn) THEN 'pending'
-                        WHEN f.name IS NULL AND new_facility.is_withdrawn THEN 'out_of_date'
+                   CASE WHEN f.name <> new_facility.name THEN 'out_of_date'
+                        WHEN earlier.status = 'pending' THEN 'pending'
                         WHEN (current.term_version_id = c.base_term_version_id
                               OR current.change_id = c.base_change_id) THEN 'written'
                         WHEN coalesce(c.base_change_id, current.change_id) IS NULL
@@ -636,16 +641,9 @@ async def _load_change_set(conn: AsyncConnection, change_set_id: UUID) -> Change
             ) current ON true
             LEFT JOIN loanbook.facilities f
               ON f.loan_id = s.loan_id AND f.facility_id = c.facility_id
-            LEFT JOIN LATERAL (
-              SELECT p.name, p.source_quote,
-                     ps.status = 'withdrawn' AND s.status <> 'withdrawn' AS is_withdrawn
-              FROM loanbook.proposed_facilities p
-              JOIN loanbook.change_sets ps USING (change_set_id)
-              WHERE p.facility_id = c.facility_id
-                AND ps.proposed_by = s.proposed_by AND ps.job_id = s.job_id
-                AND ps.loan_id = s.loan_id AND ps.document_order <= s.document_order
-              ORDER BY ps.status = 'withdrawn', ps.document_order DESC, ps.revision DESC LIMIT 1
-            ) new_facility ON true
+            LEFT JOIN loanbook.proposed_facilities new_facility
+              ON new_facility.change_set_id = c.facility_change_set_id
+              AND new_facility.facility_id = c.facility_id
             WHERE c.change_set_id = :id
             ORDER BY c.change_id
             """
@@ -659,6 +657,24 @@ async def _load_change_set(conn: AsyncConnection, change_set_id: UUID) -> Change
             "lines": [dict(row) for row in lines.mappings()],
         }
     )
+
+
+async def _find_what_builds_on(conn: AsyncConnection, change_set_id: UUID) -> Sequence[str]:
+    """The filings whose undecided proposals rest on this one, latest first."""
+    found = await conn.scalars(
+        text(
+            """
+            SELECT s.document_id FROM loanbook.proposed_changes c
+            JOIN loanbook.change_sets s USING (change_set_id)
+            LEFT JOIN loanbook.proposed_changes base ON base.change_id = c.base_change_id
+            WHERE :id IN (base.change_set_id, c.facility_change_set_id)
+              AND s.change_set_id <> :id AND s.status IN ('draft', 'pending')
+            GROUP BY s.document_id, s.document_order ORDER BY s.document_order DESC
+            """
+        ),
+        {"id": change_set_id},
+    )
+    return found.all()
 
 
 async def _newest_written(
@@ -788,23 +804,26 @@ async def _save_line(
 ) -> None:
     """Check one line and save it in the draft, replacing an earlier line for the same term."""
     await _check_term(conn, line)
-    await _check_facility(conn, actor, job_id, loan_id, filing, line.facility_id)
+    facility_set_id = await _find_facility(
+        conn, actor, job_id, loan_id, filing, change_set_id, line.facility_id
+    )
     quotes_deleted_text = _check_quote(line, section)
     base = await _find_base(
         conn, actor, job_id, loan_id, filing, line.facility_id, line.term_key, line.effective_from
     )
-    if line.new_value.kind == base.value_kind == "removed":
-        raise Refused("nothing_to_remove", f"{line.term_key} has no value to remove.")
+    _check_removal(line, base)
     await conn.execute(
         text(
             """
             INSERT INTO loanbook.proposed_changes
               (change_id, change_set_id, facility_id, term_key, new_value, is_conditional,
                effective_from, base_term_version_id, base_change_id,
-               source_section, source_quote, quotes_deleted_text, agent_reason, status)
+               source_section, source_quote, quotes_deleted_text, facility_change_set_id,
+               agent_reason, status)
             VALUES (uuidv7(), :change_set_id, :facility_id, :term_key, CAST(:new_value AS jsonb),
                     :is_conditional, :effective_from, :base_term_version_id, :base_change_id,
-                    :source_section, :source_quote, :quotes_deleted_text, :agent_reason, 'pending')
+                    :source_section, :source_quote, :quotes_deleted_text, :facility_set_id,
+                    :agent_reason, 'pending')
             ON CONFLICT (change_set_id, facility_id, term_key) DO UPDATE SET
               new_value = excluded.new_value, is_conditional = excluded.is_conditional,
               effective_from = excluded.effective_from,
@@ -812,6 +831,7 @@ async def _save_line(
               base_change_id = excluded.base_change_id,
               source_section = excluded.source_section, source_quote = excluded.source_quote,
               quotes_deleted_text = excluded.quotes_deleted_text,
+              facility_change_set_id = excluded.facility_change_set_id,
               agent_reason = excluded.agent_reason
             """
         ),
@@ -827,6 +847,7 @@ async def _save_line(
             "source_section": line.source_section,
             "source_quote": line.source_quote,
             "quotes_deleted_text": quotes_deleted_text,
+            "facility_set_id": facility_set_id,
             "agent_reason": line.agent_reason,
         },
     )
@@ -844,6 +865,7 @@ async def _refresh_base(
     base = await _find_base(
         conn, actor, job_id, loan_id, filing, line.facility_id, line.term_key, line.effective_from
     )
+    _check_removal(line, base)
     await conn.execute(
         text(
             """
@@ -858,6 +880,11 @@ async def _refresh_base(
             "base_change_id": base.change_id,
         },
     )
+
+
+def _check_removal(line: ProposedLine | ChangeLine, base: _Base) -> None:
+    if line.new_value.kind == base.value_kind == "removed":
+        raise Refused("nothing_to_remove", f"{line.term_key} has no value to remove.")
 
 
 async def _check_term(conn: AsyncConnection, line: ProposedLine) -> None:
@@ -884,26 +911,29 @@ async def _check_term(conn: AsyncConnection, line: ProposedLine) -> None:
         raise Refused("wrong_facility", f"{line.term_key} {wanted}, not '{line.facility_id}'.")
 
 
-async def _check_facility(
+async def _find_facility(
     conn: AsyncConnection,
     actor: Actor,
     job_id: UUID,
     loan_id: str,
     filing: Filing,
+    change_set_id: UUID,
     facility_id: str,
-) -> None:
-    """It exists, or this person's job proposed it in this filing or an earlier one."""
+) -> UUID | None:
+    """The proposal that adds the facility: this one, or a submitted one of the same job for an
+    earlier filing. None if the loan has the facility."""
     if await _facility_exists(conn, loan_id, facility_id):
-        return
-    is_proposed = await conn.scalar(
+        return None
+    found = await conn.scalar(
         text(
             """
-            SELECT EXISTS (
-              SELECT FROM loanbook.proposed_facilities p
-              JOIN loanbook.change_sets s USING (change_set_id)
-              WHERE p.facility_id = :facility_id AND s.loan_id = :loan_id
-                AND s.proposed_by = :subject AND s.job_id = :job_id
-                AND s.document_order <= :document_order AND s.status <> 'withdrawn')
+            SELECT s.change_set_id FROM loanbook.proposed_facilities p
+            JOIN loanbook.change_sets s USING (change_set_id)
+            WHERE p.facility_id = :facility_id AND s.loan_id = :loan_id
+              AND s.proposed_by = :subject AND s.job_id = :job_id
+              AND (s.change_set_id = :change_set_id
+                   OR s.document_order < :document_order AND s.status IN ('pending', 'decided'))
+            ORDER BY s.document_order DESC LIMIT 1
             """
         ),
         {
@@ -911,14 +941,16 @@ async def _check_facility(
             "loan_id": loan_id,
             "subject": actor.subject,
             "job_id": job_id,
+            "change_set_id": change_set_id,
             "document_order": filing.document_order,
         },
     )
-    if not is_proposed:
+    if found is None:
         raise Refused(
             "unknown_facility",
             f"There is no facility {facility_id}. Propose it with its name and a quote first.",
         )
+    return found
 
 
 def _check_quote(line: ProposedLine, section: Section | None) -> bool:

@@ -1,14 +1,19 @@
 """Is a quote really in the filing, and does the filing still say it?"""
 
+import re
+from collections.abc import Iterator, Set
+from itertools import pairwise
 from typing import Literal
 
 from loan_desk.ports import Section
 
 QuoteMatch = Literal["current", "deleted"]
+_WORD = re.compile(r"\w+(?:[.,]\d+)*")  # 5,000,000 is one word
 
 
 def find_quote(section: Section, quote: str) -> QuoteMatch | None:
-    """Exact words in order. Only line breaks and runs of spaces may differ.
+    """Exact, whole words in order. Only line breaks and runs of spaces may differ. "6.50%" isn't
+    a quote of "16.50%".
 
     ``current`` means that the section says it now. ``deleted`` means that it said so before this
     redline, and that at least one of the quoted words was struck out.
@@ -16,7 +21,8 @@ def find_quote(section: Section, quote: str) -> QuoteMatch | None:
     wanted = " ".join(quote.split())
     if not wanted:
         return None
-    if wanted in " ".join(section.text.split()):
+    now = " ".join(section.text.split())
+    if any(_places(now, wanted)):
         return "current"
 
     # The section as it was: with the deleted words, without the inserted ones.
@@ -25,14 +31,32 @@ def find_quote(section: Section, quote: str) -> QuoteMatch | None:
         for run in runs:
             if run.mark != "inserted":
                 before += [(character, run.mark == "deleted") for character in run.text]
+            elif run.text != run.text.strip():  # the space next to it separated words before, too
+                before.append((" ", False))
         before.append((" ", False))
     text, is_deleted = _single_spaces(before)
+    # Old and new words often touch, as in "Closing Datewith respect to". The mark parts them.
+    edges = {i for i, (one, two) in enumerate(pairwise(is_deleted), start=1) if one != two}
+    if any(any(is_deleted[place]) for place in _places(text, wanted, edges)):
+        return "deleted"
+    return None
+
+
+def _places(text: str, wanted: str, edges: Set[int] = frozenset()) -> Iterator[slice]:
+    """Where the words are, leaving out places that start or end inside a word or a number."""
     start = text.find(wanted)
     while start >= 0:
-        if any(is_deleted[start : start + len(wanted)]):
-            return "deleted"
+        end = start + len(wanted)
+        if all(place in edges or not _is_inside_a_word(text, place) for place in (start, end)):
+            yield slice(start, end)
         start = text.find(wanted, start + 1)
-    return None
+
+
+def _is_inside_a_word(text: str, place: int) -> bool:
+    left = text.rfind(" ", 0, place) + 1
+    right = text.find(" ", place)
+    around = text[left : right if right >= 0 else len(text)]
+    return any(word.start() < place - left < word.end() for word in _WORD.finditer(around))
 
 
 def _single_spaces(characters: list[tuple[str, bool]]) -> tuple[str, list[bool]]:

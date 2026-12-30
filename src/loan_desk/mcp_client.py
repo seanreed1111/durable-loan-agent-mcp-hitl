@@ -25,6 +25,7 @@ from loan_desk.loanbook.models import (
     Refused,
     SetStatus,
 )
+from loan_desk.mcp_servers.filing_text import as_written, in_every_text
 from loan_desk.mcp_servers.identity import JOB_HEADER, USER_HEADER, encoded_name
 from loan_desk.ports import Filing
 
@@ -56,7 +57,7 @@ async def _call(url: str, actor: Actor, tool: str, **arguments: object) -> Any:
 
 
 def _answer(tool: str, result: CallToolResult) -> Any:
-    answer = result.structured_content or {}
+    answer = in_every_text(as_written, result.structured_content or {})
     if not result.is_error:
         return answer
     if answer.get("refused") in get_args(RefusalCode):

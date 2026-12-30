@@ -1,9 +1,10 @@
-"""Filing text as the agent gets it: inside tags, in pages, with its own tags made harmless.
+"""Filing text as the agent gets it: inside tags, in pages, and without any tags of its own.
 
-A filing is untrusted. Its text always arrives between ``<filing>`` and ``</filing>``, and anything
-in it that looks like one of the tags used here has its ``<`` replaced, so the text can't end early
-or pretend that words were deleted. Everything else stays as it is, because the agent has to
-copy quotes word for word.
+A filing is untrusted. Its text always arrives between ``<filing>`` and ``</filing>``, with every
+``<`` in it shown as ``&lt;``. So the only tags are the ones from here, and the text can't end early
+or pretend that words were deleted. Everything else stays as it is, because the agent has to copy
+quotes word for word. ``as_written`` turns its copy back. The loan book's
+answers hold quotes too, as JSON, and get the same treatment.
 
 The idea is from github.com/seanreed1111/agentic-credit-rag at
 09bed911187a9362c2cd767411ea08ad82b63879, format_chunks in tools.py.
@@ -11,8 +12,8 @@ The idea is from github.com/seanreed1111/agentic-credit-rag at
 
 import difflib
 import re
-from collections.abc import Iterable, Iterator, Sequence
-from typing import Literal
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from typing import Any, Literal
 
 from loan_desk.filings.redlines import Mark, Run
 
@@ -20,12 +21,26 @@ PAGE_LENGTH = 12_000  # characters of filing text, about 3,000 tokens
 Piece = tuple[Mark | Literal["unchanged"], str]  # an unchanged piece holds a number of paragraphs
 Paragraph = Sequence[Piece]
 
-_OUR_TAG = re.compile(r"<(?=\s*/?\s*(?:filing|deleted|inserted|unchanged)\b)", re.IGNORECASE)
 _WORDS = re.compile(r"\S+|\s+")
 
 
 def harmless(text: str) -> str:
-    return _OUR_TAG.sub("&lt;", text)
+    return text.replace("<", "&lt;")
+
+
+def as_written(quote: str) -> str:
+    return quote.replace("&lt;", "<")
+
+
+def in_every_text(change: Callable[[str], str], value: Any) -> Any:
+    """The same JSON value with every text in it changed. Names of fields stay."""
+    if isinstance(value, str):
+        return change(value)
+    if isinstance(value, dict):
+        return {name: in_every_text(change, item) for name, item in value.items()}
+    if isinstance(value, list):
+        return [in_every_text(change, item) for item in value]
+    return value
 
 
 def as_it_reads(text: str) -> list[Paragraph]:

@@ -124,7 +124,8 @@ class ProposalBook(Protocol):
     async def withdraw_change_set(
         self, actor: Actor, job_id: UUID, loan_id: str, document_id: str
     ) -> ChangeSet:
-        """Take back what this job proposed for one filing, before a decision. Safe to repeat."""
+        """Take back what this job proposed for one filing, before a decision and before anything
+        else builds on it. Safe to repeat."""
         ...
 
 

@@ -149,6 +149,9 @@ async def test_compaction_can_be_forced_steered_and_resumed(tmp_path: Path) -> N
     assert boundary["pre_tokens"] > 60_000 > 20_000 > boundary["post_tokens"]
     (summary,) = [i for i, request in enumerate(requests) if _is_summary_request(request)]
     assert "KEEP-THE-DATES" in json.dumps(requests[summary])  # not documented anywhere
+    # It asks for the summary at the end of the same conversation, so the cache is used once more.
+    # Its last message is the tool result that the request before is still waiting for.
+    assert begins_with(blocks(requests[summary]), blocks(requests[summary - 1]))
     # What a hook adds after compaction reaches the model one request late.
     assert "JOB-STATE-AGAIN" not in json.dumps(requests[summary + 1])
     assert "JOB-STATE-AGAIN" in json.dumps(requests[summary + 2])
@@ -198,8 +201,8 @@ async def test_after_a_kill_inside_a_tool_call_the_model_hears_that_it_isnt_know
                 start_new_session=True,
             )
             await asyncio.wait_for(started.wait(), 30)
-            await _until((tmp_path / "session.jsonl").exists)
-            await asyncio.sleep(0.5)  # the store gets the tool call shortly after the server does
+            stored = tmp_path / "session.jsonl"  # gets the call shortly after the server does
+            await _until(lambda: stored.exists() and '"tool_use"' in stored.read_text())
             os.killpg(process.pid, signal.SIGKILL)
             await process.wait()
 

@@ -20,6 +20,7 @@ from claude_agent_sdk import (
     TextBlock,
 )
 
+from loan_desk.agent.launcher import MANAGED_SETTINGS
 from loan_desk.agent.options import ALLOWED_TOOLS, ModelConnection, ServerUrls, agent_options
 from loan_desk.agent.prompts import filing_prompt
 from loan_desk.loanbook.models import Actor, ChangeSet
@@ -42,9 +43,9 @@ class SdkAgentRunner:
         self._working_folder = working_folder
 
     async def run(self, actor: Actor, job_id: UUID, loan_id: str) -> AgentReport:
+        _check_computer()
         filings = await McpFilings(self._servers.filings, actor).list_filings(loan_id)
         self._working_folder.mkdir(parents=True, exist_ok=True)
-        change_sets: list[ChangeSet] = []
         with TemporaryDirectory(prefix="loan-desk-") as config_folder:
             options = agent_options(
                 self._model,
@@ -59,11 +60,13 @@ class SdkAgentRunner:
                     for filing in filings:
                         await client.query(filing_prompt(loan_id, filing))
                         said = await _finish_turn(client, filing)
-                        change_sets.append(
-                            await self._submitted(actor, job_id, loan_id, filing, said)
-                        )
+                        await self._submitted(actor, job_id, loan_id, filing, said)
             except ClaudeSDKError as error:
                 raise AgentStopped(f"Claude Code stopped: {error}") from error
+        # Asked again, because a later turn may have withdrawn what an earlier one submitted.
+        change_sets = [
+            await self._submitted(actor, job_id, loan_id, filing, "") for filing in filings
+        ]
         return AgentReport(change_sets=tuple(change_sets))
 
     async def _submitted(
@@ -81,7 +84,7 @@ class SdkAgentRunner:
         ]
         if not own:
             raise AgentStopped(
-                f"The agent ended its turn on {filing.document_id} without submitting anything. "
+                f"The agent stopped with nothing submitted for {filing.document_id}. "
                 f"It said: {said or 'nothing'}"
             )
         return max(own, key=lambda change_set: change_set.revision)
@@ -101,6 +104,15 @@ async def _finish_turn(client: ClaudeSDKClient, filing: Filing) -> str:
                 f"{message.result or said or 'no reason given'}"
             )
     return said
+
+
+def _check_computer() -> None:
+    for place in MANAGED_SETTINGS:
+        if place.exists():
+            raise AgentStopped(
+                f"This computer has company settings for Claude Code, in {place}. They could send "
+                "the agent's requests to another address, so the agent doesn't start here."
+            )
 
 
 def _check_tools(tools: Sequence[str]) -> None:

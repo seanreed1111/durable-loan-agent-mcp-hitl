@@ -38,10 +38,41 @@ REDLINE = _section(
         ("The Borrower will report quarter.", None),  # was there, but no quoted word is deleted
         ("the borrower will keep", None),
         ("   ", None),
+        ("OFR Provisions", None),  # starts inside a word
+        ("3.2 SOFR Prov", None),
+        ("Liquidity of $5,000", None),  # ends inside a number
     ],
 )
 def test_what_a_quote_matches(quote: str, found: str | None) -> None:
     assert find_quote(REDLINE, quote) == found
+
+
+@pytest.mark.parametrize(
+    ("text", "quote", "found"),
+    [
+        ("Margin is 16.50% per annum.", "6.50% per annum", None),
+        ("Margin is 16.50% per annum.", "16.50% per annum", "current"),
+        ("a loan of $25,000,000.", "5,000,000", None),
+        ("a loan of $25,000,000.", "000,000", None),
+        ("a loan of $25,000,000.", "$25,000,000", "current"),
+        ("unable to pay", "able to pay", None),
+        ("unable to pay, or able to pay", "able to pay", "current"),
+        ("a non-default rate", "default rate", "current"),
+    ],
+)
+def test_a_quote_has_whole_words_and_numbers(text: str, quote: str, found: str | None) -> None:
+    assert find_quote(_section([("plain", text)]), quote) == found
+
+
+def test_a_space_that_came_with_an_inserted_word_separated_words_before_too() -> None:
+    section = _section([("deleted", "LIBOR"), ("inserted", "SOFR "), ("plain", "plus")])
+    assert find_quote(section, "LIBOR plus") == "deleted"
+
+
+def test_words_that_only_touch_because_of_the_redline_are_whole() -> None:
+    section = _section([("deleted", "the Closing Date"), ("plain", "with respect to all Loans")])
+    assert find_quote(section, "the Closing Date") == "deleted"
+    assert find_quote(section, "the Closing Dat") is None
 
 
 def test_the_deleted_one_of_two_places_is_found() -> None:
@@ -69,8 +100,13 @@ def test_a_piece_of_the_current_text_is_always_current(
     section = Section(section_id="1", heading="1", blocks=tuple(tuple(runs) for runs in blocks))
     text = "\n".join(filter(None, map(current_text, section.blocks)))
     start = data.draw(st.integers(0, len(text)))
-    piece = text[start : data.draw(st.integers(start, len(text)))]
-    if piece.strip():
+    end = data.draw(st.integers(start, len(text)))
+    piece = text[start:end]
+    is_whole = all(
+        place in (0, len(text)) or text[place - 1].isspace() or text[place].isspace()
+        for place in (start, end)
+    )
+    if piece.strip() and is_whole:
         assert find_quote(section, piece) == "current"
 
 

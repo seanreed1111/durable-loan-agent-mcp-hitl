@@ -70,4 +70,4 @@ def job_id(ctx: Context[Any, Any]) -> UUID:
     try:
         return UUID((ctx.headers or {}).get(JOB_HEADER, ""))
     except ValueError:
-        raise ToolError(f"This call belongs to no job: {JOB_HEADER} is missing.") from None
+        raise ToolError(f"This call belongs to no job: {JOB_HEADER} has to be a UUID.") from None

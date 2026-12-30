@@ -136,6 +136,12 @@ def _name(raw: str) -> str:
     return name
 
 
+def _port(raw: str) -> int:
+    if not raw.isdecimal() or int(raw) > 65535:
+        raise argparse.ArgumentTypeError("write a port from 0 to 65535")
+    return int(raw)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="desk",
@@ -188,7 +194,7 @@ def build_parser() -> argparse.ArgumentParser:
     ):
         command = servers.add_parser(name, help=does)
         command.add_argument(
-            "--port", type=int, default=port, help=f"on 127.0.0.1 (default: {port})"
+            "--port", type=_port, default=port, help=f"on 127.0.0.1 (default: {port})"
         )
         command.set_defaults(run=serve, server=server)
 
@@ -265,9 +271,12 @@ def _run(command: Command, settings: Settings, args: argparse.Namespace) -> int:
             "Start it and set it up with: docker compose run --build --rm migrate"
         )
     except ProgrammingError as error:
-        if getattr(error.orig, "sqlstate", None) not in {"3F000", "42P01", "42883"}:
+        if getattr(error.orig, "sqlstate", None) not in {"3F000", "42P01", "42703", "42883"}:
             raise
-        problem = "the tables are missing. Run: docker compose run --build --rm migrate"
+        problem = (
+            "tables are missing or from an earlier version. "
+            "Run: docker compose run --build --rm migrate"
+        )
     print(f"desk: {problem}", file=sys.stderr)
     return 1
 

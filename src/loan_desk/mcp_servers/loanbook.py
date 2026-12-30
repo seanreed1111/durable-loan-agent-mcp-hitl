@@ -7,12 +7,13 @@ and are never arguments, so nothing the model writes can change them. The agent 
 
 import datetime as dt
 import functools
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from typing import Annotated, Any
 
 from mcp.server.mcpserver import Context, MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp_types import CallToolResult, TextContent, ToolAnnotations
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from loan_desk import __version__
 from loan_desk.loanbook.models import (
@@ -27,6 +28,7 @@ from loan_desk.loanbook.models import (
     TrackedTerms,
 )
 from loan_desk.loanbook.values import TermValue
+from loan_desk.mcp_servers.filing_text import as_written, harmless, in_every_text
 from loan_desk.mcp_servers.identity import caller, job_id
 from loan_desk.ports import LoanBook
 
@@ -58,11 +60,25 @@ class Terms(BaseModel):
     pending: tuple[PendingTerm, ...]  # in filing order
 
 
+def shown[M: BaseModel](answer: M) -> M:
+    """The answer with the texts in it made harmless: some are quotes from a filing."""
+    return type(answer).model_validate(in_every_text(harmless, answer.model_dump(mode="json")))
+
+
+def _with_real_quotes[M: (ProposedLine, ProposedFacility)](items: Sequence[M]) -> list[M]:
+    try:
+        for item in items:
+            shown(item)  # what is saved has to fit when it is shown again
+    except ValidationError as error:
+        raise ToolError("A text is too long once each < in it is written as &lt;.") from error
+    return [i.model_copy(update={"source_quote": as_written(i.source_quote)}) for i in items]
+
+
 def refusal(refused: Refused) -> CallToolResult:
     """A refusal as a result the model can read, with the code for a program to act on."""
     return CallToolResult(
-        content=[TextContent(type="text", text=f"Refused ({refused.code}): {refused}")],
-        structured_content={"refused": refused.code, "message": str(refused)},
+        content=[TextContent(type="text", text=harmless(f"Refused ({refused.code}): {refused}"))],
+        structured_content={"refused": refused.code, "message": harmless(str(refused))},
         is_error=True,
     )
 
@@ -95,7 +111,8 @@ def loan_book_server(loan_book: LoanBook) -> MCPServer:
         ],
     ) -> list[LoanTerm]:
         """Every approved value that a term has had, oldest first."""
-        return list(await loan_book.get_term_history(loan_id, facility_id, term_key))
+        history = await loan_book.get_term_history(loan_id, facility_id, term_key)
+        return [shown(term) for term in history]
 
     @server.tool(annotations=_READ_ONLY)
     async def get_terms(
@@ -117,9 +134,8 @@ def loan_book_server(loan_book: LoanBook) -> MCPServer:
                 for line in change_set.lines
                 if line.status == "pending"
             ]
-        return Terms(
-            approved=tuple(await loan_book.get_terms(loan_id, as_of)), pending=tuple(pending)
-        )
+        approved = tuple(await loan_book.get_terms(loan_id, as_of))
+        return shown(Terms(approved=approved, pending=tuple(pending)))
 
     @server.tool(annotations=_READ_ONLY)
     async def get_change_sets(
@@ -127,9 +143,16 @@ def loan_book_server(loan_book: LoanBook) -> MCPServer:
         status: Annotated[
             SetStatus | None, Field(description="Leave it out for every status.")
         ] = None,
+        document_id: Annotated[
+            str | None, Field(description="One filing. Leave it out for all, which can be long.")
+        ] = None,
     ) -> list[ChangeSet]:
         """What has been proposed for the loan and what was decided, in filing order."""
-        return list(await loan_book.get_change_sets(loan_id, status=status))
+        return [
+            shown(change_set)
+            for change_set in await loan_book.get_change_sets(loan_id, status=status)
+            if document_id in (None, change_set.document_id)
+        ]
 
     @server.tool(annotations=_SAFE_TO_REPEAT)
     @_explains_refusals
@@ -147,9 +170,15 @@ def loan_book_server(loan_book: LoanBook) -> MCPServer:
 
         The same line again changes nothing. Another value for the same term replaces the line.
         """
-        return await loan_book.propose_changes(
-            caller(ctx), job_id(ctx), loan_id, document_id, lines, facilities
+        saved = await loan_book.propose_changes(
+            caller(ctx),
+            job_id(ctx),
+            loan_id,
+            document_id,
+            _with_real_quotes(lines),
+            _with_real_quotes(facilities),
         )
+        return shown(saved)
 
     @server.tool(annotations=_SAFE_TO_REPEAT)
     @_explains_refusals
@@ -165,18 +194,23 @@ def loan_book_server(loan_book: LoanBook) -> MCPServer:
 
         The draft can't be changed after this.
         """
-        return await loan_book.submit_change_set(
+        submitted = await loan_book.submit_change_set(
             caller(ctx), job_id(ctx), loan_id, document_id, has_no_changes=has_no_changes
         )
+        return shown(submitted)
 
     @server.tool(annotations=_SAFE_TO_REPEAT)
     @_explains_refusals
     async def withdraw_change_set(
         loan_id: LoanId, document_id: DocumentId, ctx: Context
     ) -> ChangeSet:
-        """Take back what this job proposed for one filing, to propose it again. Only works before
-        a person has decided."""
-        return await loan_book.withdraw_change_set(caller(ctx), job_id(ctx), loan_id, document_id)
+        """Take back what this job proposed for one filing, to propose it again.
+
+        Only works before a person has decided, and before a later filing builds on it.
+        """
+        return shown(
+            await loan_book.withdraw_change_set(caller(ctx), job_id(ctx), loan_id, document_id)
+        )
 
     @server.tool(annotations=_SAFE_TO_REPEAT)
     @_explains_refusals

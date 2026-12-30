@@ -165,7 +165,7 @@ def test_what_is_missing_is_explained(shell: Shell) -> None:
     for change, expected in (
         (("loanbook-FAKE", "wrong-FAKE"), "can't sign in to Postgres"),
         (("DESK_LOANBOOK_DB_PASSWORD", "UNUSED"), "DESK_LOANBOOK_DB_PASSWORD is not set"),
-        (("DESK_DB_NAME=desk_test", "DESK_DB_NAME=postgres #"), "tables are missing"),
+        (("DESK_DB_NAME=desk_test", "DESK_DB_NAME=postgres #"), "tables are missing or"),
     ):
         (shell.folder / ".env").write_text(env.replace(*change))
         for command in ("loan terms", "demo review --as Dana"):
@@ -186,11 +186,14 @@ def test_a_server_runs_until_ctrl_c(seeded: Shell) -> None:
         stderr=subprocess.PIPE,
         text=True,
     )
-    assert server.stdout is not None
-    assert re.match(r"Listening on http://127\.0\.0\.1:\d+/mcp, ", server.stdout.readline())
-    server.send_signal(signal.SIGINT)
-    assert server.communicate(timeout=10) == ("Stopped.\n", "")
-    assert server.returncode == 0
+    try:
+        assert server.stdout is not None
+        assert re.match(r"Listening on http://127\.0\.0\.1:\d+/mcp, ", server.stdout.readline())
+        server.send_signal(signal.SIGINT)
+        assert server.communicate(timeout=10) == ("Stopped.\n", "")
+        assert server.returncode == 0
+    finally:
+        server.kill()
 
     with socket.create_server(("127.0.0.1", 0)) as taken:
         code, shown = seeded(f"serve loanbook --port {taken.getsockname()[1]}")

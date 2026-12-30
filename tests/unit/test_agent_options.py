@@ -1,7 +1,13 @@
 import json
+import subprocess
 from pathlib import Path
 from uuid import UUID
 
+import pytest
+from claude_agent_sdk import ClaudeAgentOptions
+
+from loan_desk.agent import launcher
+from loan_desk.agent.launcher import BUNDLED_CLI, write_launcher
 from loan_desk.agent.options import HIDDEN_TOOLS, ModelConnection, ServerUrls, agent_options
 from loan_desk.mcp_servers.identity import typed_actor
 
@@ -13,19 +19,19 @@ SIGN_IN = (
 )
 
 
-def _options(name: str = "Alice"):
+def _options(name: str, folder: Path) -> ClaudeAgentOptions:
     return agent_options(
         ModelConnection(base_url="http://127.0.0.1:1", api_key="sk-ant-FAKEFAKEFAKE"),
         ServerUrls(filings="http://127.0.0.1:2/mcp", loan_book="http://127.0.0.1:3/mcp"),
         typed_actor(name),
         UUID(int=1),
         working_folder=Path("/work"),
-        config_folder=Path("/config"),
+        config_folder=folder,
     )
 
 
-def test_the_agent_has_no_tools_of_its_own_and_reads_no_settings() -> None:
-    options = _options()
+def test_the_agent_has_no_tools_of_its_own_and_reads_no_settings(tmp_path: Path) -> None:
+    options = _options("Alice", tmp_path)
     assert options.tools == options.setting_sources == options.skills == []
     assert options.permission_mode == "dontAsk"
     assert options.strict_mcp_config
@@ -36,8 +42,8 @@ def test_the_agent_has_no_tools_of_its_own_and_reads_no_settings() -> None:
     assert "mcp__loanbook__decide_change_set" in HIDDEN_TOOLS
 
 
-def test_all_four_sign_in_variables_are_always_set() -> None:
-    env = _options().env
+def test_all_four_sign_in_variables_are_always_set(tmp_path: Path) -> None:
+    env = _options("Alice", tmp_path).env
     assert {name: env[name] for name in SIGN_IN} == {
         "ANTHROPIC_API_KEY": "sk-ant-FAKEFAKEFAKE",
         "ANTHROPIC_AUTH_TOKEN": "",
@@ -46,9 +52,44 @@ def test_all_four_sign_in_variables_are_always_set() -> None:
     }
 
 
-def test_a_name_cant_name_another_variable() -> None:
+def test_a_name_cant_name_another_variable(tmp_path: Path) -> None:
     """The CLI fills in ``${NAME}`` in a header, so a person's name must never hold one."""
-    options = _options("${ANTHROPIC_API_KEY}")
+    options = _options("${ANTHROPIC_API_KEY}", tmp_path)
     assert isinstance(options.mcp_servers, dict)
     assert "ANTHROPIC" not in json.dumps(options.mcp_servers)
     assert "$" not in options.env["DESK_HEADER_X_DESK_DEV_USER"]
+
+
+def test_the_five_minute_cache_is_asked_for_and_every_tool_is_listed(tmp_path: Path) -> None:
+    env = _options("Alice", tmp_path).env
+    assert env["FORCE_PROMPT_CACHING_5M"] == "1"
+    assert env["ENABLE_TOOL_SEARCH"] == "false"
+
+
+def test_the_launcher_passes_on_what_it_knows_and_nothing_else(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert BUNDLED_CLI.is_file()
+    fake_cli = tmp_path / "it's a program"
+    fake_cli.write_text('#!/bin/sh\nenv\necho "arguments: $#, $2"\n')
+    fake_cli.chmod(0o700)
+    monkeypatch.setattr(launcher, "BUNDLED_CLI", fake_cli)
+    shell = {
+        "PATH": "/usr/bin:/bin",
+        "OURS": "two\nlines=kept",
+        "CLAUDE_CODE_USE_SOMETHING_NEW": "1",
+        "lower_case": "x",
+        "MULTI": "a\nOURS=forged",
+        "IFS": "S",
+    }
+    done = subprocess.run(
+        [write_launcher(tmp_path, ["OURS"]), "--flag", "a  b"],
+        env=shell,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "OURS=two\nlines=kept\n" in done.stdout
+    assert "arguments: 2, a  b" in done.stdout
+    for gone in ("SOMETHING_NEW", "lower_case", "MULTI", "forged", "IFS"):
+        assert gone not in done.stdout
