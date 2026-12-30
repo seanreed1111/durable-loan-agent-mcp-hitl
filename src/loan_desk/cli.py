@@ -116,7 +116,6 @@ async def worker(settings: Settings, _: argparse.Namespace) -> None:
                 agent,
                 lambda job: McpJobBook(settings.loanbook_url, typed_actor(job.started_by_name)),
                 limits,
-                settings.model_source,
             )
             print("Waiting for jobs. Ctrl-C stops the worker.", flush=True)
             with _stops_when_told():

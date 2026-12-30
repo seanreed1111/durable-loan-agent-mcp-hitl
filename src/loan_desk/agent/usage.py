@@ -1,7 +1,8 @@
 """Works out what each model reply cost, from the messages of the Agent SDK.
 
 The SDK reports a cost only at the end of a turn, and a run that is stopped before that never
-reports it. So this counts every reply when it ends. Three things need care:
+reports it. So this counts every reply when it ends. Only one that is cut off in the middle, by a
+cancel or a kill, is missing. Three things need care:
 
 - The token count on the SDK's reply message is a placeholder. The real one is in the stream events.
 - Summing up a conversation that has grown too long is a model call that shows up as no reply. It

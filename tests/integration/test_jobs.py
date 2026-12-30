@@ -7,15 +7,18 @@ The agent follows its script straight on the loan book here, so these tests are 
 import asyncio
 import datetime as dt
 from collections.abc import AsyncGenerator, Collection
+from contextlib import asynccontextmanager
 from decimal import Decimal
+from typing import Any, Literal
 from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncConnection
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from loan_desk.agent.runner import AgentStopped
-from loan_desk.jobs.events import add_event, events_after
+from loan_desk.jobs.events import events_after
 from loan_desk.jobs.states import (
     ACTIVE,
     MOVES,
@@ -24,8 +27,8 @@ from loan_desk.jobs.states import (
     MoveRefused,
     WaitingFor,
     change_state,
-    lock_job,
 )
+from loan_desk.jobs.worker import _JobLog
 from loan_desk.loanbook.models import Actor, ChangeSet, LineDecision, Refused
 from loan_desk.ports import AgentReport, RunLog
 from tests.contracts import check_job_queue
@@ -199,29 +202,51 @@ async def test_an_older_claim_cant_change_the_job(jobs: JobDesk) -> None:
 
 
 async def test_polling_misses_nothing_while_events_are_added(jobs: JobDesk) -> None:
-    """Four programs add events at once, and a client that asks for what is new sees each once."""
+    """Four writers add events at once, and a client that asks for what is new sees each once."""
     job = await jobs.started()
+    async with jobs.worker_engine.begin() as conn:
+        claimed = await change_state(conn, id_of(job), "running")
+    log = _JobLog(jobs.worker_engine, claimed, jobs.limits)
 
     async def add(writer: int) -> None:
         for number in range(15):
-            async with jobs.worker_engine.begin() as conn:
-                await lock_job(conn, id_of(job))
-                await add_event(
-                    conn, id_of(job), "filing_started", document_id=f"{writer}-{number}"
-                )
-                await asyncio.sleep(0.001 * writer)
+            await log.filing_started(f"{writer}-{number}")
 
     writers = [asyncio.create_task(add(writer)) for writer in range(4)]
     seen: list[dict] = []
     after = 0
-    while len(seen) < 61:
+    while len(seen) < 62:
         page = await jobs.get(f"{job}/events?after={after}")
         seen += page["events"]
         after = page["last_event_no"]
-    await asyncio.gather(*writers)
-    assert [event["event_no"] for event in seen] == list(range(1, 62))
-    assert len({event["details"].get("document_id") for event in seen}) == 61
-    assert await jobs.get(f"{job}/events?after=61") == {"events": [], "last_event_no": 61}
+        if all(writer.done() for writer in writers):
+            await asyncio.gather(*writers)  # and if one failed, this says so
+    assert [event["event_no"] for event in seen] == list(range(1, 63))
+    assert len({event["details"].get("document_id") for event in seen} - {None}) == 60
+    assert await jobs.get(f"{job}/events?after=62") == {"events": [], "last_event_no": 62}
+
+
+async def test_a_view_of_a_job_is_from_one_moment(jobs: JobDesk) -> None:
+    """Its state and its last event always match, so a client can start polling from there."""
+    job = await jobs.started()
+    done = asyncio.Event()
+
+    async def go_back_and_forth() -> None:
+        for _ in range(150):
+            for to in ("running", "queued"):
+                async with jobs.worker_engine.begin() as conn:
+                    await change_state(conn, id_of(job), to)
+        done.set()
+
+    moving = asyncio.create_task(go_back_and_forth())
+    looks = 0
+    while not done.is_set():
+        view = await jobs.get(job)
+        # Event 1 is queued, 2 running, 3 queued ...
+        assert view["state"] == ("queued" if view["last_event_no"] % 2 else "running")
+        looks += 1
+    await moving
+    assert looks > 20
 
 
 # --- Running ----------------------------------------------------------------------------
@@ -329,9 +354,18 @@ async def test_only_the_person_who_started_a_job_can_resume_or_cancel_it(jobs: J
 
 
 async def test_a_job_that_is_under_way_cant_be_resumed(jobs: JobDesk) -> None:
+    """It would start a second agent beside the first."""
+    jobs.agent = agent = WaitingAgent(jobs)
     job = await jobs.started()
     assert (await jobs.post(f"{job}/resume")).status_code == 409
     assert await jobs.queued() == [("run_job", id_of(job))]
+    async with jobs.working():
+        await agent.has_submitted.wait()
+        refused = await jobs.post(f"{job}/resume")
+        assert (refused.status_code, "running" in refused.json()["detail"]) == (409, True)
+        assert (await jobs.get(job))["state"] == "running"
+        assert await jobs.queued() == []
+        await jobs.post(f"{job}/cancel")
 
 
 # --- Cancelling -------------------------------------------------------------------------
@@ -394,6 +428,59 @@ async def test_cancelling_a_running_job_stops_the_agent(jobs: JobDesk) -> None:
     assert (await jobs.get(job))["attempts"] == 0
 
 
+class LateAgent(WaitingAgent):
+    """Submits everything, but only when it is stopped."""
+
+    def __init__(self, jobs: JobDesk) -> None:
+        super().__init__(jobs)
+        self._jobs = jobs
+
+    async def run(self, *args, **options) -> AgentReport:
+        self.has_submitted.set()
+        try:
+            await asyncio.sleep(3600)
+        finally:
+            async with asyncio.timeout(5):  # the first withdrawal finds nothing yet
+                while await self._jobs.queued():  # noqa: ASYNC110
+                    await asyncio.sleep(0.05)
+            await self._jobs.desk.agent.run(*args)
+        raise AssertionError
+
+
+@pytest.mark.parametrize("worker_stops_too", [False, True])
+async def test_what_the_agent_proposes_after_the_cancel_is_taken_back_too(
+    jobs: JobDesk, monkeypatch: pytest.MonkeyPatch, worker_stops_too: bool
+) -> None:
+    monkeypatch.setattr("loan_desk.jobs.queue.STOP_AFTER_SECONDS", 0)
+    jobs.agent = agent = LateAgent(jobs)
+    async with jobs.working():
+        job = await jobs.started()
+        await agent.has_submitted.wait()
+        await jobs.post(f"{job}/cancel")
+        if not worker_stops_too:
+            async with asyncio.timeout(10):
+                while await jobs.proposals() != ["withdrawn"] * 3:  # noqa: ASYNC110
+                    await asyncio.sleep(0.05)
+        else:
+            await asyncio.sleep(0.3)
+    await jobs.work()
+    assert await jobs.proposals() == ["withdrawn"] * 3
+
+
+async def test_cancelling_again_tries_the_withdrawal_again(jobs: JobDesk) -> None:
+    job = await jobs.started()
+    await jobs.work()
+    await jobs.post(f"{job}/cancel")
+    async with jobs.desk.owner.begin() as conn:  # as after the last of its ten tries
+        await conn.exec_driver_sql("SET LOCAL search_path = desk")
+        await conn.exec_driver_sql("UPDATE procrastinate_jobs SET status = 'failed'")
+    await jobs.work()
+    assert await jobs.proposals() == ["pending"] * 3
+    await jobs.post(f"{job}/cancel")
+    await jobs.work()
+    assert await jobs.proposals() == ["withdrawn"] * 3
+
+
 async def test_the_loan_book_being_down_only_delays_the_withdrawal(jobs: JobDesk) -> None:
     job = await jobs.started()
     await jobs.work()
@@ -446,3 +533,90 @@ async def test_a_worker_that_stops_puts_its_job_back(
     await jobs.work()
     assert (await jobs.get(job))["state"] == "waiting_for_person"
     assert await jobs.proposals() == ["pending"] * 3  # and nothing twice
+
+
+# --- Postgres going away ----------------------------------------------------------------
+
+
+class Flaky:
+    """An engine whose next transactions fail: before they start, or once they are committed."""
+
+    def __init__(self, engine: AsyncEngine, *failures: Literal["before", "after"]) -> None:
+        self._engine = engine
+        self._failures = list(failures)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._engine, name)
+
+    @asynccontextmanager
+    async def begin(self) -> AsyncGenerator[AsyncConnection]:
+        failure = self._failures.pop(0) if self._failures else None
+        if failure == "before":
+            raise OperationalError("", {}, Exception("the server is starting up"))
+        async with self._engine.begin() as conn:
+            yield conn
+        if failure == "after":
+            raise OperationalError("", {}, Exception("the connection was lost"))
+
+
+@pytest.mark.parametrize("failure", ["before", "after"])
+async def test_a_claim_that_fails_is_tried_again(
+    jobs: JobDesk, failure: Literal["before", "after"]
+) -> None:
+    job = await jobs.started()
+    jobs.worker_engine = Flaky(jobs.worker_engine, failure)  # ty: ignore[invalid-assignment]
+    await jobs.work()
+    assert (await jobs.get(job))["state"] == "waiting_for_person"
+
+
+@pytest.mark.parametrize("failure", ["before", "after"])
+async def test_the_end_of_a_run_is_written_even_if_postgres_was_away(
+    jobs: JobDesk, failure: Literal["before", "after"]
+) -> None:
+    real = jobs.worker_engine
+
+    class Agent(StubbornAgent):
+        async def run(self, *args, **options) -> AgentReport:
+            report = await super().run(*args, **options)
+            worker._engine = Flaky(real, failure)  # ty: ignore[invalid-assignment]
+            return report
+
+    jobs.agent = Agent(jobs)
+    job = await jobs.started()
+    worker = jobs.worker()
+    await worker.run(id_of(job))
+    assert (await jobs.get(job))["state"] == "waiting_for_person"
+
+
+async def test_the_worker_reconnects(jobs: JobDesk) -> None:
+    async with jobs.working() as working:
+        await asyncio.sleep(0.5)
+        # What a restart of Postgres does to it: no connection, and no new one for a while.
+        try:
+            await _as_owner(
+                jobs,
+                "ALTER ROLE desk_worker NOLOGIN",
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                "WHERE usename = 'desk_worker'",
+            )
+            await asyncio.sleep(3)
+        finally:
+            await _as_owner(jobs, "ALTER ROLE desk_worker LOGIN")
+        job = await jobs.started()
+        assert (await jobs.until(job, "waiting_for_person", seconds=20))["attempts"] == 1
+        assert not working.done()
+
+
+async def _as_owner(jobs: JobDesk, *statements: str) -> None:
+    for statement in statements:
+        async with jobs.desk.owner.begin() as conn:
+            await conn.exec_driver_sql(statement)
+
+
+async def test_a_reason_that_postgres_cant_store_doesnt_keep_the_job_running(
+    jobs: JobDesk,
+) -> None:
+    jobs.agent = StubbornAgent(jobs, AgentStopped("It said: a\0b"))
+    job = await jobs.started()
+    await jobs.work()
+    assert (await jobs.get(job))["problem"] == "It said: ab"

@@ -2,7 +2,7 @@
 
 In Compose, each one runs in a container of its own. There it listens on all of the container's
 addresses, or the other containers couldn't reach it, and it only answers requests to the name that
-Compose gives it. Compose doesn't publish its port, so nothing outside can connect.
+Compose gives it. Compose doesn't publish its port, so no other computer can connect.
 
 Each server signs in to Postgres as its own role. The filings server's role can't touch the loan
 book at all. Only the loan book server's role can write a loan term.

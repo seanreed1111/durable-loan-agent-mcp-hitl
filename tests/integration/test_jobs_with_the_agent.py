@@ -3,6 +3,7 @@ scripted, and counts towards the spending limits only where a test says so."""
 
 import asyncio
 import contextlib
+import datetime as dt
 from collections.abc import AsyncGenerator, Callable
 from decimal import Decimal
 from pathlib import Path
@@ -13,12 +14,15 @@ from loan_desk.agent.options import ModelConnection, ServerUrls
 from loan_desk.agent.runner import SdkAgentRunner
 from loan_desk.agent.scripted import ScriptedModel, read_script
 from loan_desk.agent.scripted_api import ApiError, Block, Request, ScriptedApi
+from loan_desk.jobs.spend import record_use
+from loan_desk.jobs.states import create_job
 from loan_desk.mcp_client import McpJobBook
 from loan_desk.mcp_servers.identity import typed_actor
+from loan_desk.ports import AgentReport, ModelUse
 from tests.integration.agent_support import FAKE_KEY
 from tests.integration.conftest import Desk
 from tests.integration.job_support import JobDesk, open_job_desk
-from tests.support import TINY_LOAN_SCRIPT
+from tests.support import ALICE, TINY_LOAN_SCRIPT
 
 pytestmark = pytest.mark.integration
 
@@ -104,6 +108,73 @@ async def test_a_job_at_a_limit_waits_and_goes_on_once_it_is_raised(
     await jobs.work()
     done = await jobs.get(job)
     assert (done["waiting_for"], done["attempts"]) == (["approval"], 1)
+
+
+async def test_a_job_that_is_over_a_limit_when_it_starts_never_asks_the_model(
+    jobs: JobDesk, model: Model
+) -> None:
+    jobs.counting_every_model()
+    job = await jobs.started()
+    await _spend_elsewhere(jobs, "scripted")
+    asked: list[Request] = []
+    model.instead = asked.append
+    await jobs.work()
+    assert asked == []
+    assert (await jobs.get(job))["waiting_for"] == ["spend_limit"]
+    assert await jobs.desk.count("desk.model_usage") == 1
+
+
+async def test_what_claude_has_cost_never_stops_a_free_run(jobs: JobDesk) -> None:
+    job = await jobs.started()
+    await _spend_elsewhere(jobs, "claude")
+    await jobs.work()
+    assert (await jobs.get(job))["waiting_for"] == ["approval"]
+    assert (await jobs.post(f"{job}/resume")).status_code == 202
+
+
+async def _spend_elsewhere(jobs: JobDesk, source: str) -> None:
+    """More than the limit for a credit period, on another loan's job."""
+    async with jobs.desk.owner.begin() as conn:
+        other = await create_job(conn, ALICE, "other-loan", "its key")
+        await record_use(
+            conn,
+            other.job_id,
+            1,
+            source,  # ty: ignore[invalid-argument-type]
+            ModelUse(
+                message_id="m",
+                document_id="a1",
+                model="x",
+                started_at=dt.datetime.now(dt.UTC),
+                seconds=1,
+                input_tokens=1,
+                output_tokens=1,
+                cache_write_tokens=0,
+                cache_read_tokens=0,
+                usd=Decimal(61),
+            ),
+        )
+
+
+async def test_claude_code_is_told_how_much_is_left(jobs: JobDesk) -> None:
+    """So that it stops by itself, should our own count ever miss something."""
+    seen: list[Decimal | None] = []
+    real = jobs.agent
+
+    class Agent:
+        async def run(self, *args, max_usd: Decimal | None = None, **options) -> AgentReport:
+            seen.append(max_usd)
+            return await real.run(*args, max_usd=max_usd, **options)
+
+    jobs.agent = Agent()
+    jobs.counting_every_model(usd_per_job=Decimal(3))
+    job = await jobs.started()
+    await jobs.work()
+    jobs.counting_every_model(usd_per_job=Decimal(30), usd_per_credit_period=Decimal(2))
+    await jobs.post(f"{job}/resume")
+    await jobs.work()
+    spent = Decimal((await jobs.get(job))["spend"]["usd_counted"])
+    assert seen == [Decimal(3), Decimal(2) - spent]
 
 
 @pytest.mark.parametrize(

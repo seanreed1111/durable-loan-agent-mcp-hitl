@@ -9,7 +9,15 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from loan_desk.jobs.spend import SpendLimits
-from loan_desk.jobs.states import ACTIVE, Job, change_state, create_job, find_job, lock_job
+from loan_desk.jobs.states import (
+    ACTIVE,
+    Job,
+    MoveRefused,
+    change_state,
+    create_job,
+    find_job,
+    lock_job,
+)
 from loan_desk.loanbook.models import Actor
 from loan_desk.ports import JobQueue
 
@@ -64,25 +72,30 @@ async def resume_job(
     async with engine.begin() as conn:
         # The loan first and then the job, in the same order as everywhere else.
         await _check_loan_is_free(conn, (await find_job(conn, job_id)).loan_id, besides=job_id)
-        _check_is_theirs(await lock_job(conn, job_id), person)
-        job = await change_state(conn, job_id, "queued", resumed_by=person.name)
+        job = await lock_job(conn, job_id)
+        _check_is_theirs(job, person)
+        if job.state not in ("failed", "waiting_for_person"):
+            # A stopping worker may also queue a running job. For a person, that would start a
+            # second agent beside the first.
+            raise MoveRefused(job.state, "queued")
         await limits.check(conn, job_id)
+        job = await change_state(conn, job_id, "queued", resumed_by=person.name)
         await queue.put_run(conn, job_id)
         return job
 
 
 async def cancel_job(engine: AsyncEngine, queue: JobQueue, person: Actor, job_id: UUID) -> Job:
-    """Stop a job for good. Safe to repeat.
+    """Stop a job for good.
 
     The worker sees it within a second or so and stops the agent. What the job proposed and nobody
-    has decided on is taken back by the worker too, right after.
+    has decided on is taken back by the worker too, right after. Safe to repeat, and if the loan
+    book couldn't be reached for so long that the worker gave up, that makes it try again.
     """
     async with engine.begin() as conn:
         job = await lock_job(conn, job_id)
         _check_is_theirs(job, person)
-        if job.state == "cancelled":
-            return job
-        job = await change_state(conn, job_id, "cancelled", cancelled_by=person.name)
+        if job.state != "cancelled":
+            job = await change_state(conn, job_id, "cancelled", cancelled_by=person.name)
         await queue.put_withdrawal(conn, job_id)
         return job
 

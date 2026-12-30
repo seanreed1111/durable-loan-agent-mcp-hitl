@@ -12,7 +12,11 @@ import asyncio
 from collections.abc import Awaitable, Callable
 from uuid import UUID
 
+import structlog
 from procrastinate import App, PsycopgConnector, RetryStrategy
+from procrastinate.exceptions import ConnectorException
+from psycopg import OperationalError
+from psycopg_pool import PoolTimeout
 from sqlalchemy import URL
 from sqlalchemy.ext.asyncio import AsyncConnection
 
@@ -22,6 +26,11 @@ RUNS, UPKEEP = "runs", "upkeep"
 RUN, WITHDRAW = "run_job", "withdraw_proposals"
 STOP_AFTER_SECONDS = 10  # what a running job gets to finish when its worker has to stop
 
+RECONNECT_SECONDS = 2
+# Half an hour of tries, further and further apart. Then the entry stays as failed.
+RETRY = RetryStrategy(max_attempts=10, exponential_wait=2, retry_exceptions=[Exception])
+
+logger = structlog.get_logger()
 OnJob = Callable[[UUID], Awaitable[None]]
 
 
@@ -45,7 +54,24 @@ class ProcrastinateQueue:
 
 
 async def work(database: URL, *, run: OnJob, withdraw: OnJob, waits: bool = True) -> None:
-    """Hand entries to these two functions until cancelled, or until none are left."""
+    """Hand entries to these two functions until cancelled, or until none are left.
+
+    procrastinate stops when it loses its connection. So this starts it again, until Postgres is
+    back.
+    """
+    while True:
+        try:
+            await _work_until_lost(database, run=run, withdraw=withdraw, waits=waits)
+        except (ConnectorException, PoolTimeout, OperationalError):
+            if not waits:
+                raise
+        if not waits:
+            return
+        logger.warning("queue_connection_lost", tries_again_in_seconds=RECONNECT_SECONDS)
+        await asyncio.sleep(RECONNECT_SECONDS)
+
+
+async def _work_until_lost(database: URL, *, run: OnJob, withdraw: OnJob, waits: bool) -> None:
     app = App(
         connector=PsycopgConnector(
             kwargs={
@@ -61,13 +87,14 @@ async def work(database: URL, *, run: OnJob, withdraw: OnJob, waits: bool = True
         )
     )
 
-    @app.task(name=RUN, queue=RUNS)
+    # Only a job that couldn't even be claimed gets here with an error. CancelledError isn't an
+    # Exception: a worker that stops has already put its job back.
+    @app.task(name=RUN, queue=RUNS, retry=RETRY)
     async def run_job(*, job_id: str) -> None:
         await run(UUID(job_id))
 
-    # The loan book server may be down for a moment. Half an hour of tries, further and further
-    # apart, and then the entry stays as failed.
-    @app.task(name=WITHDRAW, queue=UPKEEP, retry=RetryStrategy(max_attempts=10, exponential_wait=2))
+    # The loan book server may be down for a moment. Cancelling again starts over.
+    @app.task(name=WITHDRAW, queue=UPKEEP, retry=RETRY)
     async def withdraw_proposals(*, job_id: str) -> None:
         await withdraw(UUID(job_id))
 
@@ -93,6 +120,4 @@ async def work(database: URL, *, run: OnJob, withdraw: OnJob, waits: bool = True
         finally:
             for loop in loops:
                 loop.cancel()
-            ended = await asyncio.gather(*loops, return_exceptions=True)
-        if waits:
-            raise RuntimeError(f"The worker stopped by itself: {ended}")
+            await asyncio.gather(*loops, return_exceptions=True)

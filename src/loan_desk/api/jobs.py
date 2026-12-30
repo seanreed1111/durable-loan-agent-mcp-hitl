@@ -4,7 +4,8 @@ Until sign-in exists, in phase 7, every request counts as coming from ``DESK_DEV
 """
 
 import datetime as dt
-from collections.abc import Sequence
+from collections.abc import AsyncGenerator, Sequence
+from contextlib import asynccontextmanager
 from decimal import Decimal
 from typing import Annotated, Literal
 from uuid import UUID
@@ -101,7 +102,7 @@ async def list_jobs(
 ) -> list[JobView]:
     """The newest jobs first."""
     desk = _desk(request)
-    async with desk.engine.connect() as conn:
+    async with _reading(desk) as conn:
         ids = await conn.scalars(
             text("SELECT job_id FROM desk.jobs ORDER BY job_id DESC LIMIT :limit"), {"limit": limit}
         )
@@ -146,8 +147,16 @@ class NoSuchLoan(NoSuchJob):
 
 
 async def _view(desk: Desk, job_id: UUID) -> JobView:
-    async with desk.engine.connect() as conn:
+    async with _reading(desk) as conn:
         return await _view_on(conn, desk, job_id)
+
+
+@asynccontextmanager
+async def _reading(desk: Desk) -> AsyncGenerator[AsyncConnection]:
+    """Everything read here is from one moment. Otherwise a view could show an old state together
+    with the number of the event that changed it, and a client would never hear of the change."""
+    async with desk.engine.connect() as conn:
+        yield await conn.execution_options(isolation_level="REPEATABLE READ")
 
 
 async def _view_on(conn: AsyncConnection, desk: Desk, job_id: UUID) -> JobView:

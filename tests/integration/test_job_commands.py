@@ -1,5 +1,6 @@
 """`desk serve api` and `desk worker` as programs of their own, stopped the way Docker does it."""
 
+import os
 import signal
 import subprocess
 import sys
@@ -32,14 +33,20 @@ class Programs:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            start_new_session=True,  # a group of its own, as in a terminal
         )
         self.running[command] = program
         assert program.stdout is not None
         return program.stdout.readline()
 
-    def stop(self, command: str, sent: signal.Signals) -> tuple[int, str, str]:
+    def stop(
+        self, command: str, sent: signal.Signals, *, whole_group: bool = False
+    ) -> tuple[int, str, str]:
         program = self.running.pop(command)
-        program.send_signal(sent)
+        if whole_group:
+            os.killpg(program.pid, sent)
+        else:
+            program.send_signal(sent)
         out, err = program.communicate(timeout=30)
         return program.returncode, out, err
 
@@ -109,6 +116,30 @@ def test_a_job_through_the_programs(programs: Programs) -> None:
     code, log, errors = programs.stop("serve api --port 0", signal.SIGINT)
     assert (code, log.splitlines()[-1]) == (0, "Stopped.")
     assert "Traceback" not in log + errors
+
+
+def test_ctrl_c_in_a_terminal_doesnt_fail_the_running_job(programs: Programs) -> None:
+    """A terminal sends it to every program in the group, Claude Code included."""
+    urls = {
+        name: _address(programs.start(f"serve {name} --port 0")) for name in ("filings", "loanbook")
+    }
+    with (programs.folder / ".env").open("a") as env_file:
+        env_file.write(
+            f"DESK_FILINGS_URL={urls['filings']}\nDESK_LOANBOOK_URL={urls['loanbook']}\n"
+        )
+    api = _address(programs.start("serve api --port 0"))
+    programs.start("worker")
+    with httpx2.Client(base_url=api, trust_env=False) as client:
+        job = client.post(
+            "/jobs", json={"loan_id": "tiny-loan"}, headers={"Idempotency-Key": "a key"}
+        ).headers["Location"]
+        deadline = time.monotonic() + 30
+        while not client.get(job).json()["filings"]:
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
+        code, log, _ = programs.stop("worker", signal.SIGINT, whole_group=True)
+        assert (code, log.splitlines()[-1]) == (0, "Stopped.")
+        assert client.get(job).json()["state"] in ("waiting_for_person", "queued")
 
 
 def test_the_api_needs_to_know_who_its_requests_are_from(

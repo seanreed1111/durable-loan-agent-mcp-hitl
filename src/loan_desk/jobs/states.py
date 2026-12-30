@@ -110,6 +110,8 @@ async def change_state(
     job = await lock_job(conn, job_id, epoch=epoch)
     if (job.state, to) not in MOVES:
         raise MoveRefused(job.state, to)
+    if problem is not None:
+        problem = problem.replace("\0", "")  # it can be the agent's words, and Postgres refuses it
     # A run that a limit or a stopping worker cut short may still succeed, so it uses up no attempt.
     ended = job.state == "running" and to != "cancelled"
     is_cut_short = to == "queued" or "spend_limit" in waiting_for

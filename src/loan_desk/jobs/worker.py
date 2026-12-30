@@ -6,13 +6,13 @@ and its job stays ``running`` until somebody cancels it. Phase 5 changes both.
 """
 
 import asyncio
-import contextlib
-from collections.abc import Callable
+import time
+from collections.abc import AsyncIterator, Awaitable, Callable
 from uuid import UUID
 
 import structlog
-from sqlalchemy.exc import DBAPIError
-from sqlalchemy.ext.asyncio import AsyncEngine
+from sqlalchemy.exc import DBAPIError, InterfaceError, OperationalError
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from loan_desk.agent.runner import AgentStopped, OutOfCredit
 from loan_desk.jobs.events import add_event
@@ -31,11 +31,11 @@ from loan_desk.loanbook.models import ChangeSet, Refused
 from loan_desk.mcp_client import ToolCallFailed
 from loan_desk.mcp_servers.identity import typed_actor
 from loan_desk.ports import AgentReport, AgentRunner, JobBook, JobQueue, ModelUse
-from loan_desk.settings import ModelSource
 
 logger = structlog.get_logger()
 
 LOOK_EVERY_SECONDS = 1.0  # how soon the worker notices that its job was cancelled
+WRITE_AGAIN_FOR_SECONDS = 60
 
 
 class JobWorker:
@@ -48,44 +48,33 @@ class JobWorker:
         agent: AgentRunner,
         books: Callable[[Job], JobBook],
         limits: SpendLimits,
-        model_source: ModelSource,
     ) -> None:
         self._engine = engine
         self._queue = queue
         self._agent = agent
         self._books = books
         self._limits = limits
-        self._model_source: ModelSource = model_source
 
     async def run(self, job_id: UUID) -> None:
-        try:
-            async with self._engine.begin() as conn:
-                job = await change_state(conn, job_id, "running")
-        except MoveRefused as refused:  # cancelled while it was in the queue
-            logger.info("job_not_run", job_id=str(job_id), state=refused.was)
+        job = await self._claim(job_id)
+        if job is None:
             return
         log = logger.bind(job_id=str(job_id), loan_id=job.loan_id)
         log.info("job_started", attempt=job.attempts + 1)
         try:
-            await self._run_and_finish(job)
-        except LeaseLost:
-            # The agent may have proposed something between the cancel and its own end.
-            async with self._engine.begin() as conn:
-                await self._queue.put_withdrawal(conn, job_id)
-            log.info("agent_stopped", reason="the job was cancelled")
+            now = await self._run_and_finish(job)
+        except LeaseLost as lost:
+            await self._withdraw_later(job_id)
+            log.info("agent_stopped", reason=str(lost))
         except asyncio.CancelledError:
-            with contextlib.suppress(LeaseLost):
-                async with self._engine.begin() as conn:
-                    await change_state(
-                        conn, job_id, "queued", epoch=job.lease_epoch, reason="the worker stopped"
-                    )
-                    await self._queue.put_run(conn, job_id)
+            try:
+                await self._write(lambda conn: self._put_back(conn, job))
                 log.info("job_put_back", reason="the worker stopped")
+            except LeaseLost:
+                await self._withdraw_later(job_id)
             raise
         else:
-            async with self._engine.connect() as conn:
-                job = await find_job(conn, job_id)
-            log.info("job_left", state=job.state, waiting_for=job.waiting_for, problem=job.problem)
+            log.info("job_left", state=now.state, waiting_for=now.waiting_for, problem=now.problem)
 
     async def withdraw(self, job_id: UUID) -> None:
         """Take back what a cancelled job proposed and nobody has decided on. Safe to repeat."""
@@ -93,14 +82,63 @@ class JobWorker:
             job = await find_job(conn, job_id)
         if job.state != "cancelled":
             return
-        withdrawn = await _withdraw_undecided(self._books(job), job)
-        if withdrawn:
-            async with self._engine.begin() as conn:
-                await lock_job(conn, job_id)
-                await add_event(conn, job_id, "proposals_withdrawn", document_ids=withdrawn)
-        logger.info("proposals_withdrawn", job_id=str(job_id), document_ids=withdrawn)
+        withdrawn: list[str] = []
+        try:
+            async for document_id in _withdraw_undecided(self._books(job), job):
+                withdrawn.insert(0, document_id)  # in filing order
+        finally:  # also when the rest has to wait for another try
+            if withdrawn:
+                async with self._engine.begin() as conn:
+                    await lock_job(conn, job_id)
+                    await add_event(conn, job_id, "proposals_withdrawn", document_ids=withdrawn)
+            logger.info("proposals_withdrawn", job_id=str(job_id), document_ids=withdrawn)
 
-    async def _run_and_finish(self, job: Job) -> None:
+    async def _claim(self, job_id: UUID) -> Job | None:
+        has_tried = False
+
+        async def claim(conn: AsyncConnection) -> Job:
+            nonlocal has_tried
+            is_first_try, has_tried = not has_tried, True
+            try:
+                return await change_state(conn, job_id, "running")
+            except MoveRefused as refused:
+                if refused.was == "running" and not is_first_try:
+                    # The first try did work, and only its answer got lost. A queued job has one
+                    # queue entry, so nobody else can have claimed it.
+                    return await find_job(conn, job_id)
+                raise
+
+        try:
+            return await self._write(claim)
+        except MoveRefused as refused:  # cancelled while it was in the queue
+            logger.info("job_not_run", job_id=str(job_id), state=refused.was)
+            return None
+
+    async def _put_back(self, conn: AsyncConnection, job: Job) -> None:
+        await change_state(
+            conn, job.job_id, "queued", epoch=job.lease_epoch, reason="the worker stopped"
+        )
+        await self._queue.put_run(conn, job.job_id)
+
+    async def _withdraw_later(self, job_id: UUID) -> None:
+        """The agent may have proposed something between the cancel and its own end."""
+        await self._write(lambda conn: self._queue.put_withdrawal(conn, job_id))
+
+    async def _write[T](self, change: Callable[[AsyncConnection], Awaitable[T]]) -> T:
+        """One transaction, tried again for a while if Postgres is away. Without these, nobody
+        would be left who knows how the job has to go on."""
+        deadline = time.monotonic() + WRITE_AGAIN_FOR_SECONDS
+        while True:
+            try:
+                async with self._engine.begin() as conn:
+                    return await change(conn)
+            except (OperationalError, InterfaceError):
+                if time.monotonic() > deadline:
+                    raise
+                logger.warning("write_failed", tries_again=True, exc_info=True)
+                await asyncio.sleep(1)
+
+    async def _run_and_finish(self, job: Job) -> Job:
         to: JobState = "waiting_for_person"
         waiting_for: tuple[WaitingFor, ...] = ()
         problem: str | None = None
@@ -118,10 +156,11 @@ class JobWorker:
             to, problem = "failed", str(error)
         except Exception as error:
             # Whatever it was, it ended this attempt. The person sees the reason and can resume.
-            to, problem = "failed", f"{type(error).__name__}: {error}"
+            what = error.orig if isinstance(error, DBAPIError) else error  # without the SQL
+            to, problem = "failed", f"{type(error).__name__}: {what}"
             logger.exception("job_failed", job_id=str(job.job_id))
-        async with self._engine.begin() as conn:
-            await change_state(
+        return await self._write(
+            lambda conn: change_state(
                 conn,
                 job.job_id,
                 to,
@@ -129,6 +168,7 @@ class JobWorker:
                 waiting_for=waiting_for,
                 problem=problem,
             )
+        )
 
     async def _run_while_ours(self, job: Job) -> AgentReport:
         """Run the agent, and stop it as soon as the job isn't this worker's any more."""
@@ -145,13 +185,12 @@ class JobWorker:
 
     async def _run_agent(self, job: Job) -> AgentReport:
         async with self._engine.connect() as conn:
-            await self._limits.check(conn, job.job_id)
-            left = await self._limits.left(conn, job.job_id, self._model_source)
+            left = await self._limits.check(conn, job.job_id)
         return await self._agent.run(
             typed_actor(job.started_by_name),
             job.job_id,
             job.loan_id,
-            log=_JobLog(self._engine, job, self._limits, self._model_source),
+            log=_JobLog(self._engine, job, self._limits),
             max_usd=left,
         )
 
@@ -172,13 +211,10 @@ class JobWorker:
 class _JobLog:
     """A RunLog that writes to the job, and stops the run at a limit or once the job is lost."""
 
-    def __init__(
-        self, engine: AsyncEngine, job: Job, limits: SpendLimits, source: ModelSource
-    ) -> None:
+    def __init__(self, engine: AsyncEngine, job: Job, limits: SpendLimits) -> None:
         self._engine = engine
         self._job = job
         self._limits = limits
-        self._source: ModelSource = source
 
     async def filing_started(self, document_id: str) -> None:
         async with self._engine.begin() as conn:
@@ -200,21 +236,22 @@ class _JobLog:
     async def model_used(self, use: ModelUse) -> None:
         # Written down first, and also for a job that was cancelled: it has been used.
         async with self._engine.begin() as conn:
-            await record_use(conn, self._job.job_id, self._job.attempts + 1, self._source, use)
-        if self._source in self._limits.counted_sources:
-            async with self._engine.connect() as conn:
-                await self._limits.check(conn, self._job.job_id)
+            await record_use(
+                conn, self._job.job_id, self._job.attempts + 1, self._limits.model_source, use
+            )
+        async with self._engine.connect() as conn:
+            await self._limits.check(conn, self._job.job_id)
 
 
-async def _withdraw_undecided(book: JobBook, job: Job) -> list[str]:
-    """Latest filing first: a proposal can't be taken back while a later one builds on it."""
+async def _withdraw_undecided(book: JobBook, job: Job) -> AsyncIterator[str]:
+    """Gives each filing whose proposal it took back. The latest filing goes first, because a
+    proposal can't be taken back while a later one builds on it."""
     actor = typed_actor(job.started_by_name)
     undecided = [
         change_set
         for change_set in await book.get_change_sets(job.loan_id)
         if change_set.job_id == job.job_id and change_set.status in ("draft", "pending")
     ]
-    withdrawn: list[str] = []
     for change_set in sorted(undecided, key=lambda s: s.document_order, reverse=True):
         try:
             await book.withdraw_change_set(actor, job.job_id, job.loan_id, change_set.document_id)
@@ -222,5 +259,4 @@ async def _withdraw_undecided(book: JobBook, job: Job) -> list[str]:
             if refused.code != "not_pending":  # a person decided on it in the meantime
                 raise
         else:
-            withdrawn.append(change_set.document_id)
-    return withdrawn[::-1]
+            yield change_set.document_id

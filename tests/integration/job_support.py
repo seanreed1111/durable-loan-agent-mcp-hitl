@@ -25,7 +25,9 @@ from loan_desk.ports import AgentRunner, JobBook, JobQueue
 from tests.integration.conftest import Desk
 from tests.support import LOAN, tiny_loan
 
-NEVER_REACHED = SpendLimits(Decimal(5), Decimal(20), Decimal(60), 1, SystemClock())
+NEVER_REACHED = SpendLimits(
+    Decimal(5), Decimal(20), Decimal(60), 1, model_source="scripted", clock=SystemClock()
+)
 
 
 class JobDesk:
@@ -87,7 +89,7 @@ class JobDesk:
 
     def worker(self) -> JobWorker:
         return JobWorker(
-            self.worker_engine, self.queue, self.agent, lambda _: self.book, self.limits, "scripted"
+            self.worker_engine, self.queue, self.agent, lambda _: self.book, self.limits
         )
 
     async def work(self, *, waits: bool = False) -> None:

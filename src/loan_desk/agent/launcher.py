@@ -41,6 +41,8 @@ for name in $(env | LC_ALL=C sed -n 's/^\\([A-Za-z_][A-Za-z0-9_]*\\)=.*/\\1/p');
     *) unset "$name" ;;
   esac
 done
+# In a session of its own, or a Ctrl-C in the terminal would stop it before the program can.
+if command -v setsid >/dev/null; then exec setsid {cli} "$@"; fi
 exec {cli} "$@"
 """
 

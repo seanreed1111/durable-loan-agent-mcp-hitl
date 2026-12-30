@@ -72,6 +72,7 @@ class SpendLimits:
     usd_per_job: Decimal
     usd_per_credit_period: Decimal
     period_start_day: int
+    model_source: ModelSource  # what the jobs run on now
     clock: Clock
     # Tests count the scripted model too, because it is the only one they have.
     counted_sources: Collection[ModelSource] = THAT_COST_MONEY
@@ -83,11 +84,18 @@ class SpendLimits:
             settings.max_usd_per_job,
             settings.max_usd_per_credit_period,
             settings.credit_period_start_day,
+            settings.model_source,
             clock,
         )
 
-    async def check(self, conn: AsyncConnection, job_id: UUID) -> None:
-        """Raise SpendLimitReached if the job may not go on."""
+    async def check(self, conn: AsyncConnection, job_id: UUID) -> Decimal | None:
+        """Raise SpendLimitReached if the job may not go on.
+
+        Gives what a whole run may still cost, or None if this model costs nothing. The limit for
+        one filing isn't in that amount, because a run covers all of them.
+        """
+        if self.model_source not in self.counted_sources:
+            return None
         spent = await self._spent(conn, job_id)
         for used, limit, what, setting in (
             (spent.dearest_filing, self.usd_per_filing, "one filing", "FILING"),
@@ -99,14 +107,6 @@ class SpendLimits:
                     f"${used:.2f} is spent on {what}, and the limit is ${limit:.2f} "
                     f"(DESK_MAX_USD_PER_{setting})."
                 )
-
-    async def left(
-        self, conn: AsyncConnection, job_id: UUID, source: ModelSource
-    ) -> Decimal | None:
-        """What a run may still cost. None if this model costs nothing."""
-        if source not in self.counted_sources:
-            return None
-        spent = await self._spent(conn, job_id)
         return min(self.usd_per_job - spent.job, self.usd_per_credit_period - spent.period)
 
     async def _spent(self, conn: AsyncConnection, job_id: UUID) -> _Spent:
