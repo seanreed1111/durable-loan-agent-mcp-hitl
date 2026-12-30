@@ -5,7 +5,8 @@ of a worker that was killed, if the caller says so. ``jobs/filing_loop.py`` goes
 filing, and decides by the loan book whether one is done, not by what the agent says.
 """
 
-from collections.abc import Sequence
+import datetime as dt
+from collections.abc import Callable, Sequence
 from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -32,11 +33,16 @@ from loan_desk.agent.options import (
 )
 from loan_desk.agent.prompts import filing_prompt
 from loan_desk.agent.usage import UsageMeter
+from loan_desk.auth.scopes import TOOL_SCOPES
 from loan_desk.clock import SystemClock
 from loan_desk.jobs.faults import Faults, hooks_that_hold
-from loan_desk.ports import Checkpoint, FilingTask, RunLog
+from loan_desk.ports import Checkpoint, FilingTask, RunLog, TokenSource
 
 logger = structlog.get_logger()
+
+# Claude Code gets its tokens when it starts and can't renew them. So they have to outlast the
+# longest try at a filing, STOP_AFTER_SECONDS in jobs/filing_loop.py.
+TOKENS_LAST = dt.timedelta(minutes=21)
 
 
 class AgentStopped(Exception):
@@ -60,12 +66,14 @@ class SdkAgentRunner:
         self,
         model: ModelConnection,
         servers: ServerUrls,
+        sign_ins: Callable[[str], TokenSource],
         *,
         working_folder: Path,
         faults: Faults | None = None,
     ) -> None:
         self._model = model
         self._servers = servers
+        self._sign_ins = sign_ins  # by user name
         self._working_folder = working_folder
         self._faults = faults
 
@@ -78,12 +86,19 @@ class SdkAgentRunner:
         max_usd: Decimal | None = None,
     ) -> str:
         _check_computer()
+        sign_in = self._sign_ins(task.run.actor.name)
+        tokens = {
+            server: await sign_in.token(server, good_for=TOKENS_LAST) for server in TOOL_SCOPES
+        }
+        if any(token.actor.subject != task.run.actor.subject for token in tokens.values()):
+            raise AgentStopped("The agent's sign-in isn't of the person whose job this is.")
         self._working_folder.mkdir(parents=True, exist_ok=True)
         with TemporaryDirectory(prefix="loan-desk-") as config_folder:
             options = agent_options(
                 self._model,
                 self._servers,
                 task.run,
+                tokens,
                 checkpoint,
                 session=task.session,
                 transcripts=log.transcripts,

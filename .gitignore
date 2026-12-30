@@ -4,6 +4,10 @@ data/rag/
 # Local settings and keys
 .env
 
+# Sign-ins. The two empty folders are in Git, because Compose needs one of them to start.
+.sign-in/*/*
+!.sign-in/*/.gitkeep
+
 # Python
 __pycache__/
 *.py[cod]

@@ -16,6 +16,7 @@ from mcp.client.streamable_http import streamable_http_client
 from mcp_types import CallToolResult, TextContent
 from pydantic import TypeAdapter
 
+from loan_desk.auth.scopes import ServerName
 from loan_desk.loanbook.models import (
     Actor,
     ChangeSet,
@@ -26,14 +27,8 @@ from loan_desk.loanbook.models import (
     SetStatus,
 )
 from loan_desk.mcp_servers.filing_text import as_written, in_every_text
-from loan_desk.mcp_servers.identity import (
-    EPOCH_HEADER,
-    JOB_HEADER,
-    LOAN_HEADER,
-    USER_HEADER,
-    encoded_name,
-)
-from loan_desk.ports import Filing
+from loan_desk.mcp_servers.identity import EPOCH_HEADER, JOB_HEADER, LOAN_HEADER
+from loan_desk.ports import Filing, Token, TokenSource
 
 
 class ToolCallFailed(Exception):
@@ -44,11 +39,12 @@ class ServerUnreachable(ToolCallFailed):
     """The server didn't answer at all. It may do so later."""
 
 
-def identity_headers(
-    actor: Actor, job_id: UUID | None = None, loan_id: str | None = None, epoch: int = 0
+def request_headers(
+    token: Token, job_id: UUID | None = None, loan_id: str | None = None, epoch: int = 0
 ) -> dict[str, str]:
+    """What goes with every request. The first one is a secret."""
     headers = {
-        USER_HEADER: encoded_name(actor.name),
+        "Authorization": f"Bearer {token.value.get_secret_value()}",
         JOB_HEADER: None if job_id is None else str(job_id),
         LOAN_HEADER: loan_id,
         EPOCH_HEADER: str(epoch) if epoch else None,
@@ -68,15 +64,20 @@ async def connect(url: str, headers: dict[str, str]) -> AsyncGenerator[Client]:
 
 async def _call(
     url: str,
-    actor: Actor,
+    server: ServerName,
+    tokens: TokenSource,
     tool: str,
     *,
+    actor: Actor | None = None,
     job_id: UUID | None = None,
     epoch: int = 0,
     **arguments: object,
 ) -> Any:
+    token = await tokens.token(server)
+    if actor is not None and actor.subject != token.actor.subject:
+        raise ValueError("This sign-in belongs to somebody else.")
     try:
-        async with connect(url, identity_headers(actor, job_id, epoch=epoch)) as client:
+        async with connect(url, request_headers(token, job_id, epoch=epoch)) as client:
             result = await client.call_tool(tool, arguments)
     except* httpx2.TransportError as errors:
         raise ServerUnreachable(f"The server at {url} doesn't answer.") from errors
@@ -97,52 +98,55 @@ def _answer(tool: str, result: CallToolResult) -> Any:
 class McpFilings:
     """What the program itself needs to know about filings. The agent reads their text."""
 
-    def __init__(self, url: str, caller: Actor) -> None:
+    def __init__(self, url: str, tokens: TokenSource) -> None:
         self._url = url
-        self._caller = caller
+        self._tokens = tokens
 
     async def list_filings(self, loan_id: str) -> Sequence[Filing]:
-        answer = await _call(self._url, self._caller, "list_filings", loan_id=loan_id)
+        answer = await _call(self._url, "filings", self._tokens, "list_filings", loan_id=loan_id)
         return TypeAdapter(list[Filing]).validate_python(answer["result"])
 
 
 class _McpChangeSets:
     """Reads proposals from the loan book server, for one person."""
 
-    def __init__(self, url: str, caller: Actor) -> None:
+    def __init__(self, url: str, tokens: TokenSource) -> None:
         self._url = url
-        self._caller = caller
+        self._tokens = tokens
 
     async def get_change_sets(
         self, loan_id: str, *, status: SetStatus | None = None
     ) -> Sequence[ChangeSet]:
         answer = await _call(
-            self._url, self._caller, "get_change_sets", loan_id=loan_id, status=status
+            self._url, "loanbook", self._tokens, "get_change_sets", loan_id=loan_id, status=status
         )
         return TypeAdapter(list[ChangeSet]).validate_python(answer["result"])
-
-    def _check_is_caller(self, actor: Actor) -> None:
-        if actor.subject != self._caller.subject:
-            raise ValueError("This connection belongs to somebody else.")
 
 
 class McpJobBook(_McpChangeSets):
     """A JobBook over the loan book server, for the person who started the job."""
 
     async def start_run(self, actor: Actor, job_id: UUID, loan_id: str, epoch: int) -> None:
-        self._check_is_caller(actor)
         await _call(
-            self._url, self._caller, "start_run", job_id=job_id, epoch=epoch, loan_id=loan_id
+            self._url,
+            "loanbook",
+            self._tokens,
+            "start_run",
+            actor=actor,
+            job_id=job_id,
+            epoch=epoch,
+            loan_id=loan_id,
         )
 
     async def withdraw_change_set(
         self, actor: Actor, job_id: UUID, loan_id: str, document_id: str, *, epoch: int = 0
     ) -> ChangeSet:
-        self._check_is_caller(actor)
         answer = await _call(
             self._url,
-            self._caller,
+            "loanbook",
+            self._tokens,
             "withdraw_change_set",
+            actor=actor,
             job_id=job_id,
             epoch=epoch,
             loan_id=loan_id,
@@ -155,11 +159,12 @@ class McpApprovalBook(_McpChangeSets):
     """An ApprovalBook over the loan book server, for one person."""
 
     async def decide_change_set(self, actor: Actor, decision: Decision) -> DecisionResult:
-        self._check_is_caller(actor)
         answer = await _call(
             self._url,
-            self._caller,
+            "loanbook",
+            self._tokens,
             "decide_change_set",
+            actor=actor,
             decision=json.loads(decision.model_dump_json()),
         )
         return DecisionResult.model_validate(answer)

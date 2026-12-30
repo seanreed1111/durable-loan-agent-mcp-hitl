@@ -31,6 +31,7 @@ from loan_desk.mcp_servers.serving import serve_filings, serve_loan_book
 from loan_desk.settings import Settings
 from tests.direct_agent import DirectAgent, go_through
 from tests.support import ALICE, DANA, LOAN, TINY_LOAN_SCRIPT, tiny_loan
+from tests.support.fake_keycloak import SECRETS, fake_keycloak
 
 IMAGE = "postgres:18.7"  # the same as compose.yaml
 TEMPLATE = "desk_template"
@@ -64,7 +65,9 @@ def template() -> Generator[Settings]:
                 "filings_db_password": "filings-FAKEFAKEFAKE",
                 "api_db_password": "api-FAKEFAKEFAKE",
                 "worker_db_password": "worker-FAKEFAKEFAKE",
-                "allows_dev_identity": True,
+                "keycloak_port": fake_keycloak().port,
+                "agent_client_secret": SECRETS["desk-agent"],
+                "web_client_secret": SECRETS["desk-web"],
             }
         )
         asyncio.run(migrate(settings))

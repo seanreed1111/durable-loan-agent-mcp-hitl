@@ -10,6 +10,7 @@ from uuid import UUID, uuid4
 import pytest
 from sqlalchemy.ext.asyncio import AsyncEngine
 
+from loan_desk.auth.scopes import RESOURCES
 from loan_desk.jobs.steps import MemoryJobRecord
 from loan_desk.loanbook.models import Actor, ChangeSet, Decision, LineDecision, Refused
 from loan_desk.ports import (
@@ -25,6 +26,7 @@ from loan_desk.ports import (
     JobRecord,
     JobRun,
     LoanBook,
+    TokenSource,
 )
 from tests.direct_agent import go_through
 
@@ -215,3 +217,14 @@ async def check_job_queue(
         await queue.put_run(conn, run)
         await queue.put_withdrawal(conn, withdrawal)
     assert sorted(await waiting()) == [("run_job", run), ("withdraw_proposals", withdrawal)]
+
+
+async def check_token_source(source: TokenSource, person: Actor) -> None:
+    """Gives a token of this person for the server that is asked for, which lasts long enough."""
+    tokens = {server: await source.token(server) for server in RESOURCES}
+    assert {token.actor for token in tokens.values()} == {person}
+    assert tokens["filings"].value != tokens["loanbook"].value
+    for server in RESOURCES:
+        lasting = await source.token(server, good_for=dt.timedelta(minutes=20))
+        assert lasting.expires_at - dt.datetime.now(dt.UTC) >= dt.timedelta(minutes=20)
+        assert lasting.value.get_secret_value() not in repr(lasting)

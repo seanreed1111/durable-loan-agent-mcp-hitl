@@ -6,14 +6,17 @@ from pathlib import Path
 from loan_desk.loan_file import LoanFile, read_loan_file
 from loan_desk.loanbook.models import Actor
 
-ROOT = Path(__file__).parents[1]
+ROOT = Path(__file__).parents[2]
 TINY_LOAN = ROOT / "loans" / "tiny-loan.toml"
 TINY_LOAN_SCRIPT = ROOT / "loans" / "tiny-loan-agent-script.toml"
 LOAN = "tiny-loan"
 
-ALICE = Actor(subject="typed:alice", name="Alice", client_id="test-agent")
-DANA = Actor(subject="typed:dana", name="Dana", client_id="test-pages")
-BOB = Actor(subject="typed:bob", name="Bob", client_id="test-pages")
+# As they are in tests/support/fake_keycloak.py. Alice and Zoe are analysts, whose jobs the agent
+# works on. Dana decides. Bob decides too, in the real Keycloak as well.
+ALICE = Actor(subject="id-of-alice", name="Alice", client_id="desk-agent")
+ZOE = Actor(subject="id-of-zoe", name="Zoe", client_id="desk-agent")
+DANA = Actor(subject="id-of-dana", name="Dana", client_id="desk-web")
+BOB = Actor(subject="id-of-bob", name="Bob", client_id="desk-web")
 
 
 class AnythingGoes:

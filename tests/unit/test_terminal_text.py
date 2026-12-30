@@ -3,11 +3,11 @@ from uuid import UUID
 
 import pytest
 
+from loan_desk.api.desk import typed_person
 from loan_desk.clock import SystemClock, show_time
 from loan_desk.demo import _ask_about, _field, demo_job_id, printable
 from loan_desk.loanbook.models import ChangeLine
 from loan_desk.loanbook.values import MaturityValue, RemovedValue
-from loan_desk.mcp_servers.identity import typed_actor
 from tests.contracts import check_clock
 
 
@@ -42,8 +42,8 @@ def test_text_from_a_filing_cant_control_the_terminal(raw: str, shown: str) -> N
 
 
 def test_the_same_name_in_another_case_is_the_same_person() -> None:
-    assert typed_actor("DANA").subject == typed_actor("Dana").subject
-    assert typed_actor("Dana").subject != typed_actor("Alice").subject
+    assert typed_person("DANA").subject == typed_person("Dana").subject
+    assert typed_person("Dana").subject != typed_person("Alice").subject
 
 
 @pytest.mark.parametrize("is_deleted", [True, False])

@@ -15,10 +15,12 @@ from loan_desk.agent.launcher import write_launcher
 from loan_desk.agent.options import ModelConnection, ServerUrls, agent_options
 from loan_desk.agent.prompts import SYSTEM_PROMPT
 from loan_desk.agent.scripted_api import Block, Request
+from loan_desk.auth.scopes import ServerName
 from loan_desk.loanbook.models import Actor
 from loan_desk.mcp_servers.serving import listen
-from loan_desk.ports import JobRun, Session
+from loan_desk.ports import JobRun, Session, Token
 from tests.support import ALICE, LOAN, AnythingGoes
+from tests.support.tokens import tokens_of
 
 FAKE_KEY = "sk-ant-FAKEFAKEFAKE-scripted-model"
 READ = "mcp__filings__read_section"
@@ -57,6 +59,7 @@ def options_for(
     loan_id: str = LOAN,
     job_id: UUID | None = None,
     epoch: int = 0,
+    tokens: dict[ServerName, Token] | None = None,
     system_prompt: str = SYSTEM_PROMPT,
     env: dict[str, str] | None = None,
     **changes: Any,
@@ -70,6 +73,7 @@ def options_for(
         ModelConnection(base_url=api_url, api_key=FAKE_KEY),
         servers,
         JobRun(actor, job_id or uuid4(), loan_id, epoch),
+        tokens or tokens_of(actor),
         AnythingGoes(),
         session=Session(uuid4(), is_resumed=False),
         transcripts=InMemorySessionStore(),

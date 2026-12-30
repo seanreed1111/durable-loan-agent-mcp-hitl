@@ -205,4 +205,5 @@ class LoanTerm(_Frozen):
     source_quote: str
     quotes_deleted_text: bool = False
     approved_by_name: str
+    approver_signed_in: bool  # false for a name that was only typed, before phase 6
     approved_at: dt.datetime

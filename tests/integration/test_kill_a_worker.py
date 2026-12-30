@@ -25,6 +25,7 @@ from tests.integration.agent_support import begins_with, blocks, tool_results
 from tests.integration.conftest import Desk
 from tests.integration.job_support import JobDesk, open_job_desk
 from tests.support import LOAN, ROOT, TINY_LOAN_SCRIPT
+from tests.support.fake_keycloak import fake_keycloak
 
 pytestmark = pytest.mark.integration
 
@@ -63,12 +64,14 @@ class Workers:
         self.jobs = jobs
         self.api = api
         self.agent_folder = folder / "agent"
+        fake_keycloak().save_sign_in(folder / "sign-in", "alice", "desk-agent")
         self._settings = {
             **jobs.desk.settings.model_dump(mode="json", exclude=_PASSWORDS),
             **{name: f"{name.split('_')[0]}-FAKEFAKEFAKE" for name in _PASSWORDS},
             "filings_url": servers.filings,
             "loanbook_url": servers.loan_book,
             "agent_folder": str(self.agent_folder),
+            "sign_in_folder": str(folder / "sign-in"),
             "worker_heartbeat_seconds": 1,
         }
         self.running: list[Worker] = []
@@ -111,7 +114,11 @@ class Workers:
         return found
 
 
-_PASSWORDS = {f"{name}_db_password" for name in ("owner", "loanbook", "filings", "api", "worker")}
+_PASSWORDS = {
+    *(f"{name}_db_password" for name in ("owner", "loanbook", "filings", "api", "worker")),
+    "agent_client_secret",
+    "web_client_secret",
+}
 
 
 class Model:

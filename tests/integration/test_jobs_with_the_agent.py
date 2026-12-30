@@ -17,12 +17,12 @@ from loan_desk.agent.scripted_api import ApiError, Block, Request, ScriptedApi
 from loan_desk.jobs.spend import record_use
 from loan_desk.jobs.states import create_job
 from loan_desk.mcp_client import McpJobBook
-from loan_desk.mcp_servers.identity import typed_actor
 from loan_desk.ports import Checkpoint, FilingTask, ModelUse, RunLog
 from tests.integration.agent_support import FAKE_KEY
 from tests.integration.conftest import Desk
 from tests.integration.job_support import JobDesk, open_job_desk
 from tests.support import ALICE, TINY_LOAN_SCRIPT
+from tests.support.tokens import sign_ins
 
 pytestmark = pytest.mark.integration
 
@@ -50,8 +50,10 @@ async def jobs(
     with ScriptedApi(model) as api_of_model:
         async with open_job_desk(desk) as job_desk:
             connection = ModelConnection(base_url=api_of_model.url, api_key=FAKE_KEY)
-            job_desk.agent = SdkAgentRunner(connection, servers, working_folder=tmp_path / "agent")
-            job_desk.book = McpJobBook(servers.loan_book, typed_actor("Alice"))
+            job_desk.agent = SdkAgentRunner(
+                connection, servers, sign_ins, working_folder=tmp_path / "agent"
+            )
+            job_desk.book = McpJobBook(servers.loan_book, sign_ins("alice"))
             yield job_desk
 
 

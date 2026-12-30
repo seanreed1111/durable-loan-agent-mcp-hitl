@@ -26,7 +26,6 @@ from claude_agent_sdk import (
 from claude_agent_sdk.types import HookContext, HookInput, HookJSONOutput
 
 from loan_desk.agent.scripted_api import ApiError, Block, Request, ScriptedApi, call, say
-from loan_desk.loanbook.models import Actor
 from tests.integration.agent_process import FileSessionStore
 from tests.integration.agent_support import (
     READ,
@@ -37,7 +36,8 @@ from tests.integration.agent_support import (
     run,
     tool_results,
 )
-from tests.support import ROOT
+from tests.support import ALICE, ROOT
+from tests.support.tokens import tokens_of
 
 pytestmark = pytest.mark.integration
 
@@ -76,7 +76,7 @@ async def test_the_cli_speaks_the_current_mcp_revision(tmp_path: Path) -> None:
 
 @pytest.mark.skipif(not Path("/proc").exists(), reason="reads Linux's process list")
 async def test_a_header_value_stays_out_of_the_process_list(tmp_path: Path) -> None:
-    secret, seen = "header-FAKEFAKEFAKE", list[str]()
+    tokens, seen = tokens_of(ALICE), list[str]()
 
     class Looking(FakeFilings):
         async def on_call(self, number: int) -> str:
@@ -85,15 +85,19 @@ async def test_a_header_value_stays_out_of_the_process_list(tmp_path: Path) -> N
 
     with ScriptedApi(Reader(1)) as api:
         async with Looking().serve() as servers:
-            actor = Actor(subject="x", name=secret, client_id="x")
             options = options_for(
-                api.url, servers, tmp_path, actor=actor, extra_args={"debug-file": f"{tmp_path}/d"}
+                api.url,
+                servers,
+                tmp_path,
+                tokens=tokens,
+                extra_args={"debug-file": f"{tmp_path}/d"},
             )
             await run(options, "go")
-    lines = [line for line in seen if "X-Desk-Dev-User" in line]
+    lines = [line for line in seen if "Authorization" in line]
     assert lines  # the configuration is on the command line, so this test can see a leak
-    assert all(secret not in line for line in lines)
-    assert all("${DESK_HEADER_X_DESK_DEV_USER}" in line for line in lines)
+    for token in tokens.values():
+        assert all(token.value.get_secret_value() not in line for line in lines)
+    assert all("${DESK_FILINGS_HEADER_AUTHORIZATION}" in line for line in lines)
 
 
 def _command_lines() -> list[str]:
@@ -189,6 +193,7 @@ async def test_after_a_kill_inside_a_tool_call_the_model_hears_that_it_isnt_know
             arguments = {
                 "api": api.url,
                 "filings": servers.filings,
+                **{f"{s}_token": t.value.get_secret_value() for s, t in tokens_of(ALICE).items()},
                 "loan_book": servers.loan_book,
                 "folder": str(tmp_path),
                 "job_id": str(uuid4()),

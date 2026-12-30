@@ -1,8 +1,8 @@
 """The loan book server: reads terms, takes proposals, and writes what a person approves.
 
-The rules are in ``loanbook/service.py``. The person and the job come from the request's headers
-and are never arguments, so nothing the model writes can change them. The agent isn't given
-``decide_change_set`` or ``start_run``: see ``agent/options.py``.
+The rules are in ``loanbook/service.py``. The person comes from the request's token and the job from
+its headers. Neither is an argument, so nothing the model writes can change them. The agent isn't
+given ``decide_change_set`` or ``start_run``: see ``agent/options.py``.
 """
 
 import datetime as dt
@@ -10,12 +10,12 @@ import functools
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Annotated, Any
 
-from mcp.server.mcpserver import Context, MCPServer
+from mcp.server.auth.provider import TokenVerifier
+from mcp.server.mcpserver import Context
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp_types import CallToolResult, TextContent, ToolAnnotations
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from loan_desk import __version__
 from loan_desk.loanbook.models import (
     ChangeSet,
     Decision,
@@ -29,7 +29,7 @@ from loan_desk.loanbook.models import (
 )
 from loan_desk.loanbook.values import TermValue
 from loan_desk.mcp_servers.filing_text import as_written, harmless, in_every_text
-from loan_desk.mcp_servers.identity import EPOCH_HEADER, caller, epoch_on, job_on
+from loan_desk.mcp_servers.identity import EPOCH_HEADER, ScopedServer, caller, epoch_on, job_on
 from loan_desk.ports import LoanBook
 
 LoanId = Annotated[str, Field(description="The loan, as given in the task.")]
@@ -107,8 +107,8 @@ def _explains_refusals[**P, T](tool: Callable[P, Awaitable[T]]) -> Callable[P, A
     return wrapped
 
 
-def loan_book_server(loan_book: LoanBook) -> MCPServer:
-    server = MCPServer("loanbook", version=__version__, log_level=None)
+def loan_book_server(loan_book: LoanBook, verifier: TokenVerifier, issuer: str) -> ScopedServer:
+    server = ScopedServer("loanbook", verifier=verifier, issuer=issuer)
 
     @server.tool(annotations=_READ_ONLY)
     async def list_term_definitions(loan_id: LoanId) -> TrackedTerms:
@@ -140,7 +140,7 @@ def loan_book_server(loan_book: LoanBook) -> MCPServer:
         """The approved terms on a date, and what this job has proposed that waits for a person."""
         pending: list[PendingTerm] = []
         if includes_pending:
-            person, job = caller(ctx), job_on(ctx, loan_id)
+            person, job = caller(), job_on(ctx, loan_id)
             pending = [
                 PendingTerm(document_id=change_set.document_id, **line.model_dump(include=_PENDING))
                 for change_set in await loan_book.get_change_sets(loan_id)
@@ -185,7 +185,7 @@ def loan_book_server(loan_book: LoanBook) -> MCPServer:
         The same line again changes nothing. Another value for the same term replaces the line.
         """
         saved = await loan_book.propose_changes(
-            caller(ctx),
+            caller(),
             job_on(ctx, loan_id),
             loan_id,
             document_id,
@@ -210,7 +210,7 @@ def loan_book_server(loan_book: LoanBook) -> MCPServer:
         The draft can't be changed after this.
         """
         submitted = await loan_book.submit_change_set(
-            caller(ctx),
+            caller(),
             job_on(ctx, loan_id),
             loan_id,
             document_id,
@@ -230,7 +230,7 @@ def loan_book_server(loan_book: LoanBook) -> MCPServer:
         """
         return shown(
             await loan_book.withdraw_change_set(
-                caller(ctx), job_on(ctx, loan_id), loan_id, document_id, epoch=epoch_on(ctx)
+                caller(), job_on(ctx, loan_id), loan_id, document_id, epoch=epoch_on(ctx)
             )
         )
 
@@ -244,17 +244,17 @@ def loan_book_server(loan_book: LoanBook) -> MCPServer:
         epoch = epoch_on(ctx)
         if not epoch:
             raise ToolError(f"This call doesn't say which run it is: {EPOCH_HEADER} is missing.")
-        await loan_book.start_run(caller(ctx), job_on(ctx, loan_id), loan_id, epoch)
+        await loan_book.start_run(caller(), job_on(ctx, loan_id), loan_id, epoch)
         return RunStarted(epoch=epoch)
 
     @server.tool(annotations=_SAFE_TO_REPEAT)
     @_explains_refusals
-    async def decide_change_set(decision: Decision, ctx: Context) -> DecisionResult:
+    async def decide_change_set(decision: Decision) -> DecisionResult:
         """Approve or reject every line of a proposal. This writes the approved loan terms.
 
         For the person who decides, never for the agent.
         """
-        return await loan_book.decide_change_set(caller(ctx), decision)
+        return await loan_book.decide_change_set(caller(), decision)
 
     return server
 

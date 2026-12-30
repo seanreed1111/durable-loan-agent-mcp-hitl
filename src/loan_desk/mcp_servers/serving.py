@@ -4,6 +4,8 @@ In Compose, each one runs in a container of its own. There it listens on all of 
 addresses, or the other containers couldn't reach it, and it only answers requests to the name that
 Compose gives it. Compose doesn't publish its port, so no other computer can connect.
 
+Neither server answers anybody without a token from Keycloak: see ``identity.py``.
+
 Each server signs in to Postgres as its own role. The filings server's role can't touch the loan
 book at all. Only the loan book server's role can write a loan term.
 """
@@ -13,25 +15,23 @@ import contextlib
 import socket
 from collections.abc import AsyncGenerator, Generator
 from contextlib import asynccontextmanager
+from urllib.parse import urlsplit
 
 import uvicorn
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.types import ASGIApp
 
+from loan_desk.auth.scopes import RESOURCES, ServerName
+from loan_desk.auth.verifier import KeycloakVerifier, SigningKeys
 from loan_desk.clock import SystemClock
 from loan_desk.db import open_engine
 from loan_desk.filings.store import PostgresFilingStore
 from loan_desk.loanbook.service import PostgresLoanBook
 from loan_desk.mcp_servers.filings import filings_server
-from loan_desk.mcp_servers.identity import RequireDevUser
 from loan_desk.mcp_servers.loanbook import loan_book_server
 from loan_desk.settings import Settings
 
-HOST = "127.0.0.1"  # nobody else can connect, because nothing checks who is calling yet
-
-
-class DevIdentityOff(Exception):
-    """The servers would answer nobody."""
+HOST = "127.0.0.1"  # nobody else can connect: this is plain HTTP, so a token could be read
 
 
 class _Server(uvicorn.Server):
@@ -67,40 +67,34 @@ async def listen(
                 raise
 
 
-def _check_dev_identity(settings: Settings) -> None:
-    if not settings.allows_dev_identity:
-        raise DevIdentityOff(
-            "DESK_ALLOWS_DEV_IDENTITY isn't true. Until sign-in exists, the servers believe "
-            "whatever name they are given, so they only run where you allow that. For this demo, "
-            "copy .env.example to .env again, or add DESK_ALLOWS_DEV_IDENTITY=true to it."
-        )
-
-
 def allowed_hosts(container_name: str | None) -> list[str]:
     """The names a request may be addressed to. A web page could give its own name this computer's
     address, and then call the server from the browser. The browser still sends the page's name."""
     return [HOST, "localhost", *([container_name] if container_name else [])]
 
 
-def _security(container_name: str | None) -> TransportSecuritySettings:
-    hosts = [f"{host}:*" for host in allowed_hosts(container_name)]
+def _security(server: ServerName, container_name: str | None) -> TransportSecuritySettings:
+    own_name = urlsplit(RESOURCES[server]).hostname
+    hosts = [f"{host}:*" for host in {own_name, *allowed_hosts(container_name)}]
     return TransportSecuritySettings(
         allowed_hosts=hosts, allowed_origins=[f"http://{host}" for host in hosts]
     )
+
+
+def _verifier(settings: Settings, server: ServerName) -> KeycloakVerifier:
+    keys = SigningKeys(settings.keycloak_url, SystemClock())
+    return KeycloakVerifier(server, settings.sign_in_issuer, keys)
 
 
 @asynccontextmanager
 async def serve_filings(
     settings: Settings, port: int = 0, container_name: str | None = None
 ) -> AsyncGenerator[str]:
-    _check_dev_identity(settings)
     async with open_engine(settings, "filings_app") as engine:
         store = PostgresFilingStore(engine)
         await store.list_filings("")  # so that a missing database shows up now, with a reason
-        app = filings_server(store).streamable_http_app(
-            stateless_http=True, transport_security=_security(container_name)
-        )
-        app = RequireDevUser(app, allows_dev_identity=True)
+        server = filings_server(store, _verifier(settings, "filings"), settings.sign_in_issuer)
+        app = server.app(_security("filings", container_name))
         async with listen(app, port, container_name=container_name) as url:
             yield url
 
@@ -125,12 +119,11 @@ async def open_loan_book(settings: Settings) -> AsyncGenerator[PostgresLoanBook]
 async def serve_loan_book(
     settings: Settings, port: int = 0, container_name: str | None = None
 ) -> AsyncGenerator[str]:
-    _check_dev_identity(settings)
     async with open_loan_book(settings) as loan_book:
         await loan_book.list_loans()  # as above
-        app = loan_book_server(loan_book).streamable_http_app(
-            stateless_http=True, transport_security=_security(container_name)
+        server = loan_book_server(
+            loan_book, _verifier(settings, "loanbook"), settings.sign_in_issuer
         )
-        app = RequireDevUser(app, allows_dev_identity=True)
+        app = server.app(_security("loanbook", container_name))
         async with listen(app, port, container_name=container_name) as url:
             yield url

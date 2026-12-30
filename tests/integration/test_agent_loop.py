@@ -25,7 +25,6 @@ from loan_desk.mcp_client import (
     McpJobBook,
     ServerUnreachable,
 )
-from loan_desk.mcp_servers.identity import typed_actor
 from loan_desk.mcp_servers.serving import listen
 from loan_desk.ports import JobRun, Session
 from tests.contracts import check_agent_runner, check_approval_book
@@ -40,7 +39,8 @@ from tests.integration.agent_support import (
     tool_results,
 )
 from tests.integration.conftest import Desk, decision_on
-from tests.support import ALICE, DANA, LOAN, ROOT, TINY_LOAN_SCRIPT
+from tests.support import ALICE, DANA, LOAN, ROOT, TINY_LOAN_SCRIPT, ZOE
+from tests.support.tokens import SignedIn, sign_ins, tokens_of
 
 pytestmark = pytest.mark.integration
 
@@ -54,7 +54,7 @@ def scripted_model() -> ScriptedModel:
 
 def runner(api: ScriptedApi, servers: ServerUrls, folder: Path) -> SdkAgentRunner:
     model = ModelConnection(base_url=api.url, api_key=FAKE_KEY)
-    return SdkAgentRunner(model, servers, working_folder=folder / "agent")
+    return SdkAgentRunner(model, servers, sign_ins, working_folder=folder / "agent")
 
 
 async def run_job(
@@ -70,8 +70,8 @@ async def run_job(
     return list(
         await go_through(
             runner(api, servers, folder),
-            McpJobBook(servers.loan_book, actor),
-            McpFilings(servers.filings, actor),
+            McpJobBook(servers.loan_book, SignedIn(actor)),
+            McpFilings(servers.filings, SignedIn(actor)),
             actor,
             job_id or uuid4(),
             LOAN,
@@ -123,7 +123,8 @@ async def test_an_approval_through_the_server_is_an_approval(
     desk: Desk, servers: ServerUrls
 ) -> None:
     await desk.run_agent()
-    await check_approval_book(McpApprovalBook(servers.loan_book, DANA), desk.loan_book, DANA)
+    book = McpApprovalBook(servers.loan_book, SignedIn(DANA))
+    await check_approval_book(book, desk.loan_book, DANA)
 
 
 # --- What the agent can't do ------------------------------------------------------------
@@ -224,6 +225,7 @@ async def test_a_key_in_the_shell_never_reaches_a_request(
     arguments = {
         "api": "",
         "filings": servers.filings,
+        **{f"{s}_token": t.value.get_secret_value() for s, t in tokens_of(ALICE).items()},
         "loan_book": servers.loan_book,
         "folder": str(tmp_path),
         "job_id": str(uuid4()),
@@ -379,7 +381,8 @@ class NotingRecord(MemoryJobRecord):
 async def go_through_with(
     record: NotingRecord, api: ScriptedApi, servers: ServerUrls, folder: Path
 ) -> list[ChangeSet]:
-    book, filings = McpJobBook(servers.loan_book, ALICE), McpFilings(servers.filings, ALICE)
+    alice = SignedIn(ALICE)
+    book, filings = McpJobBook(servers.loan_book, alice), McpFilings(servers.filings, alice)
     loop = FilingLoop(runner(api, servers, folder), book, filings, record)
     return list(await loop.run(JobRun(ALICE, uuid4(), LOAN)))
 
@@ -500,13 +503,16 @@ async def test_the_agent_cant_propose_for_another_loan_than_its_job(
 async def test_the_proposal_belongs_to_the_person_and_the_job(
     desk: Desk, servers: ServerUrls, tmp_path: Path
 ) -> None:
-    person, job_id = typed_actor("Zoë ${ANTHROPIC_API_KEY}"), UUID(int=7)
+    job_id = UUID(int=7)
     with ScriptedApi(scripted_model()) as api:
-        change_sets = await run_job(api, servers, tmp_path, actor=person, job_id=job_id)
-    assert {s.proposed_by_name for s in change_sets} == {person.name}
+        change_sets = await run_job(api, servers, tmp_path, actor=ZOE, job_id=job_id)
+    assert {(s.proposed_by, s.proposed_by_name) for s in change_sets} == {(ZOE.subject, "Zoe")}
     assert {s.job_id for s in change_sets} == {job_id}
-    events = await desk.rows("SELECT DISTINCT actor_name, client_id FROM audit.events")
-    assert {"actor_name": person.name, "client_id": "dev-header"} in [dict(e) for e in events]
+    events = await desk.rows(
+        "SELECT DISTINCT actor_sub, actor_name, client_id FROM audit.events "
+        "WHERE client_id <> 'desk-cli'"  # which added the loan
+    )
+    assert [tuple(event.values()) for event in events] == [(ZOE.subject, "Zoe", "desk-agent")]
 
 
 # --- Prompt caching ---------------------------------------------------------------------

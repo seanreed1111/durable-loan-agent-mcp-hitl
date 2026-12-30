@@ -1,70 +1,143 @@
-"""Who is calling a server. Until phase 6 a header says so, and nothing checks it.
+"""Who is calling a server, and whether they may.
 
-That is only fit for trying things out on one computer. So the servers answer nobody unless
-``DESK_ALLOWS_DEV_IDENTITY`` is true, and ``serving.py`` lets only this computer connect. Phase 6
-puts signed tokens here instead.
+Every request needs a token that Keycloak has signed for this server. The MCP SDK asks
+``auth/verifier.py`` about it, and answers 401 if it isn't good and 403 if it can't even read.
+What a tool needs beyond that is in ``auth/scopes.py``. It is checked twice:
+
+- ``ScopedServer`` checks right before a tool runs. This is the check that counts. It also leaves
+  the tools that a caller can't use out of the list.
+- ``RefusesByHeader`` answers 403 before that, as the MCP specification asks, for clients that name
+  the tool in a header.
+
+The job, the loan and the run come from headers that the program sets. They aren't proof of
+anything: what a caller reaches with them is still only their own.
 """
 
 from collections.abc import Mapping
 from typing import Any
-from urllib.parse import quote, unquote
 from uuid import UUID
 
-from mcp.server.mcpserver import Context
+from mcp.server.auth.middleware.auth_context import get_access_token
+from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser, RequireAuthMiddleware
+from mcp.server.auth.provider import TokenVerifier
+from mcp.server.auth.routes import build_resource_metadata_url
+from mcp.server.auth.settings import AuthSettings
+from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
-from pydantic import ValidationError
+from mcp.server.transport_security import TransportSecuritySettings
+from mcp_types import CallToolResult, InputRequiredResult
+from mcp_types import Tool as OfferedTool
+from pydantic import AnyHttpUrl
 from starlette.datastructures import Headers
+from starlette.middleware import Middleware
 from starlette.responses import JSONResponse
-from starlette.types import ASGIApp, Receive, Scope, Send
+from starlette.types import ASGIApp, Receive, Send
+from starlette.types import Scope as AsgiScope
 
+from loan_desk import __version__
+from loan_desk.auth.scopes import READ_SCOPE, RESOURCES, TOOL_SCOPES, Scope, ServerName
+from loan_desk.auth.verifier import KeycloakUnreachable, actor_of
 from loan_desk.loanbook.models import Actor, Refused
 
-USER_HEADER = "X-Desk-Dev-User"
 JOB_HEADER = "X-Desk-Job"
 LOAN_HEADER = "X-Desk-Loan"
 EPOCH_HEADER = "X-Desk-Epoch"
-CLIENT_ID = "dev-header"  # how the audit log shows that a name was only claimed
 
 
-def typed_actor(name: str) -> Actor:
-    """Somebody who gave a name. Nothing checks it until phase 7 brings real sign-in."""
-    return Actor(subject=f"typed:{name.casefold()}", name=name, client_id=CLIENT_ID)
+class ScopedServer(MCPServer):
+    """An MCP server that nobody can use without a token, and that gives each caller only the
+    tools that their token allows. A tool that isn't in ``TOOL_SCOPES`` is for nobody."""
+
+    def __init__(self, name: ServerName, *, verifier: TokenVerifier, issuer: str) -> None:
+        super().__init__(
+            name,
+            version=__version__,
+            log_level=None,
+            token_verifier=verifier,
+            auth=AuthSettings(
+                issuer_url=AnyHttpUrl(issuer),
+                resource_server_url=AnyHttpUrl(RESOURCES[name]),
+                required_scopes=[READ_SCOPE[name]],
+                validate_token_resource=True,  # again, after the verifier
+            ),
+        )
+        self._tool_scopes: Mapping[str, Scope] = TOOL_SCOPES[name]
+        self._metadata_url = build_resource_metadata_url(AnyHttpUrl(RESOURCES[name]))
+
+    async def list_tools(self) -> list[OfferedTool]:
+        return [tool for tool in await super().list_tools() if self._may_use(tool.name)]
+
+    async def call_tool(
+        self, name: str, arguments: dict[str, Any], context: Context[Any, Any] | None = None
+    ) -> CallToolResult | InputRequiredResult:
+        if not self._may_use(name):
+            needed = self._tool_scopes.get(name)
+            raise ToolError(
+                f"This sign-in can't use {name}: it needs the scope {needed}."
+                if needed
+                else f"There is no tool {name}."
+            )
+        return await super().call_tool(name, arguments, context)
+
+    def _may_use(self, tool: str) -> bool:
+        token = get_access_token()
+        return token is not None and self._tool_scopes.get(tool) in token.scopes
+
+    def app(self, security: TransportSecuritySettings) -> ASGIApp:
+        """The server as it goes on the network."""
+        app = self.streamable_http_app(stateless_http=True, transport_security=security)
+        app.user_middleware.insert(0, Middleware(WaitsForKeycloak))
+        # At the end, so that it comes after the SDK has looked at the token.
+        app.user_middleware.append(
+            Middleware(
+                RefusesByHeader, tool_scopes=self._tool_scopes, metadata_url=self._metadata_url
+            )
+        )
+        return app
 
 
-def encoded_name(name: str) -> str:
-    """The name as a header can carry it: percent-encoded, so it can hold any letter."""
-    return quote(name, safe="")
+class RefusesByHeader:
+    """Answers 403 to a call whose headers name a tool that the token isn't good enough for."""
 
-
-def _caller(headers: Mapping[str, str]) -> Actor | None:
-    try:
-        return typed_actor(unquote(headers.get(USER_HEADER, ""), errors="strict").strip())
-    except (UnicodeDecodeError, ValidationError):
-        return None
-
-
-class RequireDevUser:
-    """Answers 401 to every request without a name, so that no tool can forget to ask."""
-
-    def __init__(self, app: ASGIApp, *, allows_dev_identity: bool) -> None:
+    def __init__(
+        self, app: ASGIApp, *, tool_scopes: Mapping[str, Scope], metadata_url: AnyHttpUrl
+    ) -> None:
         self._app = app
-        self._allows_dev_identity = allows_dev_identity
+        self._guarded = {
+            tool: RequireAuthMiddleware(app, [scope], metadata_url)
+            for tool, scope in tool_scopes.items()
+        }
 
-    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] == "http" and not (
-            self._allows_dev_identity and _caller(Headers(scope=scope))
-        ):
-            await JSONResponse({"error": "no_identity"}, status_code=401)(scope, receive, send)
-            return
-        await self._app(scope, receive, send)
+    async def __call__(self, scope: AsgiScope, receive: Receive, send: Send) -> None:
+        app = self._app
+        if scope["type"] == "http" and isinstance(scope.get("user"), AuthenticatedUser):
+            headers = Headers(scope=scope)
+            if headers.get("mcp-method") == "tools/call":
+                app = self._guarded.get(headers.get("mcp-name", ""), app)
+        await app(scope, receive, send)
 
 
-def caller(ctx: Context[Any, Any]) -> Actor:
-    """The person this call is for. Never an argument, so the model can't choose it."""
-    found = _caller(ctx.headers or {})
-    if found is None:
-        raise ToolError("This call doesn't say who it is for.")
-    return found
+class WaitsForKeycloak:
+    """Answers 503 as long as Keycloak can't be asked whether a token is good."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self._app = app
+
+    async def __call__(self, scope: AsgiScope, receive: Receive, send: Send) -> None:
+        try:
+            await self._app(scope, receive, send)
+        except KeycloakUnreachable as error:  # before anything has been answered
+            await JSONResponse(
+                {"error": "sign_in_unavailable", "error_description": str(error)}, status_code=503
+            )(scope, receive, send)
+
+
+def caller() -> Actor:
+    """The person this call is for, from the token. Never an argument, so the model can't choose."""
+    token = get_access_token()
+    if token is None:
+        raise ToolError("This call has no token.")
+    return actor_of(token)
 
 
 def job_on(ctx: Context[Any, Any], loan_id: str) -> UUID:

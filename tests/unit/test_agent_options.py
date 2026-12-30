@@ -9,9 +9,9 @@ from claude_agent_sdk import ClaudeAgentOptions, InMemorySessionStore
 from loan_desk.agent import launcher
 from loan_desk.agent.launcher import BUNDLED_CLI, write_launcher
 from loan_desk.agent.options import HIDDEN_TOOLS, ModelConnection, ServerUrls, agent_options
-from loan_desk.mcp_servers.identity import typed_actor
 from loan_desk.ports import JobRun, Session
-from tests.support import AnythingGoes
+from tests.support import ALICE, AnythingGoes
+from tests.support.tokens import tokens_of
 
 SIGN_IN = (
     "ANTHROPIC_API_KEY",
@@ -21,11 +21,12 @@ SIGN_IN = (
 )
 
 
-def _options(name: str, folder: Path) -> ClaudeAgentOptions:
+def _options(folder: Path) -> ClaudeAgentOptions:
     return agent_options(
         ModelConnection(base_url="http://127.0.0.1:1", api_key="sk-ant-FAKEFAKEFAKE"),
         ServerUrls(filings="http://127.0.0.1:2/mcp", loan_book="http://127.0.0.1:3/mcp"),
-        JobRun(typed_actor(name), UUID(int=1), "tiny-loan", epoch=3),
+        JobRun(ALICE, UUID(int=1), "tiny-loan", epoch=3),
+        tokens_of(ALICE),
         AnythingGoes(),
         session=Session(UUID(int=2), is_resumed=False),
         transcripts=InMemorySessionStore(),
@@ -35,7 +36,7 @@ def _options(name: str, folder: Path) -> ClaudeAgentOptions:
 
 
 def test_the_agent_has_no_tools_of_its_own_and_reads_no_settings(tmp_path: Path) -> None:
-    options = _options("Alice", tmp_path)
+    options = _options(tmp_path)
     assert options.tools == options.setting_sources == options.skills == []
     assert options.permission_mode == "dontAsk"
     assert options.strict_mcp_config
@@ -48,7 +49,7 @@ def test_the_agent_has_no_tools_of_its_own_and_reads_no_settings(tmp_path: Path)
 
 
 def test_all_four_sign_in_variables_are_always_set(tmp_path: Path) -> None:
-    env = _options("Alice", tmp_path).env
+    env = _options(tmp_path).env
     assert {name: env[name] for name in SIGN_IN} == {
         "ANTHROPIC_API_KEY": "sk-ant-FAKEFAKEFAKE",
         "ANTHROPIC_AUTH_TOKEN": "",
@@ -57,17 +58,22 @@ def test_all_four_sign_in_variables_are_always_set(tmp_path: Path) -> None:
     }
 
 
-def test_a_name_cant_name_another_variable(tmp_path: Path) -> None:
-    """The CLI fills in ``${NAME}`` in a header, so a person's name must never hold one."""
-    options = _options("${ANTHROPIC_API_KEY}", tmp_path)
+def test_each_server_gets_its_own_token_and_none_is_written_out(tmp_path: Path) -> None:
+    options = _options(tmp_path)
     assert isinstance(options.mcp_servers, dict)
-    over_http = {name: options.mcp_servers[name] for name in ("filings", "loanbook")}
-    assert "ANTHROPIC" not in json.dumps(over_http)
-    assert "$" not in options.env["DESK_HEADER_X_DESK_DEV_USER"]
+    values = set()
+    for name in ("filings", "loanbook"):
+        config = json.dumps(options.mcp_servers[name])
+        variable = f"DESK_{name.upper()}_HEADER_AUTHORIZATION"
+        assert f'"Authorization": "${{{variable}}}"' in config
+        assert options.env[variable].startswith("Bearer ey")
+        assert "ey" not in config
+        values.add(options.env[variable])
+    assert len(values) == 2
 
 
 def test_the_five_minute_cache_is_asked_for_and_every_tool_is_listed(tmp_path: Path) -> None:
-    env = _options("Alice", tmp_path).env
+    env = _options(tmp_path).env
     assert env["FORCE_PROMPT_CACHING_5M"] == "1"
     assert env["ENABLE_TOOL_SEARCH"] == "false"
 

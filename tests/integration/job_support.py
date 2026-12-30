@@ -19,16 +19,22 @@ from loan_desk.filings.load import load_filings, read_filings
 from loan_desk.jobs.queue import ProcrastinateQueue, work
 from loan_desk.jobs.reconciler import Reconciler
 from loan_desk.jobs.spend import SpendLimits
+from loan_desk.jobs.states import Job
 from loan_desk.jobs.worker import JobWorker
+from loan_desk.loanbook.models import Actor
 from loan_desk.loanbook.seed import seed_loan
-from loan_desk.mcp_servers.identity import typed_actor
 from loan_desk.ports import AgentRunner, JobBook, JobQueue
 from tests.integration.conftest import Desk
 from tests.support import LOAN, tiny_loan
+from tests.support.tokens import sign_ins
 
 NEVER_REACHED = SpendLimits(
     Decimal(5), Decimal(20), Decimal(60), 1, model_source="scripted", clock=SystemClock()
 )
+
+
+async def who_started(job: Job) -> Actor:
+    return (await sign_ins(job.started_by_name).token("loanbook")).actor
 
 
 class JobDesk:
@@ -40,6 +46,7 @@ class JobDesk:
         self.limits = NEVER_REACHED
         self.max_attempts = 5
         self.agent: AgentRunner = desk.agent
+        self.people = who_started
         self.book: JobBook = desk.loan_book
         self.api_engine = api_engine
         self.worker_engine = worker_engine
@@ -57,7 +64,7 @@ class JobDesk:
                 queue=self.queue,
                 limits=self.limits,
                 filings=self.desk.filings,
-                person=typed_actor(person),
+                person=api.typed_person(person),
             )
         )
         transport = httpx2.ASGITransport(app=app)
@@ -94,6 +101,7 @@ class JobDesk:
             self.worker_engine,
             self.queue,
             self.agent,
+            self.people,
             lambda _: self.book,
             lambda _: self.desk.filings,
             self.limits,

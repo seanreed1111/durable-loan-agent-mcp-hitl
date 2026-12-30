@@ -87,7 +87,7 @@ _WRITTEN_TERMS = """
 SELECT v.facility_id, f.name AS facility_name, v.term_key, d.label AS term_label, v.value,
        lower(v.valid) AS starts, upper(v.valid) AS ends,
        s.document_id, c.source_section, c.source_quote, c.quotes_deleted_text,
-       v.approved_by_name, v.approved_at
+       v.approved_by_name, v.approved_by NOT LIKE 'typed:%' AS approver_signed_in, v.approved_at
 FROM loanbook.term_versions v
 JOIN loanbook.facilities f USING (loan_id, facility_id)
 JOIN loanbook.term_definitions d USING (term_key)
