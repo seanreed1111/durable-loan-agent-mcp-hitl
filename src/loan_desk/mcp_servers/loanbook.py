@@ -65,13 +65,20 @@ def shown[M: BaseModel](answer: M) -> M:
     return type(answer).model_validate(in_every_text(harmless, answer.model_dump(mode="json")))
 
 
-def _with_real_quotes[M: (ProposedLine, ProposedFacility)](items: Sequence[M]) -> list[M]:
+def _as_written[M: (ProposedLine, ProposedFacility)](items: Sequence[M]) -> list[M]:
+    """What the agent copied, with each &lt; turned back, in values and reasons as in quotes."""
     try:
-        for item in items:
+        real = [
+            type(item).model_validate(in_every_text(as_written, item.model_dump(mode="json")))
+            for item in items
+        ]
+        for item in real:
             shown(item)  # what is saved has to fit when it is shown again
     except ValidationError as error:
-        raise ToolError("A text is too long once each < in it is written as &lt;.") from error
-    return [i.model_copy(update={"source_quote": as_written(i.source_quote)}) for i in items]
+        raise ToolError(
+            "A text is too long with each < in it written as &lt;, or too short without that."
+        ) from error
+    return real
 
 
 def refusal(refused: Refused) -> CallToolResult:
@@ -100,7 +107,7 @@ def loan_book_server(loan_book: LoanBook) -> MCPServer:
     @server.tool(annotations=_READ_ONLY)
     async def list_term_definitions(loan_id: LoanId) -> TrackedTerms:
         """The terms to look for, the kind of value each one takes, and the loan's facilities."""
-        return await loan_book.get_tracked_terms(loan_id)
+        return shown(await loan_book.get_tracked_terms(loan_id))
 
     @server.tool(annotations=_READ_ONLY)
     async def get_term_history(
@@ -175,8 +182,8 @@ def loan_book_server(loan_book: LoanBook) -> MCPServer:
             job_id(ctx),
             loan_id,
             document_id,
-            _with_real_quotes(lines),
-            _with_real_quotes(facilities),
+            _as_written(lines),
+            _as_written(facilities),
         )
         return shown(saved)
 

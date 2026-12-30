@@ -3,8 +3,9 @@
 A filing is untrusted. Its text always arrives between ``<filing>`` and ``</filing>``, with every
 ``<`` in it shown as ``&lt;``. So the only tags are the ones from here, and the text can't end early
 or pretend that words were deleted. Everything else stays as it is, because the agent has to copy
-quotes word for word. ``as_written`` turns its copy back. The loan book's
-answers hold quotes too, as JSON, and get the same treatment.
+quotes word for word. ``as_written`` turns its copy back. A ``&lt;`` that is really in the filing
+is shown as ``&amp;lt;``, so that it comes back as it was too. The loan book's answers hold quotes
+as well, as JSON, and get the same treatment.
 
 The idea is from github.com/seanreed1111/agentic-credit-rag at
 09bed911187a9362c2cd767411ea08ad82b63879, format_chunks in tools.py.
@@ -21,15 +22,17 @@ PAGE_LENGTH = 12_000  # characters of filing text, about 3,000 tokens
 Piece = tuple[Mark | Literal["unchanged"], str]  # an unchanged piece holds a number of paragraphs
 Paragraph = Sequence[Piece]
 
+_LOOKS_ESCAPED = re.compile(r"&(?=(?:amp;)*lt;)")
+_ESCAPED = re.compile(r"&(?:lt;|amp;(?=(?:amp;)*lt;))")
 _WORDS = re.compile(r"\S+|\s+")
 
 
 def harmless(text: str) -> str:
-    return text.replace("<", "&lt;")
+    return _LOOKS_ESCAPED.sub("&amp;", text).replace("<", "&lt;")
 
 
-def as_written(quote: str) -> str:
-    return quote.replace("&lt;", "<")
+def as_written(shown: str) -> str:
+    return _ESCAPED.sub(lambda found: "<" if found[0] == "&lt;" else "&", shown)
 
 
 def in_every_text(change: Callable[[str], str], value: Any) -> Any:

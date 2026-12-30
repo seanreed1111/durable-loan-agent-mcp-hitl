@@ -15,10 +15,14 @@ import claude_agent_sdk
 BUNDLED_CLI = Path(claude_agent_sdk.__file__).parent / "_bundled" / "claude"
 
 # Settings that a company puts on a computer for every use of Claude Code there. They win over
-# everything that a program sets, so they could send the agent's requests somewhere else.
+# everything that a program sets, so they could send the agent's requests somewhere else. The third
+# is where Windows keeps them, which Claude Code can follow in WSL too. It can also read them from
+# the Windows registry, which nothing here looks at.
 MANAGED_SETTINGS = (
     Path("/etc/claude-code"),
     Path("/Library/Application Support/ClaudeCode"),
+    Path("/mnt/c/Program Files/ClaudeCode"),
+    Path("/Library/Managed Preferences/com.anthropic.claudecode.plist"),
 )
 
 _FROM_THE_SHELL = ("PATH", "USER", "LANG", "LC_ALL", "TMPDIR")
@@ -31,7 +35,7 @@ _FROM_THE_SDK = (
 
 _SCRIPT = """\
 #!/bin/sh
-for name in $(env | sed -n 's/^\\([A-Za-z_][A-Za-z0-9_]*\\)=.*/\\1/p'); do
+for name in $(env | LC_ALL=C sed -n 's/^\\([A-Za-z_][A-Za-z0-9_]*\\)=.*/\\1/p'); do
   case ' {kept} ' in
     *" $name "*) ;;
     *) unset "$name" ;;

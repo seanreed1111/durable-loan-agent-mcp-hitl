@@ -337,7 +337,7 @@ class PostgresLoanBook:
                     return existing
                 change_set_id = existing.change_set_id
                 for line in existing.lines:
-                    await _refresh_base(conn, actor, job_id, loan_id, filing, line)
+                    await _refresh_base(conn, actor, job_id, loan_id, filing, change_set_id, line)
                 fresh = await _load_change_set(conn, change_set_id)
                 await conn.execute(
                     text(
@@ -859,9 +859,14 @@ async def _refresh_base(
     job_id: UUID,
     loan_id: str,
     filing: Filing,
+    change_set_id: UUID,
     line: ChangeLine,
 ) -> None:
-    """Look again at what a draft line builds on, in case a decision was made since."""
+    """Look again at what a draft line builds on, in case a decision was made since. All lines of
+    a proposal then name a new facility alike, even if it was proposed again after some of them."""
+    facility_set_id = await _find_facility(
+        conn, actor, job_id, loan_id, filing, change_set_id, line.facility_id
+    )
     base = await _find_base(
         conn, actor, job_id, loan_id, filing, line.facility_id, line.term_key, line.effective_from
     )
@@ -870,7 +875,8 @@ async def _refresh_base(
         text(
             """
             UPDATE loanbook.proposed_changes
-            SET base_term_version_id = :term_version_id, base_change_id = :base_change_id
+            SET base_term_version_id = :term_version_id, base_change_id = :base_change_id,
+                facility_change_set_id = :facility_set_id
             WHERE change_id = :change_id
             """
         ),
@@ -878,6 +884,7 @@ async def _refresh_base(
             "change_id": line.change_id,
             "term_version_id": base.term_version_id,
             "base_change_id": base.change_id,
+            "facility_set_id": facility_set_id,
         },
     )
 

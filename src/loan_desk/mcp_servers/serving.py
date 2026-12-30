@@ -53,7 +53,11 @@ async def listen(app: ASGIApp, port: int = 0) -> AsyncGenerator[str]:
             yield f"http://{HOST}:{listener.getsockname()[1]}/mcp"
         finally:
             server.should_exit = True
-            await serving
+            try:
+                await asyncio.shield(serving)
+            except asyncio.CancelledError:  # a second one, from Ctrl-C while it was stopping
+                await serving
+                raise
 
 
 def _check_dev_identity(settings: Settings) -> None:

@@ -460,6 +460,29 @@ async def test_the_facility_name_that_was_shown_is_the_one_that_is_written(desk:
     assert [outcome.status for outcome in result.lines] == ["stale"]
 
 
+async def test_one_proposal_shows_one_name_for_a_new_facility(desk: Desk) -> None:
+    """The facility is proposed again, under another name, after a line that already uses it."""
+    await _facility_in_the_agreement(desk, desk.job_id, "First Name")
+    await propose(desk, LATER, filing="amendment-2")
+    margin = RateStep(starts=dt.date(2026, 6, 1), rate_type="SOFR", percent=Decimal(6))
+    another_line = LATER.model_copy(
+        update={"term_key": "applicable_margin", "new_value": RateStepsValue(steps=(margin,))}
+    )
+    again = ProposedFacility(
+        facility_id="incremental", name="Second Name", source_quote="Incremental Term Loan"
+    )
+    await desk.loan_book.propose_changes(
+        ALICE, desk.job_id, LOAN, "amendment-2", [another_line], [again]
+    )
+    later = await desk.loan_book.submit_change_set(ALICE, desk.job_id, LOAN, "amendment-2")
+    assert [line.facility_name for line in later.lines] == ["Second Name", "Second Name"]
+    await desk.decide(later)
+    (facility,) = await desk.rows(
+        "SELECT name FROM loanbook.facilities WHERE facility_id = 'incremental'"
+    )
+    assert facility["name"] == "Second Name"
+
+
 async def test_nothing_is_removed_twice(desk: Desk) -> None:
     """The value was there when the line was drafted, and is gone when it is submitted."""
     agreement, *_ = await desk.run_agent()

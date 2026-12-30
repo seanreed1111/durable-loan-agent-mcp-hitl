@@ -11,6 +11,7 @@ Changed: the input tokens follow the size of the request, because the CLI goes b
 decides to compact, an error can say what went wrong, and thinking blocks are left out.
 """
 
+import contextlib
 import json
 import threading
 from collections.abc import Callable, Iterable
@@ -115,8 +116,9 @@ class ScriptedApi:
                 self.send_response(status)
                 self.send_header("content-type", content_type)
                 self.send_header("content-length", str(len(payload)))
-                self.end_headers()
-                self.wfile.write(payload)
+                with contextlib.suppress(ConnectionError):  # the CLI was stopped in the meantime
+                    self.end_headers()
+                    self.wfile.write(payload)
 
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.url = f"http://127.0.0.1:{self._server.server_port}"

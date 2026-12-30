@@ -73,7 +73,7 @@ uv run desk demo review --as Dana   # approve (a) or reject (r) each one
 uv run desk loan terms              # the result
 ```
 
-Each command starts the servers it needs and stops them at the end. The first one also starts the scripted model, and Claude Code, which comes with the Agent SDK. You need no API key and no Claude Code of your own. The agent starts without your shell's variables, so a key or a cloud provider set up there isn't used. On a computer where a company manages Claude Code, the agent doesn't start, because those settings could send its requests elsewhere.
+Each command starts the servers it needs and stops them at the end. The first one also starts the scripted model, and Claude Code, which comes with the Agent SDK. You need no API key and no Claude Code of your own. The agent starts without your shell's variables, so a key or a cloud provider set up there isn't used. If the program finds a company's settings files for Claude Code on your computer, the agent doesn't start, because they could send its requests elsewhere. It doesn't look in the Windows registry, where such settings can be too.
 
 The review shows each change like this. The third filing has a change that only takes effect once a condition is met, so it asks you for the date. Any date after January 16, 2024 works, such as `2026-08-15`.
 

@@ -260,6 +260,15 @@ async def test_a_quote_with_a_tag_in_it_goes_out_harmless_and_comes_back_as_it_w
     (change_set,) = await McpApprovalBook(servers.loan_book, DANA).get_change_sets(LOAN)
     assert change_set.lines[0].source_quote == raw
 
+    value = {"kind": "maturity", "date": "2028-01-16", "formula": "sooner if Liquidity &lt; $5"}
+    line = {**line, "new_value": value, "agent_reason": "It says &lt;5%."}
+    await alice("propose_changes", **AGREEMENT, lines=[line])
+    (stored,) = await desk.rows("SELECT new_value, agent_reason FROM loanbook.proposed_changes")
+    assert stored["new_value"]["formula"] == "sooner if Liquidity < $5"
+    assert stored["agent_reason"] == "It says <5%."
+
+    too_short = {**MATURITY, "source_quote": "a &lt; b &lt;"}
+    assert "too short" in await alice.error("propose_changes", **AGREEMENT, lines=[too_short])
     too_long = {**MATURITY, "agent_reason": "x", "new_value": {"kind": "text", "text": "<" * 999}}
     assert "too long" in await alice.error("propose_changes", **AGREEMENT, lines=[too_long])
 

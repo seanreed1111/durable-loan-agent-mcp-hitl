@@ -58,6 +58,12 @@ def test_what_a_quote_matches(quote: str, found: str | None) -> None:
         ("unable to pay", "able to pay", None),
         ("unable to pay, or able to pay", "able to pay", "current"),
         ("a non-default rate", "default rate", "current"),
+        ("Margin is 6 1/2% per annum.", "1/2% per annum", None),
+        ("Margin is 6 1/2% per annum.", "2% per annum", None),
+        ("Margin is 6 1/2% per annum.", "Margin is 6", None),
+        ("Margin is 6 1/2% per annum.", "6 1/2% per annum", "current"),
+        ("In 2028 1.5 million", "1.5 million", "current"),
+        ("Section 6 applies", "Section 6", "current"),
     ],
 )
 def test_a_quote_has_whole_words_and_numbers(text: str, quote: str, found: str | None) -> None:
@@ -73,6 +79,14 @@ def test_words_that_only_touch_because_of_the_redline_are_whole() -> None:
     section = _section([("deleted", "the Closing Date"), ("plain", "with respect to all Loans")])
     assert find_quote(section, "the Closing Date") == "deleted"
     assert find_quote(section, "the Closing Dat") is None
+
+
+def test_a_number_with_one_digit_struck_out_is_still_one_number() -> None:
+    margin = [("plain", "1"), ("deleted", "6"), ("inserted", "7"), ("plain", ".50% per annum")]
+    assert find_quote(_section(margin), "6.50% per annum") is None
+    assert find_quote(_section(margin), "16.50% per annum") == "deleted"
+    amount = [("plain", "$1"), ("deleted", "5"), ("plain", ",000,000 of Liquidity")]
+    assert find_quote(_section(amount), "5,000,000 of Liquidity") is None
 
 
 def test_the_deleted_one_of_two_places_is_found() -> None:

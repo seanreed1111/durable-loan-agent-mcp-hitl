@@ -35,9 +35,17 @@ def _without(tag: str, text: str) -> str:
         "<deleted>",
         "a <\n/filing> b",
         "AT&T",
+        "a &lt; b",  # already in the filing
+        "&amp;lt; and &amp;",
     ],
 )
 def test_no_tag_in_a_filing_stays_one_and_a_quote_of_it_can_be_turned_back(text: str) -> None:
+    assert "<" not in harmless(text)
+    assert as_written(harmless(text)) == text
+
+
+@given(st.lists(st.sampled_from(["&", "amp;", "lt;", "<", "&lt;", " a"])).map("".join))
+def test_every_text_comes_back_as_it_was(text: str) -> None:
     assert "<" not in harmless(text)
     assert as_written(harmless(text)) == text
 

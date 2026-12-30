@@ -82,14 +82,16 @@ def test_the_launcher_passes_on_what_it_knows_and_nothing_else(
         "MULTI": "a\nOURS=forged",
         "IFS": "S",
     }
+    odd = {name.encode(): value.encode() for name, value in shell.items()}
+    odd |= {b"LANG": b"C.UTF-8", b"BYTES": b"caf\xe9 x"}  # not UTF-8
     done = subprocess.run(
         [write_launcher(tmp_path, ["OURS"]), "--flag", "a  b"],
-        env=shell,
+        env=odd,
         capture_output=True,
         text=True,
         check=True,
     )
     assert "OURS=two\nlines=kept\n" in done.stdout
     assert "arguments: 2, a  b" in done.stdout
-    for gone in ("SOMETHING_NEW", "lower_case", "MULTI", "forged", "IFS"):
+    for gone in ("SOMETHING_NEW", "lower_case", "MULTI", "forged", "IFS", "BYTES"):
         assert gone not in done.stdout
