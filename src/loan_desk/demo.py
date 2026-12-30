@@ -22,21 +22,15 @@ from loan_desk.loanbook.models import (
     LoanTerm,
     Refused,
 )
-from loan_desk.ports import AgentRunner, LoanBook
+from loan_desk.ports import AgentRunner, ApprovalBook, LoanBook
 
 Ask = Callable[[str], str]
 Say = Callable[[str], None]
-CLIENT_ID = "desk-cli"
 WIDTH = 96
 
 
 class ReviewStopped(Exception):
     """The approver left before deciding everything."""
-
-
-def typed_actor(name: str) -> Actor:
-    """Somebody who typed a name. Nothing checks it until phase 7 brings real sign-in."""
-    return Actor(subject=f"typed:{name.casefold()}", name=name, client_id=CLIENT_ID)
 
 
 def demo_job_id(loan_id: str) -> UUID:
@@ -98,7 +92,7 @@ async def run_agent(agent: AgentRunner, analyst: Actor, loan_id: str, say: Say) 
 
 
 async def review(
-    loan_book: LoanBook,
+    loan_book: ApprovalBook,
     approver: Actor,
     loan_id: str,
     ask: Ask,
@@ -168,6 +162,8 @@ def _ask_about(line: ChangeLine, ask: Ask, say: Say) -> LineDecision:
     say(_field("New value", line.new_value))
     say(_field("Effective", line.effective_from or "only once its conditions are met"))
     say(_field(f"Sec. {printable(line.source_section)}", _quoted(line.source_quote)))
+    if line.quotes_deleted_text:
+        say(_field("", "This is deleted text: the filing strikes out words in it."))
     say(_field("Agent says", line.agent_reason))
     if _choose(ask, "  Approve or reject? [a/r, q to stop] ", ("a", "r")) == "r":
         while not (reason := printable(ask("  Why? "))):

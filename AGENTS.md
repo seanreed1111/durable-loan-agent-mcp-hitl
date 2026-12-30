@@ -16,7 +16,7 @@ uv run ruff check
 uv run ruff format --check
 uv run ty check
 uv run pytest                # free and offline: no API key, no model, no Docker
-uv run pytest -m integration # a real Postgres 18, in Docker
+uv run pytest -m integration # a real Postgres 18, in Docker, and the real Claude Code CLI
 ```
 
 ## Conventions
@@ -24,10 +24,14 @@ uv run pytest -m integration # a real Postgres 18, in Docker
 - **Settings:** one `Settings` class with the prefix `DESK_`, built once in each entry point and passed down. Never read or write environment variables anywhere else, tests included: ruff and `tests/unit/test_no_env_access.py` fail if you do. A setting with two choices is a boolean that reads as a true sentence and defaults to `false`.
 - **Model source:** `DESK_MODEL_SOURCE` is `scripted`, `local` or `claude`. Only `scripted` is accepted so far.
 - **Swappable parts** are `typing.Protocol` classes in `ports.py`. Every implementation passes the same checks, in `tests/contracts.py`.
-- **Loan terms** are written by `decide_change_set` in `loanbook/service.py` and nowhere else, in one transaction with the audit row. Agent code is given a `ProposalBook`, which can't approve.
+- **Loan terms** are written by `decide_change_set` in `loanbook/service.py` and nowhere else, in one transaction with the audit row.
+- **The agent** has no database connection. It works through the two servers in `mcp_servers/`. Put every new tool on `ALLOWED_TOOLS` or `HIDDEN_TOOLS` in `agent/options.py`: a test fails if one is on neither. `decide_change_set` stays hidden.
+- **Who is calling** comes from the request's headers, never from a tool's arguments. Until phase 6 nothing checks it, so the servers listen on 127.0.0.1 only.
+- **The agent's prompt** is fixed text. Anything that varies goes into the message for a filing, or prompts can't be cached.
+- **The scripted model** is the only one so far. `tests/integration/test_sdk_facts.py` holds what the project relies on in the Agent SDK. If an upgrade breaks one of those tests, change the design and not the test.
 - **Database rights** are part of the design. A new table needs its grants in the same migration and a test in `tests/integration/test_database_rights.py`. Migrations only go forward, and a merged one is never edited.
-- **Filings** are read once, by `desk loan seed`, into sections and marked text. Everything else reads them through `FilingStore`. Current text leaves out deleted words, and quotes are checked against it. Parse HTML with html5lib: lxml drops an `<s>` around a paragraph, which turns deleted text into current text. Don't teach the parser a new redline style without a real example: `desk filings inspect` finds them.
-- **Text from a filing** is untrusted. Print it only through `demo.printable`.
+- **Filings** are read once, by `desk loan seed`, into sections and marked text. Everything else reads them through `FilingStore`. Current text leaves out deleted words, and quotes are checked against it. Only a removed term may quote deleted words. Parse HTML with html5lib: lxml drops an `<s>` around a paragraph, which turns deleted text into current text. Don't teach the parser a new redline style without a real example: `desk filings inspect` finds them.
+- **Text from a filing** is untrusted. Print it only through `demo.printable`, and give it to the agent only through `mcp_servers/filing_text.py`.
 - **Libraries:** SQL is written out with `sqlalchemy.text()`, HTTP uses `httpx2`, logs use structlog and never hold tokens. Add a dependency in the phase that first uses it, pinned to an exact version.
 - **Copied code:** copy from the earlier repos, never import from them. Keep a header with the source repo and commit.
 - **Secrets:** every fake key or password contains `FAKEFAKEFAKE`. No other fake secret gets past gitleaks, and a `gitleaks:allow` comment doesn't work here. Never commit a realistic one, not even in a test.

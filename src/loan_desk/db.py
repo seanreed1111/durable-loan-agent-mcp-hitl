@@ -1,8 +1,8 @@
 """Database connections and migrations.
 
 One Postgres, one role per job it has to do. ``desk_owner`` creates the tables and seeds loans.
-``loanbook_app`` is the only other role that can sign in so far. The roles, and what each may
-touch, are in ``migrations/versions/0001_loan_book.py``.
+``loanbook_app`` and ``filings_app`` are the roles of the two MCP servers. The roles, and what each
+may touch, are in ``migrations/versions/0001_loan_book.py``.
 
 The migration helpers are adapted from github.com/seanreed1111/idempotent-ingestion-pipeline
 (MIT) at 69ec9a11e498be956173ec09cabaff0d572ff758, src/ingest/db.py.
@@ -25,7 +25,9 @@ from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from loan_desk.settings import Settings
 
 MIGRATIONS_DIR = Path(__file__).parent / "migrations"
-Role = Literal["desk_owner", "loanbook_app"]
+ServiceRole = Literal["loanbook_app", "filings_app"]
+Role = Literal["desk_owner", ServiceRole]
+SERVICE_ROLES: tuple[ServiceRole, ...] = ("loanbook_app", "filings_app")
 
 
 class MissingPassword(Exception):
@@ -36,10 +38,11 @@ def _password(settings: Settings, role: Role) -> str:
     secrets: dict[Role, tuple[str, SecretStr | None]] = {
         "desk_owner": ("DESK_OWNER_DB_PASSWORD", settings.owner_db_password),
         "loanbook_app": ("DESK_LOANBOOK_DB_PASSWORD", settings.loanbook_db_password),
+        "filings_app": ("DESK_FILINGS_DB_PASSWORD", settings.filings_db_password),
     }
     name, secret = secrets[role]
     if secret is None or not secret.get_secret_value():
-        raise MissingPassword(f"{name} is not set. Copy .env.example to .env first.")
+        raise MissingPassword(f"{name} is not set. Copy .env.example to .env.")
     return secret.get_secret_value()
 
 
@@ -71,7 +74,7 @@ def _alembic_config(url: URL) -> Config:
     return config
 
 
-def _set_password(owner: URL, role: Role, password: str) -> None:
+def _set_password(owner: URL, role: ServiceRole, password: str) -> None:
     """Give a service role its password. Only a salted hash of it is sent, so it can't be logged."""
     with psycopg.connect(
         host=owner.host,
@@ -93,6 +96,7 @@ def _set_password(owner: URL, role: Role, password: str) -> None:
 async def migrate(settings: Settings) -> None:
     """Apply every migration, then set the service roles' passwords. Safe to repeat."""
     owner = database_url(settings, "desk_owner")
-    password = _password(settings, "loanbook_app")
+    passwords = {role: _password(settings, role) for role in SERVICE_ROLES}
     await asyncio.to_thread(command.upgrade, _alembic_config(owner), "head")
-    await asyncio.to_thread(_set_password, owner, "loanbook_app", password)
+    for role, password in passwords.items():
+        await asyncio.to_thread(_set_password, owner, role, password)

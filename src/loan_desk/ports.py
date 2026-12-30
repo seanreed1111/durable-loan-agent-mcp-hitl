@@ -10,6 +10,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict
 
+from loan_desk.filings.redlines import Run, current_text
 from loan_desk.loanbook.models import (
     Actor,
     ChangeSet,
@@ -20,6 +21,7 @@ from loan_desk.loanbook.models import (
     ProposedFacility,
     ProposedLine,
     SetStatus,
+    TrackedTerms,
 )
 
 
@@ -32,12 +34,34 @@ class Filing(BaseModel):
     dated: dt.date
 
 
+class SectionSummary(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    section_id: str
+    heading: str
+    length: int  # characters of current text
+    has_redlines: bool  # some of its words are marked as deleted or inserted
+
+
 class Section(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     section_id: str
     heading: str
-    text: str  # the current text, heading included: words that a redline deletes are left out
+    blocks: tuple[tuple[Run, ...], ...]  # its paragraphs, heading included, with deleted words
+
+    @property
+    def text(self) -> str:
+        """The current text: words that a redline deletes are left out."""
+        return "\n".join(text for runs in self.blocks if (text := current_text(runs)))
+
+
+class SearchHit(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    document_id: str
+    section_id: str
+    text: str  # the current text of the paragraph that was found
 
 
 class Clock(Protocol):
@@ -51,8 +75,22 @@ class FilingStore(Protocol):
         """The loan's filings in filing order. An unknown loan has none."""
         ...
 
+    async def get_outline(self, loan_id: str, document_id: str) -> Sequence[SectionSummary]:
+        """The sections of one filing, in order, without their text. An unknown filing has none."""
+        ...
+
     async def list_sections(self, loan_id: str, document_id: str) -> Sequence[Section]:
         """The sections of one filing, in order. An unknown filing has none."""
+        ...
+
+    async def read_section(
+        self, loan_id: str, document_id: str, section_id: str
+    ) -> Section | None: ...
+
+    async def search(
+        self, loan_id: str, query: str, *, document_id: str | None = None, limit: int = 20
+    ) -> Sequence[SearchHit]:
+        """Paragraphs whose current text has the words, best match first."""
         ...
 
 
@@ -83,9 +121,15 @@ class ProposalBook(Protocol):
         """Freeze the draft so a person can decide on it. Safe to repeat."""
         ...
 
+    async def withdraw_change_set(
+        self, actor: Actor, job_id: UUID, loan_id: str, document_id: str
+    ) -> ChangeSet:
+        """Take back what this job proposed for one filing, before a decision. Safe to repeat."""
+        ...
 
-class LoanBook(ProposalBook, Protocol):
-    async def list_loans(self) -> Sequence[Loan]: ...
+
+class ApprovalBook(Protocol):
+    """What a person needs to see proposals and decide on them."""
 
     async def get_change_sets(
         self, loan_id: str, *, status: SetStatus | None = None
@@ -97,7 +141,23 @@ class LoanBook(ProposalBook, Protocol):
         """The only way to write a loan term. Safe to repeat."""
         ...
 
-    async def get_terms(self, loan_id: str, as_of: dt.date) -> Sequence[LoanTerm]: ...
+
+class LoanBook(ProposalBook, ApprovalBook, Protocol):
+    async def list_loans(self) -> Sequence[Loan]: ...
+
+    async def get_tracked_terms(self, loan_id: str) -> TrackedTerms:
+        """The terms to look for, and the facilities that the loan has so far."""
+        ...
+
+    async def get_terms(self, loan_id: str, as_of: dt.date) -> Sequence[LoanTerm]:
+        """The approved terms on a date."""
+        ...
+
+    async def get_term_history(
+        self, loan_id: str, facility_id: str, term_key: str
+    ) -> Sequence[LoanTerm]:
+        """Every approved value of one term, oldest first, a removal included."""
+        ...
 
 
 class AgentReport(BaseModel):

@@ -306,3 +306,84 @@ async def test_an_unknown_loan_or_filing_is_refused(desk: Desk) -> None:
                 ALICE, desk.job_id, loan_id, filing, [FIRST_MATURITY]
             )
         assert refused.value.code == "not_found"
+
+
+# --- Taking a proposal back -------------------------------------------------------------
+
+
+async def withdraw(desk: Desk, filing: str = "credit-agreement") -> ChangeSet:
+    return await desk.loan_book.withdraw_change_set(ALICE, desk.job_id, LOAN, filing)
+
+
+async def test_a_withdrawn_proposal_makes_room_for_a_new_one(desk: Desk) -> None:
+    first, *_ = await desk.run_agent()
+    withdrawn = await withdraw(desk)
+    assert withdrawn.change_set_id == first.change_set_id
+    assert {withdrawn.status, *(line.status for line in withdrawn.lines)} == {"withdrawn"}
+    events = await desk.count("audit.events")
+    assert await withdraw(desk) == withdrawn  # safe to repeat
+    assert await desk.count("audit.events") == events
+    with pytest.raises(Refused, match="not pending"):
+        await desk.decide(first)
+
+    second = await propose(desk, FIRST_MATURITY)
+    assert (second.revision, second.status) == (first.revision + 1, "draft")
+    assert (await withdraw(desk)).change_set_id == second.change_set_id  # a draft can go too
+
+
+async def test_what_builds_on_a_withdrawn_line_cant_be_written(desk: Desk) -> None:
+    _, amendment, _ = await desk.run_agent()
+    await withdraw(desk)
+    (_, amendment_now, _) = await desk.loan_book.get_change_sets(LOAN)
+    assert {line.old_value_status for line in amendment_now.lines} == {"out_of_date"}
+    result = await desk.decide(amendment)
+    assert {line.status for line in result.lines} == {"stale"}
+    assert await desk.count("loanbook.term_versions") == 0
+
+
+async def test_only_an_undecided_proposal_can_be_withdrawn(desk: Desk) -> None:
+    with pytest.raises(Refused, match="Nothing was proposed"):
+        await withdraw(desk)
+    agreement, *_ = await desk.run_agent()
+    await desk.decide(agreement)
+    with pytest.raises(Refused) as refused:
+        await withdraw(desk)
+    assert refused.value.code == "not_pending"
+    assert await desk.count("loanbook.term_versions") == 3
+
+    other_job = uuid4()
+    await desk.loan_book.submit_change_set(
+        ALICE, other_job, LOAN, "amendment-1", has_no_changes=True
+    )
+    with pytest.raises(Refused, match="no_changes, so it can't be withdrawn"):
+        await desk.loan_book.withdraw_change_set(ALICE, other_job, LOAN, "amendment-1")
+
+
+async def test_a_facility_goes_with_the_proposal_that_added_it(desk: Desk) -> None:
+    """A later filing's line for that facility must not bring it into the loan book."""
+    early = INCREMENTAL.model_copy(update={"source_quote": "Initial Term Loan"})
+    await desk.loan_book.propose_changes(
+        ALICE, desk.job_id, LOAN, "credit-agreement", [FIRST_MATURITY], [early]
+    )
+    await desk.loan_book.submit_change_set(ALICE, desk.job_id, LOAN, "credit-agreement")
+    line = FIRST_MATURITY.model_copy(
+        update={
+            "facility_id": "incremental",
+            "new_value": MaturityValue(date=dt.date(2028, 12, 31)),
+            "effective_from": dt.date(2026, 6, 1),
+            "source_section": "2",
+            "source_quote": "for the Incremental Term Loan, December 31, 2028.",
+        }
+    )
+    await propose(desk, line, filing="amendment-2")
+    later = await desk.loan_book.submit_change_set(ALICE, desk.job_id, LOAN, "amendment-2")
+    assert later.lines[0].old_value_status == "none"
+
+    await withdraw(desk)
+    result = await desk.decide(later)
+    assert [outcome.status for outcome in result.lines] == ["stale"]
+    facilities = await desk.rows("SELECT facility_id FROM loanbook.facilities ORDER BY 1")
+    assert [row["facility_id"] for row in facilities] == ["all", "initial"]
+    with pytest.raises(Refused) as refused:  # and nothing new can use it
+        await propose(desk, line, filing="amendment-1")
+    assert refused.value.code in ("unknown_facility", "quote_not_found")

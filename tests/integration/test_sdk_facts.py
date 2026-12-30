@@ -1,0 +1,279 @@
+"""What the project relies on in the Agent SDK and the Claude Code CLI, and can't read in a manual.
+
+Each of these was found out by trying. An upgrade that changes one fails here, and not in the
+middle of a job. The model is scripted, so they cost nothing.
+"""
+
+import asyncio
+import contextlib
+import json
+import os
+import signal
+import sys
+import time
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+import pytest
+from claude_agent_sdk import (
+    AssistantMessage,
+    HookMatcher,
+    InMemorySessionStore,
+    ResultMessage,
+    SystemMessage,
+)
+from claude_agent_sdk.types import HookContext, HookInput, HookJSONOutput
+
+from loan_desk.agent.scripted_api import ApiError, Block, Request, ScriptedApi, call, say
+from loan_desk.loanbook.models import Actor
+from tests.integration.agent_process import FileSessionStore
+from tests.integration.agent_support import (
+    READ,
+    FakeFilings,
+    begins_with,
+    blocks,
+    options_for,
+    run,
+    tool_results,
+)
+from tests.support import ROOT
+
+pytestmark = pytest.mark.integration
+
+
+def _is_summary_request(request: Request) -> bool:
+    """The CLI may put a message of its own after the one that asks for the summary."""
+    return "detailed summary" in json.dumps(request["messages"][-3:]).lower()
+
+
+class Reader:
+    """A model that reads a number of sections, then stops."""
+
+    def __init__(self, sections: int) -> None:
+        self.left = sections
+        self.read = 0
+
+    def __call__(self, request: Request) -> list[Block]:
+        if _is_summary_request(request):
+            return [say("<summary>Sections were read. Carry on.</summary>")]
+        if not self.left:
+            return [say("done")]
+        self.left -= 1
+        self.read += 1
+        return [call(READ, n=self.read)]
+
+
+async def test_the_cli_speaks_the_current_mcp_revision(tmp_path: Path) -> None:
+    filings = FakeFilings()
+    with ScriptedApi(Reader(1)) as api:
+        async with filings.serve() as servers:
+            messages = await run(options_for(api.url, servers, tmp_path), "go")
+    assert filings.versions == ["2026-07-28"]
+    (start,) = [m for m in messages if isinstance(m, SystemMessage) and m.subtype == "init"]
+    assert start.data["claude_code_version"] == "2.1.358"
+
+
+@pytest.mark.skipif(not Path("/proc").exists(), reason="reads Linux's process list")
+async def test_a_header_value_stays_out_of_the_process_list(tmp_path: Path) -> None:
+    secret, seen = "header-FAKEFAKEFAKE", list[str]()
+
+    class Looking(FakeFilings):
+        async def on_call(self, number: int) -> str:
+            seen.extend(line for line in _command_lines() if str(tmp_path) in line)
+            return "found"
+
+    with ScriptedApi(Reader(1)) as api:
+        async with Looking().serve() as servers:
+            actor = Actor(subject="x", name=secret, client_id="x")
+            options = options_for(
+                api.url, servers, tmp_path, actor=actor, extra_args={"debug-file": f"{tmp_path}/d"}
+            )
+            await run(options, "go")
+    lines = [line for line in seen if "X-Desk-Dev-User" in line]
+    assert lines  # the configuration is on the command line, so this test can see a leak
+    assert all(secret not in line for line in lines)
+    assert all("${DESK_HEADER_X_DESK_DEV_USER}" in line for line in lines)
+
+
+def _command_lines() -> list[str]:
+    found: list[str] = []
+    for process in Path("/proc").glob("[0-9]*"):
+        with contextlib.suppress(OSError):  # it ended in the meantime
+            line = (process / "cmdline").read_bytes()
+            found.append(line.replace(b"\0", b" ").decode(errors="replace"))
+    return found
+
+
+async def test_compaction_can_be_forced_steered_and_resumed(tmp_path: Path) -> None:
+    """In one run, because it takes about 70,000 tokens of text to get there."""
+    compacted = 0
+
+    async def before(_: HookInput, __: str | None, ___: HookContext) -> HookJSONOutput:
+        nonlocal compacted
+        compacted += 1
+        return {"systemMessage": "KEEP-THE-DATES"}
+
+    async def after_tool(_: HookInput, __: str | None, ___: HookContext) -> HookJSONOutput:
+        if not compacted:
+            return {}
+        return {
+            "hookSpecificOutput": {
+                "hookEventName": "PostToolUse",
+                "additionalContext": "JOB-STATE-AGAIN",
+            }
+        }
+
+    model, store, session_id = Reader(14), InMemorySessionStore(), str(uuid4())
+    with ScriptedApi(model) as api:
+        async with FakeFilings().serve() as servers:
+            options: dict[str, Any] = {
+                "env": {"CLAUDE_CODE_AUTO_COMPACT_WINDOW": "100000"},
+                "session_store": store,
+                "session_store_flush": "eager",
+                "hooks": {
+                    "PreCompact": [HookMatcher(hooks=[before])],
+                    "PostToolUse": [HookMatcher(hooks=[after_tool])],
+                },
+            }
+            first = await run(
+                options_for(api.url, servers, tmp_path, session_id=session_id, **options), "go"
+            )
+            requests = list(api.requests)
+            model.left = 14
+            again = await run(
+                options_for(api.url, servers, tmp_path, resume=session_id, **options), "go on"
+            )
+
+    (boundary,) = _boundaries(first)
+    assert boundary["pre_tokens"] > 60_000 > 20_000 > boundary["post_tokens"]
+    (summary,) = [i for i, request in enumerate(requests) if _is_summary_request(request)]
+    assert "KEEP-THE-DATES" in json.dumps(requests[summary])  # not documented anywhere
+    # What a hook adds after compaction reaches the model one request late.
+    assert "JOB-STATE-AGAIN" not in json.dumps(requests[summary + 1])
+    assert "JOB-STATE-AGAIN" in json.dumps(requests[summary + 2])
+
+    assert _boundaries(again)  # the resumed session, in a new process, compacts again
+    for messages in (first, again):
+        (result,) = [m for m in messages if isinstance(m, ResultMessage)]
+        assert (result.subtype, result.result) == ("success", "done")
+        assert result.session_id == session_id
+
+
+def _boundaries(messages: list) -> list[dict]:
+    return [
+        message.data["compact_metadata"]
+        for message in messages
+        if isinstance(message, SystemMessage) and message.subtype == "compact_boundary"
+    ]
+
+
+async def test_after_a_kill_inside_a_tool_call_the_model_hears_that_it_isnt_known(
+    tmp_path: Path,
+) -> None:
+    """The call may have been carried out or not. So every write has to be safe to repeat."""
+    started = asyncio.Event()
+
+    class Slow(FakeFilings):
+        async def on_call(self, number: int) -> str:
+            started.set()
+            await asyncio.sleep(60)  # cancelled when the agent is gone
+            return "done"
+
+    session_id = str(uuid4())
+    with ScriptedApi(Reader(1)) as api:
+        async with Slow().serve() as servers:
+            arguments = {
+                "api": api.url,
+                "filings": servers.filings,
+                "loan_book": servers.loan_book,
+                "folder": str(tmp_path),
+                "job_id": str(uuid4()),
+                "session_id": session_id,
+                "prompt": "go",
+            }
+            process = await asyncio.create_subprocess_exec(
+                *(sys.executable, "-m", "tests.integration.agent_process", json.dumps(arguments)),
+                cwd=ROOT,
+                start_new_session=True,
+            )
+            await asyncio.wait_for(started.wait(), 30)
+            await _until((tmp_path / "session.jsonl").exists)
+            await asyncio.sleep(0.5)  # the store gets the tool call shortly after the server does
+            os.killpg(process.pid, signal.SIGKILL)
+            await process.wait()
+
+            before = len(api.requests)
+            options = options_for(
+                api.url,
+                servers,
+                tmp_path,
+                resume=session_id,
+                session_store=FileSessionStore(tmp_path / "session.jsonl"),
+            )
+            messages = await run(options, "go on")
+    (result,) = tool_results(api.requests[before])
+    assert "unknown" in json.dumps(result).lower(), result
+    assert [m.result for m in messages if isinstance(m, ResultMessage)] == ["done"]
+
+
+async def _until(condition) -> None:
+    deadline = time.monotonic() + 10
+    while not condition():
+        assert time.monotonic() < deadline
+        await asyncio.sleep(0.05)
+
+
+async def test_a_resumed_session_keeps_its_start_even_with_more_effort(tmp_path: Path) -> None:
+    model, store, session_id = Reader(1), InMemorySessionStore(), str(uuid4())
+    with ScriptedApi(model) as api:
+        async with FakeFilings().serve() as servers:
+            await run(
+                options_for(api.url, servers, tmp_path, session_id=session_id, session_store=store),
+                "first",
+            )
+            last = blocks(api.requests[-1])
+            before = len(api.requests)
+            await run(
+                options_for(
+                    api.url,
+                    servers,
+                    tmp_path,
+                    resume=session_id,
+                    session_store=store,
+                    effort="high",
+                ),
+                "second",
+            )
+    resumed = api.requests[before]
+    assert begins_with(blocks(resumed), last)
+    levels = [m["output_config"]["effort"] for m in resumed["messages"] if "output_config" in m]
+    assert levels == ["medium", "high"]
+
+
+async def test_running_out_of_credit_is_reported_at_once_and_the_session_goes_on_later(
+    tmp_path: Path,
+) -> None:
+    has_credit = False
+
+    def model(request: Request) -> list[Block] | ApiError:
+        if has_credit:
+            return [say("done")]
+        return ApiError(400, message="Your credit balance is too low to access the Anthropic API.")
+
+    store, session_id = InMemorySessionStore(), str(uuid4())
+    with ScriptedApi(model) as api:
+        async with FakeFilings().serve() as servers:
+            messages = await run(
+                options_for(api.url, servers, tmp_path, session_id=session_id, session_store=store),
+                "go",
+            )
+            assert len(api.requests) == 1  # no second try
+            errors = [m.error for m in messages if isinstance(m, AssistantMessage)]
+            assert errors == ["billing_error"]
+            has_credit = True
+            messages = await run(
+                options_for(api.url, servers, tmp_path, resume=session_id, session_store=store),
+                "go on",
+            )
+    assert [m.result for m in messages if isinstance(m, ResultMessage)] == ["done"]

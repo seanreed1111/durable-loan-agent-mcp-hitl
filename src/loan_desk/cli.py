@@ -2,28 +2,38 @@
 
 import argparse
 import asyncio
+import contextlib
 import datetime as dt
+import errno
 import sys
 import tomllib
-from collections.abc import AsyncGenerator, Callable, Coroutine, Sequence
-from contextlib import asynccontextmanager
+from collections.abc import Callable, Coroutine, Sequence
 from pathlib import Path
 
 from pydantic import ValidationError
 from sqlalchemy.exc import OperationalError, ProgrammingError
 
 from loan_desk import __version__, demo
-from loan_desk.agent.scripted import ScriptedAgent, read_script
-from loan_desk.clock import EASTERN, SystemClock
+from loan_desk.agent.options import ModelConnection, ServerUrls
+from loan_desk.agent.runner import AgentStopped, SdkAgentRunner
+from loan_desk.agent.scripted import ScriptedModel, read_script
+from loan_desk.agent.scripted_api import ScriptedApi
+from loan_desk.clock import EASTERN
 from loan_desk.db import MissingPassword, migrate, open_engine
 from loan_desk.filings.inspection import find_files, inspect_files
 from loan_desk.filings.load import load_filings, read_filings
 from loan_desk.filings.parsing import UnreadableFiling
-from loan_desk.filings.store import PostgresFilingStore
 from loan_desk.loan_file import read_loan_file
 from loan_desk.loanbook.models import Refused
 from loan_desk.loanbook.seed import SeedConflict, seed_loan
-from loan_desk.loanbook.service import PostgresLoanBook
+from loan_desk.mcp_client import McpApprovalBook, McpFilings, ToolCallFailed
+from loan_desk.mcp_servers.identity import typed_actor
+from loan_desk.mcp_servers.serving import (
+    DevIdentityOff,
+    open_loan_book,
+    serve_filings,
+    serve_loan_book,
+)
 from loan_desk.settings import Settings
 
 TINY_LOAN = Path("loans/tiny-loan.toml")
@@ -65,25 +75,8 @@ async def filings_inspect(_: Settings, args: argparse.Namespace) -> None:
         raise UnreadableFiling("some files can't be read. The list above says why.")
 
 
-@asynccontextmanager
-async def _open_loan_book(
-    settings: Settings,
-) -> AsyncGenerator[tuple[PostgresLoanBook, PostgresFilingStore]]:
-    """The filings get connections of their own. The loan book reads them inside a transaction,
-    and with one shared pool, enough of those at once would all wait for each other."""
-    async with (
-        open_engine(settings, "loanbook_app") as engine,
-        open_engine(settings, "loanbook_app") as filings_engine,
-    ):
-        filings = PostgresFilingStore(filings_engine)
-        loan_book = PostgresLoanBook(
-            engine, filings, SystemClock(), allows_self_approval=settings.allows_self_approval
-        )
-        yield loan_book, filings
-
-
 async def loan_terms(settings: Settings, args: argparse.Namespace) -> None:
-    async with _open_loan_book(settings) as (loan_book, _):
+    async with open_loan_book(settings) as loan_book:
         loans = [loan for loan in await loan_book.list_loans() if args.loan in (None, loan.loan_id)]
         if not loans:
             raise Refused("not_found", "There is no such loan yet. `desk loan seed FILE` adds one.")
@@ -91,24 +84,41 @@ async def loan_terms(settings: Settings, args: argparse.Namespace) -> None:
             await demo.show_terms(loan_book, loan, args.as_of, print)
 
 
+async def serve(settings: Settings, args: argparse.Namespace) -> None:
+    async with args.server(settings, args.port) as url:
+        print(f"Listening on {url}, for this computer only. Ctrl-C stops it.", flush=True)
+        # Ctrl-C arrives as a cancellation. Here it is the ordinary way to stop.
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.Event().wait()
+    print("Stopped.")
+
+
 async def demo_run(settings: Settings, _: argparse.Namespace) -> None:
+    """Start both servers and the scripted model, and run the agent against them."""
     loan_id = read_loan_file(TINY_LOAN).loan.loan_id
-    async with _open_loan_book(settings) as (loan_book, filings):
-        if not await filings.list_filings(loan_id):
-            raise Refused(
-                "not_found",
-                f"The database has no filings for {loan_id}. "
-                f"`desk loan seed {TINY_LOAN}` adds a loan with its filings.",
+    alice = typed_actor("Alice")
+    with ScriptedApi(ScriptedModel(read_script(TINY_LOAN_SCRIPT))) as api:
+        async with serve_filings(settings) as filings, serve_loan_book(settings) as loan_book:
+            if not await McpFilings(filings, alice).list_filings(loan_id):
+                raise Refused(
+                    "not_found",
+                    f"The database has no filings for {loan_id}. "
+                    f"`desk loan seed {TINY_LOAN}` adds a loan with its filings.",
+                )
+            agent = SdkAgentRunner(
+                ModelConnection(base_url=api.url, api_key="sk-ant-FAKEFAKEFAKE-scripted-model"),
+                ServerUrls(filings=filings, loan_book=loan_book),
+                working_folder=settings.agent_folder,
             )
-        agent = ScriptedAgent(read_script(TINY_LOAN_SCRIPT), filings, loan_book)
-        await demo.run_agent(agent, demo.typed_actor("Alice"), loan_id, print)
+            await demo.run_agent(agent, alice, loan_id, print)
 
 
 async def demo_review(settings: Settings, args: argparse.Namespace) -> None:
-    async with _open_loan_book(settings) as (loan_book, _):
+    approver = typed_actor(args.name)
+    async with serve_loan_book(settings) as loan_book:
         await demo.review(
-            loan_book,
-            demo.typed_actor(args.name),
+            McpApprovalBook(loan_book, approver),
+            approver,
             read_loan_file(TINY_LOAN).loan.loan_id,
             input,
             print,
@@ -169,10 +179,25 @@ def build_parser() -> argparse.ArgumentParser:
     command.add_argument("--sections", action="store_true", help="also list the section ids")
     command.set_defaults(run=filings_inspect)
 
+    servers = groups.add_parser("serve", help="run one of the MCP servers").add_subparsers(
+        required=True, metavar="..."
+    )
+    for name, server, port, does in (
+        ("filings", serve_filings, 8101, "read, search and compare filings"),
+        ("loanbook", serve_loan_book, 8102, "read loan terms, propose changes and decide on them"),
+    ):
+        command = servers.add_parser(name, help=does)
+        command.add_argument(
+            "--port", type=int, default=port, help=f"on 127.0.0.1 (default: {port})"
+        )
+        command.set_defaults(run=serve, server=server)
+
     tiny = groups.add_parser("demo", help="one invented loan, end to end").add_subparsers(
         required=True, metavar="..."
     )
-    command = tiny.add_parser("run", help="Alice has the scripted agent propose changes; free")
+    command = tiny.add_parser(
+        "run", help="Alice has the agent propose changes, with a scripted model; free"
+    )
     command.set_defaults(run=demo_run)
     command = tiny.add_parser("review", help="approve or reject what the agent proposed")
     command.add_argument(
@@ -211,12 +236,23 @@ def _run(command: Command, settings: Settings, args: argparse.Namespace) -> int:
         problem = "stopped before the end. What you recorded is kept, and the rest still waits."
     except Refused as refused:
         problem = f"refused ({refused.code}): {demo.printable(refused)}"
-    except (MissingPassword, SeedConflict, UnreadableFiling) as error:
-        problem = str(error)
+    except (
+        AgentStopped,
+        DevIdentityOff,
+        MissingPassword,
+        SeedConflict,
+        ToolCallFailed,
+        UnreadableFiling,
+    ) as error:
+        problem = demo.printable(error)
     except FileNotFoundError as error:
         problem = f"can't find {error.filename}. Run desk from the top folder of the repo."
     except IsADirectoryError as error:
         problem = f"{error.filename} is a folder, not a file."
+    except OSError as error:
+        if error.errno != errno.EADDRINUSE:
+            raise
+        problem = "another program uses that port. Choose one with --port."
     except (tomllib.TOMLDecodeError, ValidationError) as error:
         problem = f"a loan file has a mistake in it: {error}"
     except OperationalError as error:

@@ -1,6 +1,11 @@
 """The whole demo through the real `desk` command, answers typed on standard input."""
 
 import io
+import re
+import signal
+import socket
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -45,6 +50,9 @@ def shell(
         f"DESK_DB_NAME={settings.db_name}\n"
         "DESK_OWNER_DB_PASSWORD=owner-FAKEFAKEFAKE\n"
         "DESK_LOANBOOK_DB_PASSWORD=loanbook-FAKEFAKEFAKE\n"
+        "DESK_FILINGS_DB_PASSWORD=filings-FAKEFAKEFAKE\n"
+        "DESK_ALLOWS_DEV_IDENTITY=true\n"
+        f"DESK_AGENT_FOLDER={tmp_path}/agent\n"
     )
     monkeypatch.chdir(tmp_path)
     return Shell(tmp_path, monkeypatch, capsys)
@@ -149,16 +157,41 @@ def test_what_is_missing_is_explained(shell: Shell) -> None:
     assert "desk loan seed loans/tiny-loan.toml" in shell("demo run")[1]
     assert "adds one" in shell("loan terms")[1]
     env = (shell.folder / ".env").read_text()
+    (shell.folder / ".env").write_text(env.replace("DESK_ALLOWS_DEV_IDENTITY", "UNUSED"))
+    for command in ("demo run", "demo review --as Dana", "serve filings"):
+        code, shown = shell(command)
+        assert code == 1
+        assert "DESK_ALLOWS_DEV_IDENTITY isn't true" in shown
     for change, expected in (
         (("loanbook-FAKE", "wrong-FAKE"), "can't sign in to Postgres"),
         (("DESK_LOANBOOK_DB_PASSWORD", "UNUSED"), "DESK_LOANBOOK_DB_PASSWORD is not set"),
         (("DESK_DB_NAME=desk_test", "DESK_DB_NAME=postgres #"), "tables are missing"),
     ):
         (shell.folder / ".env").write_text(env.replace(*change))
-        code, shown = shell("loan terms")
-        assert code == 1
-        assert expected in shown
+        for command in ("loan terms", "demo review --as Dana"):
+            code, shown = shell(command)
+            assert code == 1
+            assert expected in shown
         assert "FAKEFAKEFAKE" not in shown
     assert "loans is a folder" in shell("loan seed loans")[1]
     (shell.folder / "loans").unlink()
     assert "top folder of the repo" in shell("demo run")[1]
+
+
+def test_a_server_runs_until_ctrl_c(seeded: Shell) -> None:
+    server = subprocess.Popen(
+        [sys.executable, "-m", "loan_desk.cli", "serve", "filings", "--port", "0"],
+        cwd=seeded.folder,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    assert server.stdout is not None
+    assert re.match(r"Listening on http://127\.0\.0\.1:\d+/mcp, ", server.stdout.readline())
+    server.send_signal(signal.SIGINT)
+    assert server.communicate(timeout=10) == ("Stopped.\n", "")
+    assert server.returncode == 0
+
+    with socket.create_server(("127.0.0.1", 0)) as taken:
+        code, shown = seeded(f"serve loanbook --port {taken.getsockname()[1]}")
+    assert (code, "another program uses that port" in shown) == (1, True)

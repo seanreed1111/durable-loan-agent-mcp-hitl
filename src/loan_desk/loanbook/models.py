@@ -6,7 +6,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from loan_desk.loanbook.values import TermValue
+from loan_desk.loanbook.values import TermValue, ValueKind
 
 WHOLE_LOAN = "all"  # the facility id for terms that aren't per facility
 
@@ -32,6 +32,7 @@ RefusalCode = Literal[
     "nothing_to_remove",
     "out_of_order",
     "payload_changed",
+    "quote_is_deleted",
     "quote_not_found",
     "self_approval",
     "unknown_facility",
@@ -64,15 +65,22 @@ class Actor(_Frozen):
 
 
 class ProposedLine(_Frozen):
-    """One changed term. No ``effective_from`` means it waits for conditions to be met."""
+    """One changed term."""
 
-    facility_id: Id
+    facility_id: Id = Field(description="The facility, or 'all' for a term of the whole loan.")
     term_key: Id
-    new_value: TermValue
-    effective_from: dt.date | None = None
-    source_section: Text
-    source_quote: Quote
-    agent_reason: Text
+    new_value: TermValue = Field(
+        description="Of the kind that the term takes, or of kind 'removed' when the filing "
+        "deletes the term. Numbers with a decimal part are strings, such as '6.50'."
+    )
+    effective_from: dt.date | None = Field(
+        default=None,
+        description="The first day the new value applies. Leave it out only when the change waits "
+        "for conditions to be met.",
+    )
+    source_section: Text = Field(description="The section_id that the quote is from.")
+    source_quote: Quote = Field(description="The words that make the change, copied exactly.")
+    agent_reason: Text = Field(description="One sentence for the person who decides.")
 
 
 class ProposedFacility(_Frozen):
@@ -100,6 +108,7 @@ class ChangeLine(_Frozen):
     base_change_id: UUID | None
     source_section: str
     source_quote: str
+    quotes_deleted_text: bool = False  # words that the filing strikes out, for a removed term
     agent_reason: str
     status: LineStatus
     reject_reason: str | None
@@ -159,6 +168,25 @@ class Loan(_Frozen):
     title: Text
 
 
+class Facility(_Frozen):
+    facility_id: Id
+    name: Text
+
+
+class TermDefinition(_Frozen):
+    term_key: Id
+    label: Text
+    value_kind: ValueKind
+    is_per_facility: bool
+
+
+class TrackedTerms(_Frozen):
+    """What the loan book keeps for a loan."""
+
+    terms: tuple[TermDefinition, ...]
+    facilities: tuple[Facility, ...]
+
+
 class LoanTerm(_Frozen):
     """One term as it stands on a date, with where it came from and who approved it."""
 
@@ -172,5 +200,6 @@ class LoanTerm(_Frozen):
     document_id: str
     source_section: str
     source_quote: str
+    quotes_deleted_text: bool = False
     approved_by_name: str
     approved_at: dt.datetime

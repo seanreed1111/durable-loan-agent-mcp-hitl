@@ -31,6 +31,7 @@ services:
       DESK_DB_NAME: ${DESK_DB_NAME:-desk}
       DESK_OWNER_DB_PASSWORD: ${DESK_OWNER_DB_PASSWORD:?copy .env.example to .env first}
       DESK_LOANBOOK_DB_PASSWORD: ${DESK_LOANBOOK_DB_PASSWORD:?copy .env.example to .env first}
+      DESK_FILINGS_DB_PASSWORD: ${DESK_FILINGS_DB_PASSWORD:?copy the new .env.example to .env}
     depends_on:
       postgres:
         condition: service_healthy

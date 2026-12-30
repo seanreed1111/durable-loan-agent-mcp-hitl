@@ -1,0 +1,111 @@
+"""Filing text as the agent gets it: inside tags, in pages, with its own tags made harmless.
+
+A filing is untrusted. Its text always arrives between ``<filing>`` and ``</filing>``, and anything
+in it that looks like one of the tags used here has its ``<`` replaced, so the text can't end early
+or pretend that words were deleted. Everything else stays as it is, because the agent has to
+copy quotes word for word.
+
+The idea is from github.com/seanreed1111/agentic-credit-rag at
+09bed911187a9362c2cd767411ea08ad82b63879, format_chunks in tools.py.
+"""
+
+import difflib
+import re
+from collections.abc import Iterable, Iterator, Sequence
+from typing import Literal
+
+from loan_desk.filings.redlines import Mark, Run
+
+PAGE_LENGTH = 12_000  # characters of filing text, about 3,000 tokens
+Piece = tuple[Mark | Literal["unchanged"], str]  # an unchanged piece holds a number of paragraphs
+Paragraph = Sequence[Piece]
+
+_OUR_TAG = re.compile(r"<(?=\s*/?\s*(?:filing|deleted|inserted|unchanged)\b)", re.IGNORECASE)
+_WORDS = re.compile(r"\S+|\s+")
+
+
+def harmless(text: str) -> str:
+    return _OUR_TAG.sub("&lt;", text)
+
+
+def as_it_reads(text: str) -> list[Paragraph]:
+    return [[("plain", line)] for line in text.split("\n")]
+
+
+def as_marked(blocks: Iterable[Iterable[Run]]) -> list[Paragraph]:
+    return [[(run.mark, run.text) for run in runs] for runs in blocks]
+
+
+def pages(paragraphs: Iterable[Paragraph], length: int = PAGE_LENGTH) -> list[str]:
+    """Split between paragraphs, or between words in one that is longer than a page.
+
+    A tag is always closed on the page that it opens on, so deleted words are never shown without
+    their mark.
+    """
+    found: list[list[str]] = [[]]
+    room = length
+    for paragraph in paragraphs:
+        for part in _parts(paragraph, length):
+            size = sum(len(text) for _, text in part) + 1
+            if found[-1] and size > room:
+                found.append([])
+                room = length
+            found[-1].append("".join(_shown(mark, text) for mark, text in part))
+            room -= size
+    return ["\n".join(page) for page in found]
+
+
+def _shown(mark: str, text: str) -> str:
+    if mark == "unchanged":
+        return f'<unchanged paragraphs="{text}"/>'
+    return harmless(text) if mark == "plain" else f"<{mark}>{harmless(text)}</{mark}>"
+
+
+def _parts(paragraph: Paragraph, length: int) -> Iterator[Paragraph]:
+    part: list[Piece] = []
+    room = length
+    for mark, whole in paragraph:
+        text = whole
+        while len(text) > room:
+            space = text.rfind(" ", 1, room)
+            if space > 0:
+                part.append((mark, text[:space]))
+                text = text[space + 1 :]
+            elif not part:  # one enormous word
+                part.append((mark, text[:room]))
+                text = text[room:]
+            yield part
+            part, room = [], length
+        if text:
+            part.append((mark, text))
+            room -= len(text)
+    yield part
+
+
+def compare(old: Sequence[str], new: Sequence[str]) -> list[Paragraph]:
+    """Two versions of a section, paragraph by paragraph, with the changed words marked."""
+    shown: list[Paragraph] = []
+    matcher = difflib.SequenceMatcher(None, old, new, autojunk=False)
+    for change, i, j, k, n in matcher.get_opcodes():
+        if change == "equal":
+            shown.append([("unchanged", str(j - i))])
+        else:
+            shown.append(_compare_words("\n".join(old[i:j]), "\n".join(new[k:n])))
+    return shown
+
+
+def _compare_words(old: str, new: str) -> Paragraph:
+    before, after = _WORDS.findall(old), _WORDS.findall(new)
+    shown: list[Piece] = []
+    deleted = inserted = ""
+    # Very common words are left out when looking for matches, which keeps long texts quick.
+    for change, i, j, k, n in difflib.SequenceMatcher(None, before, after).get_opcodes():
+        same = "".join(before[i:j]) if change == "equal" else ""
+        if same.strip():
+            shown += [("deleted", deleted), ("inserted", inserted), ("plain", same)]
+            deleted = inserted = ""
+        else:  # a space between two changes belongs to both
+            deleted += "".join(before[i:j])
+            inserted += "".join(after[k:n])
+    shown += [("deleted", deleted), ("inserted", inserted)]
+    return [piece for piece in shown if piece[1]]
