@@ -35,7 +35,11 @@ SERVICE_ROLES: tuple[ServiceRole, ...] = (
     "desk_worker",
 )
 # The job queue is procrastinate's. Its tables live in the desk schema, and its SQL doesn't say so.
-SEARCH_PATHS: dict[Role, str] = {"desk_api": "desk", "desk_worker": "desk"}
+# A program that is paused in the middle of a transaction holds its locks, and nobody could cancel
+# or recover its job. So Postgres ends such a transaction after a while. The timeout for idle
+# transactions isn't enough: it doesn't run between two parts of a batch.
+_FOR_JOBS = "-c search_path=desk -c transaction_timeout=15s"
+CONNECTION_OPTIONS: dict[Role, str] = {"desk_api": _FOR_JOBS, "desk_worker": _FOR_JOBS}
 
 
 class MissingPassword(Exception):
@@ -71,7 +75,7 @@ def database_url(settings: Settings, role: Role) -> URL:
 
 @asynccontextmanager
 async def open_engine(settings: Settings, role: Role) -> AsyncGenerator[AsyncEngine]:
-    options = {"options": f"-c search_path={SEARCH_PATHS[role]}"} if role in SEARCH_PATHS else {}
+    options = {"options": CONNECTION_OPTIONS[role]} if role in CONNECTION_OPTIONS else {}
     engine = create_async_engine(
         database_url(settings, role), pool_pre_ping=True, connect_args=options
     )

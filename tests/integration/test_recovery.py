@@ -11,25 +11,33 @@ from contextlib import asynccontextmanager
 from dataclasses import replace
 from decimal import Decimal
 from typing import Any
+from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
 import pytest
+from psycopg import OperationalError
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncConnection
 
 from loan_desk.agent.runner import AgentStopped, OutOfCredit, TryFailed
+from loan_desk.agent.scripted import read_script
+from loan_desk.db import CONNECTION_OPTIONS, open_engine
 from loan_desk.jobs.filing_loop import FilingLoop
 from loan_desk.jobs.reconciler import Reconciler
 from loan_desk.jobs.spend import record_use
 from loan_desk.jobs.states import Job, LeaseLost, change_state
 from loan_desk.jobs.steps import RESUMES_WITHIN, MemoryJobRecord, PostgresJobRecord
+from loan_desk.jobs.transactions import write
 from loan_desk.loanbook.models import ChangeSet, LineDecision
 from loan_desk.ports import FilingTask, JobRun, ModelUse
 from tests.contracts import check_job_record
 from tests.integration.conftest import Desk
 from tests.integration.job_support import JobDesk, open_job_desk
-from tests.support import ALICE, LOAN, FixedClock
+from tests.support import ALICE, BOB, LOAN, TINY_LOAN_SCRIPT, FixedClock
 
 pytestmark = pytest.mark.integration
 
+BOBS_LINES = read_script(TINY_LOAN_SCRIPT).filings[2].lines[:1]
 FILINGS = ["credit-agreement", "amendment-1", "amendment-2"]
 
 
@@ -245,6 +253,111 @@ async def test_an_error_doesnt_end_the_search(
     task.cancel()
 
 
+async def test_a_job_that_cant_be_looked_at_now_doesnt_keep_the_others_waiting(
+    jobs: JobDesk,
+) -> None:
+    """A worker can be paused in the middle of a transaction, and then it holds the job's row."""
+    await jobs.add_loan("aaa")
+    held, other = await jobs.started(), (await jobs.start(loan_id="aaa")).headers["Location"]
+    async with jobs.worker_engine.begin() as conn:
+        for job in (held, other):
+            await change_state(conn, id_of(job), "running", claim_id=uuid4())
+    async with jobs.desk.owner.connect() as holder:
+        lock = text("SELECT FROM desk.jobs WHERE job_id = :id FOR UPDATE")
+        await holder.execute(lock, {"id": id_of(held)})
+        assert await asyncio.wait_for(jobs.reconciler().reconcile(), 10) == [id_of(other)]
+    assert await jobs.reconciler().reconcile() == [id_of(held)]
+
+
+@pytest.mark.parametrize("in_a_batch", [False, True])
+async def test_a_paused_transaction_is_ended_and_done_again(
+    jobs: JobDesk, monkeypatch: pytest.MonkeyPatch, in_a_batch: bool
+) -> None:
+    """Otherwise it would hold the job's row for as long as the pause lasts."""
+    for engine in (jobs.worker_engine, jobs.api_engine):
+        async with engine.connect() as conn:
+            assert await conn.scalar(text("SHOW transaction_timeout")) == "15s"
+    monkeypatch.setitem(CONNECTION_OPTIONS, "desk_worker", "-c transaction_timeout=300ms")
+    tries = 0
+
+    async def pause_once(conn: AsyncConnection) -> int:
+        nonlocal tries
+        tries += 1
+        await conn.execute(text("SELECT 1"))
+        if tries == 1 and in_a_batch:  # as in the middle of an INSERT of many rows
+            raw = (await conn.get_raw_connection()).driver_connection
+            assert raw is not None
+            async with raw.pipeline():
+                await raw.execute("SELECT 1")
+                await asyncio.sleep(1)
+        elif tries == 1:
+            await asyncio.sleep(1)
+        return await conn.scalar(text("SELECT 7")) or 0
+
+    async with open_engine(jobs.desk.settings, "desk_worker") as engine:
+        assert await write(engine, pause_once) == 7
+    assert tries == 2
+
+
+async def test_a_worker_whose_row_was_removed_signs_in_again(jobs: JobDesk) -> None:
+    """As another worker does with it after a long pause, such as that of a laptop asleep."""
+    async with jobs.working():
+        async with asyncio.timeout(10):
+            while not await jobs.desk.count("desk.procrastinate_workers"):  # noqa: ASYNC110
+                await asyncio.sleep(0.05)
+        async with jobs.desk.owner.begin() as conn:
+            await conn.exec_driver_sql("DELETE FROM desk.procrastinate_workers")
+        job = await jobs.started()
+        assert (await jobs.until(job, "waiting_for_person"))["waiting_for"] == ["approval"]
+
+
+@pytest.mark.parametrize("first", range(1, 6))
+@pytest.mark.parametrize("was_carried_out", [True, False])
+async def test_a_commit_whose_answer_is_lost_changes_nothing_in_the_end(
+    jobs: JobDesk, agent: Agent, monkeypatch: pytest.MonkeyPatch, was_carried_out: bool, first: int
+) -> None:
+    """The connection breaks at one commit of a job, then at a later one of the next job, and so on
+    until every commit had its turn. The worker can't know whether Postgres still carried that
+    commit out, and does it again."""
+    dialect = jobs.worker_engine.sync_engine.dialect
+    commit = dialect.do_commit
+    commits, breaks_at = 0, 0
+
+    def breaking(connection: Any) -> None:
+        nonlocal commits
+        commits += 1
+        if commits == breaks_at and not was_carried_out:
+            connection.rollback()
+        else:
+            commit(connection)
+        if commits == breaks_at:
+            raise OperationalError("server closed the connection unexpectedly")
+
+    monkeypatch.setattr(dialect, "do_commit", breaking)
+    monkeypatch.setattr("loan_desk.jobs.transactions.WAIT_SECONDS", 0)
+    # As if a model had been used, which is what makes a stored conversation worth resuming.
+    monkeypatch.setattr(PostgresJobRecord, "_is_warm", AsyncMock(return_value=True))
+    expected, rounds = None, [0, *range(first, 100, 5)]  # nothing breaks in the first round
+    for cancelled, number in enumerate(rounds):
+        agent.first = {"amendment-1": [TryFailed("It lost its way.")]}
+        commits, breaks_at = 0, number
+        job = await jobs.started()
+        await jobs.work()
+        now = await jobs.get(job)
+        end = (now["state"], [f["attempts"] for f in now["filings"]], await jobs.kinds(job))
+        expected = expected or end
+        assert end == expected, f"after a break at commit {number}"
+        assert len(await _entries(jobs, "withdraw_proposals")) == cancelled
+        if commits < number:  # there are no more
+            break
+        breaks_at = 0
+        await jobs.post(f"{job}/cancel")
+        await jobs.work()
+    assert expected is not None
+    assert expected[:2] == ("waiting_for_person", [1, 2, 1])
+    assert breaks_at > 20
+
+
 # --- One worker at a time ---------------------------------------------------------------
 
 
@@ -299,6 +412,19 @@ async def _claimed(jobs: JobDesk) -> Job:
         return await change_state(conn, id_of(job), "running", claim_id=uuid4())
 
 
+async def test_a_job_whose_number_the_loan_book_refuses_fails_and_doesnt_go_round(
+    jobs: JobDesk, agent: Agent
+) -> None:
+    """Only the person who started the job could do this to it, through another MCP client."""
+    job = await jobs.started()
+    await jobs.desk.loan_book.start_run(ALICE, id_of(job), LOAN, 1_000)
+    await jobs.work()
+    failed = await jobs.get(job)
+    assert failed["state"] == "failed"
+    assert "another worker has taken it over" in failed["problem"]
+    assert agent.asked == []
+
+
 # --- Carrying on ------------------------------------------------------------------------
 
 
@@ -322,6 +448,55 @@ async def test_a_try_that_fails_is_followed_by_another_one(jobs: JobDesk, agent:
     assert third.problem == "And again."
     # What went wrong may be in the conversation, so each of them is a new one.
     assert len({t.session.session_id for t in (first, second, third)}) == 3
+
+
+async def test_a_proposal_that_the_agent_replaces_later_is_the_one_that_is_shown(
+    jobs: JobDesk, agent: Agent
+) -> None:
+    script = {f.document_id: f for f in read_script(TINY_LOAN_SCRIPT).filings}
+    work_on, book = agent.work_on, jobs.desk.loan_book
+
+    async def replacing(task: FilingTask, *args: Any, **options: Any) -> str:
+        if task.filing.document_id == "amendment-2":
+            run, first = task.run, script["amendment-1"]
+            names = (run.actor, run.job_id, run.loan_id, "amendment-1")
+            await book.withdraw_change_set(*names, epoch=run.epoch)
+            await book.propose_changes(*names, first.lines[:1], first.facilities, epoch=run.epoch)
+            await book.submit_change_set(*names, epoch=run.epoch)
+        return await work_on(task, *args, **options)
+
+    agent.work_on = replacing
+    job = await jobs.started()
+    await jobs.work()
+    assert [f["changes"] for f in (await jobs.get(job))["filings"]] == [3, 1, 3]
+    (step,) = await jobs.desk.rows(
+        "SELECT change_set_id FROM desk.job_steps WHERE document_id = 'amendment-1'"
+    )
+    found = await book.get_change_sets(LOAN, status="pending")
+    assert step["change_set_id"] == found[1].change_set_id
+
+
+async def test_what_somebody_else_proposed_under_the_jobs_id_isnt_the_jobs(
+    jobs: JobDesk, agent: Agent
+) -> None:
+    """The loan book takes any job id. So the job neither counts such a proposal as its own, nor
+    lets it stop a cancel."""
+    job = await jobs.started()
+    names = (BOB, id_of(job), LOAN)
+    await jobs.desk.loan_book.submit_change_set(*names, "amendment-1", has_no_changes=True)
+    await jobs.desk.loan_book.propose_changes(*names, "amendment-2", BOBS_LINES)
+    agent.first = {"amendment-2": [AgentStopped("It can't go on.")]}
+    await jobs.work()
+    assert agent.asked == FILINGS
+    await jobs.post(f"{job}/cancel")
+    await jobs.work()
+    sets = await jobs.desk.loan_book.get_change_sets(LOAN)
+    assert {(s.proposed_by, s.document_id, s.status) for s in sets} == {
+        ("typed:alice", "credit-agreement", "withdrawn"),
+        ("typed:alice", "amendment-1", "withdrawn"),
+        ("typed:bob", "amendment-1", "no_changes"),
+        ("typed:bob", "amendment-2", "draft"),
+    }
 
 
 async def test_after_too_many_tries_the_job_fails_and_a_person_can_give_it_new_ones(
@@ -476,7 +651,7 @@ async def test_a_new_job_only_goes_through_what_isnt_settled(jobs: JobDesk, agen
     second = await jobs.get(job)
     assert second["waiting_for"] == ["approval"]
     assert agent.asked == [f["document_id"] for f in second["filings"]] == FILINGS[1:]
-    assert "- credit-agreement: settled before this job" in agent.tasks[-1].job_state
+    assert "- credit-agreement: settled by another job" in agent.tasks[-1].job_state
 
     for change_set in await jobs.desk.loan_book.get_change_sets(LOAN, status="pending"):
         await _decide(jobs, change_set)

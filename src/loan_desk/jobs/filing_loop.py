@@ -97,7 +97,8 @@ class FilingLoop:
         for step in now.steps:
             name, is_done = step.document_id, step.state == "done"
             if name in now.submitted:
-                if not is_done:  # cut off between the two
+                # Cut off between the two, or the agent has replaced its proposal since.
+                if not is_done or step.change_set_id != now.submitted[name].change_set_id:
                     await self.record.finish(now.submitted[name])
                 is_going_on = True
             elif name in now.settled:

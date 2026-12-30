@@ -35,7 +35,8 @@ async def load_steps(conn: AsyncConnection, job_id: UUID) -> Sequence[Step]:
     rows = await conn.execute(
         text(
             """
-            SELECT document_id, state, attempts, problem, changes FROM desk.job_steps
+            SELECT document_id, state, attempts, problem, change_set_id, changes
+            FROM desk.job_steps
             WHERE job_id = :job_id ORDER BY document_order, document_id
             """
         ),
@@ -205,7 +206,8 @@ class PostgresJobRecord:
                     UPDATE desk.job_steps
                     SET state = 'done', problem = NULL, finished_at = now(),
                         change_set_id = :change_set_id, changes = :changes
-                    WHERE job_id = :job_id AND document_id = :document_id AND state <> 'done'
+                    WHERE job_id = :job_id AND document_id = :document_id
+                      AND (state <> 'done' OR change_set_id IS DISTINCT FROM :change_set_id)
                     RETURNING true
                     """
                 ),
@@ -289,7 +291,11 @@ class MemoryJobRecord:
 
     async def finish(self, change_set: ChangeSet) -> None:
         self._change(
-            change_set.document_id, state="done", problem=None, changes=len(change_set.lines)
+            change_set.document_id,
+            state="done",
+            problem=None,
+            change_set_id=change_set.change_set_id,
+            changes=len(change_set.lines),
         )
 
     async def drop(self, document_id: str) -> None:

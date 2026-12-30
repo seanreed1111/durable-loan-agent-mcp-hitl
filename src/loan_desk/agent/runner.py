@@ -98,8 +98,7 @@ class SdkAgentRunner:
 
 async def _hold_conversation(options: ClaudeAgentOptions, task: FilingTask, log: RunLog) -> str:
     try:
-        client = ClaudeSDKClient(options)
-        await client.connect()
+        client = await _open(options)
         try:
             await client.query(filing_prompt(task))
             return await _finish_turn(client, task.filing.document_id, log)
@@ -107,6 +106,22 @@ async def _hold_conversation(options: ClaudeAgentOptions, task: FilingTask, log:
             await client.disconnect()
     except ClaudeSDKError as error:
         raise TryFailed(f"Claude Code stopped: {error}") from error
+
+
+async def _open(options: ClaudeAgentOptions) -> ClaudeSDKClient:
+    """Start Claude Code. Only the start loads the stored conversation, so whatever goes wrong here
+    may not happen again without it."""
+    client = ClaudeSDKClient(options)
+    try:
+        await client.connect()
+    except ClaudeSDKError:
+        raise
+    except Exception as error:  # the SDK gives an error of the store as a RuntimeError
+        logger.warning("claude_code_did_not_start", exc_info=True)
+        raise TryFailed(
+            f"Claude Code didn't start ({type(error).__name__}). The worker's log says why."
+        ) from error
+    return client
 
 
 async def _finish_turn(client: ClaudeSDKClient, document_id: str, log: RunLog) -> str:

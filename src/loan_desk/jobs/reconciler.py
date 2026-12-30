@@ -23,7 +23,7 @@ import structlog
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
-from loan_desk.jobs.states import change_state, lock_job
+from loan_desk.jobs.states import Job, change_state, lock_job
 from loan_desk.jobs.steps import leave_step
 from loan_desk.ports import Deliveries, JobQueue
 
@@ -76,15 +76,23 @@ class Reconciler:
         put_back = [
             job_id
             for job_id, state in active.items()
-            if _is_lost(job_id, state, runs) and await self._put_back(job_id)
+            if _is_lost(job_id, state, runs) and await self._try(self._put_back, job_id)
         ]
         for job_id in withdrawals.lost:
-            await self._withdraw_again(job_id)
+            await self._try(self._withdraw_again, job_id)
         return put_back
+
+    async def _try(self, recover: Callable[[UUID], Awaitable[bool]], job_id: UUID) -> bool:
+        """One job that can't be recovered now must not keep the others waiting."""
+        try:
+            return await recover(job_id)
+        except Exception:
+            logger.warning("cannot_recover_job", job_id=str(job_id), exc_info=True)
+            return False
 
     async def _put_back(self, job_id: UUID) -> bool:
         async with self._engine.begin() as conn:
-            job = await lock_job(conn, job_id)
+            job = await _lock_soon(conn, job_id)
             # Once more, now that nobody can change the job: another worker may have been faster.
             runs = await self._queue.runs(conn, silent_after=self._silent_after)
             if job.state not in ("queued", "running") or not _is_lost(job_id, job.state, runs):
@@ -98,19 +106,26 @@ class Reconciler:
         logger.warning("lost_job_put_back", job_id=str(job_id), was=job.state)
         return True
 
-    async def _withdraw_again(self, job_id: UUID) -> None:
+    async def _withdraw_again(self, job_id: UUID) -> bool:
         """The worker was killed while it took back what a cancelled job had proposed."""
         async with self._engine.begin() as conn:
-            await lock_job(conn, job_id)
+            await _lock_soon(conn, job_id)
             withdrawals = await self._queue.withdrawals(conn, silent_after=self._silent_after)
             if job_id not in withdrawals.lost:
-                return
+                return False
             await self._replace(conn, job_id, self._queue.put_withdrawal)
         logger.warning("lost_withdrawal_put_back", job_id=str(job_id))
+        return True
 
     async def _replace(self, conn: AsyncConnection, job_id: UUID, put: Put) -> None:
         await self._queue.close_lost(conn, job_id, silent_after=self._silent_after)
         await put(conn, job_id)
+
+
+async def _lock_soon(conn: AsyncConnection, job_id: UUID) -> Job:
+    """The worker that was killed or paused may have been in the middle of a transaction."""
+    await conn.execute(text("SET LOCAL lock_timeout = '2s'"))
+    return await lock_job(conn, job_id)
 
 
 def _is_lost(job_id: UUID, state: str, runs: Deliveries) -> bool:

@@ -72,7 +72,7 @@ class _Part:
 
     def _stands(self) -> str:
         if self._step is None:
-            return "settled before this job"
+            return "settled by another job"
         if self._is_current:
             stands = "the one to work on now"
         else:

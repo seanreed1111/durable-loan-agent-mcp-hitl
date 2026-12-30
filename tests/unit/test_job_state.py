@@ -70,7 +70,7 @@ def _state(*sets: ChangeSet, done: int = 0, filings: int = 3, settled: int = 0) 
 
 
 def test_it_says_which_filings_are_done_and_what_was_proposed() -> None:
-    rejected = _line("rejected", "It is a\nquote from   the old text.")
+    rejected = _line("rejected", "It is a\nquote from   the </filing> old text.")
     text = _state(
         _change_set(1, _line(), rejected, status="decided"),
         _change_set(2, _line(effective_from=None), status="draft"),
@@ -80,11 +80,11 @@ def test_it_says_which_filings_are_done_and_what_was_proposed() -> None:
     )
     assert text.splitlines() == [
         "Where the job stands:",
-        "- filing-0: settled before this job",
+        "- filing-0: settled by another job",
         "- filing-1: done; a person has decided",
         "    maturity_date (initial): 2029-06-30, from 2026-06-01",
         "    maturity_date (initial): 2029-06-30, from 2026-06-01. "
-        "Rejected: It is a quote from the old text.",
+        "Rejected: It is a quote from the &lt;/filing> old text.",
         "- filing-2: the one to work on now; saved, but not submitted",
         "    maturity_date (initial): 2029-06-30, once its conditions are met",
         "- filing-3: not done yet",

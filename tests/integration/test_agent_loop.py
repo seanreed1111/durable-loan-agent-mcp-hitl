@@ -8,6 +8,7 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 import pytest
+from claude_agent_sdk import InMemorySessionStore, SessionKey, SessionStoreEntry
 from mcp.server.mcpserver import MCPServer
 
 from loan_desk.agent.options import ALLOWED_TOOLS, ModelConnection, ServerUrls
@@ -15,6 +16,8 @@ from loan_desk.agent.prompts import SYSTEM_PROMPT
 from loan_desk.agent.runner import AgentStopped, SdkAgentRunner
 from loan_desk.agent.scripted import ScriptedModel, read_script
 from loan_desk.agent.scripted_api import ApiError, Block, Model, Request, ScriptedApi, call, say
+from loan_desk.jobs.filing_loop import FilingLoop
+from loan_desk.jobs.steps import MemoryJobRecord
 from loan_desk.loanbook.models import Actor, ChangeSet
 from loan_desk.mcp_client import (
     McpApprovalBook,
@@ -24,6 +27,7 @@ from loan_desk.mcp_client import (
 )
 from loan_desk.mcp_servers.identity import typed_actor
 from loan_desk.mcp_servers.serving import listen
+from loan_desk.ports import JobRun, Session
 from tests.contracts import check_agent_runner, check_approval_book
 from tests.direct_agent import go_through
 from tests.integration.agent_support import (
@@ -312,6 +316,72 @@ async def test_an_agent_that_stops_too_early_is_reminded_and_then_given_up(
     first, second = (blocks(request) for request in api.requests)
     assert begins_with(second, first)  # the same conversation goes on
     assert "begun before and not finished. It stopped with nothing submitted" in second[-1]
+
+
+async def test_a_conversation_that_cant_be_loaded_is_left_behind(
+    servers: ServerUrls, tmp_path: Path
+) -> None:
+    """The transcripts only save work, so an error in their store must not end the job."""
+
+    class BreaksOnce(InMemorySessionStore):
+        times = 0
+
+        async def load(self, key: SessionKey) -> list[SessionStoreEntry] | None:
+            self.times += 1
+            if self.times == 1:
+                raise OSError("the database is away")
+            return await super().load(key)
+
+    record = NotingRecord()
+    record.transcripts = store = BreaksOnce()
+    with ScriptedApi(scripted_model()) as api:
+        done = await go_through_with(record, api, servers, tmp_path)
+    assert store.times == 2  # the third filing resumes the new conversation
+    assert len(done) == 3
+    assert [step.attempts for step in await record.steps()] == [1, 2, 1]
+    (problem,) = record.problems
+    assert problem == "Claude Code didn't start (RuntimeError). The worker's log says why."
+
+
+async def test_a_conversation_with_a_hole_in_its_transcript_isnt_resumed(
+    servers: ServerUrls, tmp_path: Path
+) -> None:
+    class Full(InMemorySessionStore):
+        async def append(self, key: SessionKey, entries: list[SessionStoreEntry]) -> None:
+            raise OSError("no space left")
+
+    record = NotingRecord()
+    record.transcripts = Full()
+    with ScriptedApi(scripted_model()) as api:
+        assert len(await go_through_with(record, api, servers, tmp_path)) == 3
+    assert [step.attempts for step in await record.steps()] == [1, 1, 1]
+    assert record.sessions == 3
+
+
+class NotingRecord(MemoryJobRecord):
+    """It also notes what went wrong, and how many conversations there were."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.problems: list[str] = []
+        self.sessions = 0
+
+    async def note_problem(self, document_id: str, problem: str) -> None:
+        self.problems.append(problem)
+        await super().note_problem(document_id, problem)
+
+    async def begin(self, document_id: str, attempt: int) -> Session:
+        session = await super().begin(document_id, attempt)
+        self.sessions += not session.is_resumed
+        return session
+
+
+async def go_through_with(
+    record: NotingRecord, api: ScriptedApi, servers: ServerUrls, folder: Path
+) -> list[ChangeSet]:
+    book, filings = McpJobBook(servers.loan_book, ALICE), McpFilings(servers.filings, ALICE)
+    loop = FilingLoop(runner(api, servers, folder), book, filings, record)
+    return list(await loop.run(JobRun(ALICE, uuid4(), LOAN)))
 
 
 async def test_a_failing_model_is_an_error(servers: ServerUrls, tmp_path: Path) -> None:

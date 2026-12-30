@@ -191,12 +191,7 @@ class JobWorker:
     async def _run_agent(self, job: Job) -> Sequence[ChangeSet]:
         run = JobRun(_actor(job), job.job_id, job.loan_id, job.lease_epoch)
         book = self._books(job)
-        try:
-            await book.start_run(run.actor, run.job_id, run.loan_id, run.epoch)
-        except Refused as refused:
-            if refused.code == "superseded":
-                raise LeaseLost(str(refused)) from refused
-            raise
+        await book.start_run(run.actor, run.job_id, run.loan_id, run.epoch)
         loop = FilingLoop(
             self._agent,
             book,
@@ -236,7 +231,9 @@ async def _withdraw_undecided(book: JobBook, job: Job) -> AsyncIterator[str]:
     undecided = [
         change_set
         for change_set in await book.get_change_sets(job.loan_id)
-        if change_set.job_id == job.job_id and change_set.status in ("draft", "pending")
+        if change_set.job_id == job.job_id
+        and change_set.proposed_by == job.started_by  # anybody can use a job's id for a proposal
+        and change_set.status in ("draft", "pending")
     ]
     for change_set in sorted(undecided, key=lambda s: s.document_order, reverse=True):
         try:

@@ -239,6 +239,7 @@ class Step(BaseModel):
     state: Literal["pending", "running", "done"]
     attempts: int = 0  # tries that have begun
     problem: str | None = None  # how the last try ended, if it didn't finish
+    change_set_id: UUID | None = None  # what the loan book had when the step was done
     changes: int | None = None
 
 
@@ -310,7 +311,7 @@ class JobRecord(RunLog, Protocol):
         ...
 
     async def finish(self, change_set: ChangeSet) -> None:
-        """The checkpoint: this filing is done. Safe to repeat."""
+        """The checkpoint: this filing is done. Safe to repeat, also with a newer proposal."""
         ...
 
     async def drop(self, document_id: str) -> None:

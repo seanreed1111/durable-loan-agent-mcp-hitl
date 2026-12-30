@@ -224,6 +224,19 @@ async def test_the_next_worker_goes_on_with_the_same_conversation(
     assert [b["resumes_conversation"] for b in begun] == [False, True, True, True]
 
 
+async def test_the_setting_says_how_many_tries_there_are(workers: Workers) -> None:
+    await workers.start(
+        allows_fault_injection=True, fault_point="after_proposal", step_max_attempts=1
+    )
+    job = await workers.jobs.started()
+    victim, _ = await workers.who_said("held_by_a_fault")
+    await victim.kill()
+    failed = await workers.jobs.until(job, "waiting_for_person", "failed")
+    assert failed["problem"] == (
+        "The agent didn't finish credit-agreement in 1 tries. The last one: its worker was stopped."
+    )
+
+
 @pytest.mark.parametrize(
     "damage",
     [
@@ -273,6 +286,8 @@ async def test_a_worker_that_was_only_paused_cant_write_anything_more(
         job = await jobs.started()
         await asyncio.wait_for(held.wait(), 30)
         paused, other = await workers.who_said("job_started")
+        # So that it isn't writing just now, or it would hold the job's row for 15 seconds more.
+        await asyncio.sleep(0.5)
         paused.process.send_signal(signal.SIGSTOP)
         done = await jobs.until(job, "waiting_for_person", "failed")
         assert done["waiting_for"] == ["approval"]

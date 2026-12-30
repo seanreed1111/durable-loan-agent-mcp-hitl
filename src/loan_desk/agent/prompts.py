@@ -5,6 +5,7 @@ request repeats both, and the API charges far less for a start that it has just 
 that varies goes in here. It goes in the message for a filing, which comes after.
 """
 
+from loan_desk.mcp_servers.filing_text import harmless
 from loan_desk.ports import FilingTask
 
 SYSTEM_PROMPT = """\
@@ -49,6 +50,15 @@ with your task.
 """
 
 
+_LONGEST_PROBLEM = 500
+
+
+def _in_one_line(problem: str) -> str:
+    """It can repeat what the agent said, and so what a filing said."""
+    line = " ".join(problem.split())
+    return harmless(line if len(line) <= _LONGEST_PROBLEM else f"{line[:_LONGEST_PROBLEM]}...")
+
+
 def filing_prompt(task: FilingTask) -> str:
     filing = task.filing
     parts = [
@@ -61,7 +71,7 @@ def filing_prompt(task: FilingTask) -> str:
     if not task.is_first_try:
         parts.append(
             "This filing was begun before and not finished. "
-            f"{task.problem or 'That run was cut off.'}\n"
+            f"{_in_one_line(task.problem or 'That run was cut off.')}\n"
             "Go through the steps again. What is saved already stays saved."
         )
     parts.append(task.job_state)
