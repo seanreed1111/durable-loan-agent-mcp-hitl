@@ -620,6 +620,7 @@ async def test_a_session_ends_when_keycloak_no_longer_stands_by_it(
     async with site.with_other(keycloak_host="127.0.0.2") as away:
         assert await _ask(away, "GET", "/jobs", headers) == 200  # it can't be asked, so she stays
     keycloak.has_ended = True
+    await asyncio.sleep(1)  # the token that was just renewed runs out
     answers = await asyncio.gather(*(_ask(site, "GET", "/jobs", headers) for _ in range(4)))
     assert set(answers) == {401}
     await alice.open(site.settings.desk_url)
