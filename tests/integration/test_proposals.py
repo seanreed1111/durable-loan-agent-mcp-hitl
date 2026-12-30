@@ -386,4 +386,4 @@ async def test_a_facility_goes_with_the_proposal_that_added_it(desk: Desk) -> No
     assert [row["facility_id"] for row in facilities] == ["all", "initial"]
     with pytest.raises(Refused) as refused:  # and nothing new can use it
         await propose(desk, line, filing="amendment-1")
-    assert refused.value.code in ("unknown_facility", "quote_not_found")
+    assert refused.value.code == "unknown_facility"
