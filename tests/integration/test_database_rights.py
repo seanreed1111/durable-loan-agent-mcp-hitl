@@ -22,6 +22,8 @@ LOANBOOK_TABLES = (
     "term_versions",
 )
 
+FILINGS_TABLES = ("documents", "sections", "blocks")
+
 
 async def _error(desk: Desk, role: str, *statements: str) -> str:
     """Run the statements as a role, and return what Postgres said to the last one."""
@@ -99,6 +101,29 @@ async def test_a_submitted_proposal_is_frozen_in_the_database_too(desk: Desk) ->
         assert "can not be edited" in await _error(desk, "loanbook_app", statement)
 
 
+@pytest.mark.parametrize("role", ["filings_app", "loanbook_app"])
+async def test_the_roles_that_read_filings_cant_change_them(desk: Desk, role: str) -> None:
+    async with desk.owner.connect() as conn:
+        await conn.execute(text(f"SET ROLE {role}"))
+        for table in FILINGS_TABLES:
+            assert await conn.scalar(text(f"SELECT count(*) FROM filings.{table}"))
+    for table in FILINGS_TABLES:
+        for statement in (
+            f"INSERT INTO filings.{table} DEFAULT VALUES",
+            f"UPDATE filings.{table} SET document_id = 'x'",
+            f"DELETE FROM filings.{table}",
+            f"TRUNCATE filings.{table} CASCADE",
+        ):
+            assert "permission denied" in await _error(desk, role, statement)
+
+
+@pytest.mark.parametrize("role", ["desk_api", "desk_worker"])
+async def test_the_desk_roles_cant_read_filings(desk: Desk, role: str) -> None:
+    for table in FILINGS_TABLES:
+        statement = f"SELECT * FROM filings.{table}"
+        assert "permission denied for schema filings" in await _error(desk, role, statement)
+
+
 async def test_the_audit_function_ignores_the_callers_search_path(desk: Desk) -> None:
     (function,) = await desk.rows(
         "SELECT prosecdef, proconfig FROM pg_proc WHERE oid = 'audit.append'::regproc"
@@ -135,11 +160,11 @@ async def test_app_roles_append_to_the_audit_log_only_through_its_function(desk:
 async def test_even_the_owner_cant_change_an_audit_row_by_accident(
     desk: Desk, statement: str
 ) -> None:
-    assert await desk.count("audit.events") == 1  # the seed
+    assert await desk.count("audit.events") == 2  # the seed and its filings
     replica = "SET session_replication_role = replica"  # switches ordinary triggers off
     for statements in ((statement,), (replica, statement)):
         assert "append-only" in await _error(desk, "desk_owner", *statements)
-    assert await desk.count("audit.events") == 1
+    assert await desk.count("audit.events") == 2
 
 
 async def test_migrating_again_changes_nothing_but_the_password(settings: Settings) -> None:

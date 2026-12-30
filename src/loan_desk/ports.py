@@ -37,7 +37,7 @@ class Section(BaseModel):
 
     section_id: str
     heading: str
-    text: str
+    text: str  # the current text, heading included: words that a redline deletes are left out
 
 
 class Clock(Protocol):

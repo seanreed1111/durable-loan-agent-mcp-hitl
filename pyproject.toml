@@ -13,6 +13,8 @@ authors = [{ name = "Sean Reed" }]
 requires-python = ">=3.13"
 dependencies = [
     "alembic==1.20.1",
+    "beautifulsoup4==4.15.0",
+    "html5lib==1.1",
     "psycopg[binary]==3.3.11",
     "pydantic==2.14.4",
     "pydantic-settings==2.16.4",
@@ -28,6 +30,7 @@ Repository = "https://github.com/seanreed1111/durable-loan-agent-mcp-hitl"
 
 [dependency-groups]
 dev = [
+    "hypothesis==6.179.0",
     "pytest==9.2.0",
     "pytest-asyncio==1.5.0",
     "ruff==0.17.8",

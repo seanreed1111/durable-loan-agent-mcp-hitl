@@ -2,7 +2,7 @@
 
 A long-running AI agent that will read loan amendments and propose updates to a loan database, for lending teams that need a named person to approve every change.
 
-> **Status:** in progress, phase 1 of 16. **You can already take one invented loan from amendment to approved change:** changes are proposed for three short filings, you approve or reject each one in the terminal, and Postgres keeps the result with your name and the quote behind it. **There is no AI in it yet.** The agent follows a fixed script, so what this shows is the approval and the record, not the reading. Everything marked **planned** below is a design, not a result.
+> **Status:** in progress, phase 2 of 16. **You can already take one invented loan from amendment to approved change:** changes are proposed for three short filings, you approve or reject each one in the terminal, and Postgres keeps the result with your name and the quote behind it. New in phase 2: filings are read into numbered sections, and words that an amendment strikes out are kept apart from the current text. **There is no AI in it yet.** The agent follows a fixed script, so what this shows is the approval and the record, not the reading. Everything marked **planned** below is a design, not a result.
 
 ## Why this exists
 
@@ -23,8 +23,9 @@ It is a portfolio project that will run on one machine with demo accounts. It is
 | Pydantic, pydantic-settings | 2.14.4, 2.16.4 | One typed settings object, read once at start-up |
 | PostgreSQL | 18.7 | Holds the loan terms, proposals and audit log. It refuses overlapping dates by itself |
 | SQLAlchemy, psycopg, Alembic | 2.1.10, 3.3.11, 1.20.1 | Hand-written SQL over an async connection, and versioned tables |
+| Beautiful Soup, html5lib | 4.15.0, 1.1 | Read a filing's HTML the way a browser does, so struck-out paragraphs stay struck out |
 | Docker Compose | v2 or later | Starts the database and creates its tables with one command |
-| pytest, testcontainers | 9.2.0, 4.15.0 | Tests, with a real Postgres for everything that touches the database |
+| pytest, Hypothesis, testcontainers | 9.2.0, 6.179.0, 4.15.0 | Tests, with made-up redlines by the hundred and a real Postgres for everything that touches the database |
 | Ruff, ty | 0.17.8, 1.5.0 | Lint and format, type checks |
 | GitHub Actions, gitleaks, zizmor | 8.30.1, 1.33.1 (the last two) | Run every check, block committed secrets, audit the workflow itself |
 | beads (`bd`) | 1.4.2 | Tracks the 17 phases inside the repo |
@@ -42,7 +43,9 @@ It is a portfolio project that will run on one machine with demo accounts. It is
 
 ```mermaid
 flowchart LR
-  F["three invented filings"] --> A["scripted agent"]
+  F["three invented filings"] -- "sections, with deletions marked" --> S[("filings in Postgres")]
+  S --> A["scripted agent"]
+  S -- "is the quote there?" --> L
   A -- "propose, with a quote" --> L["loan book"]
   P(["you, in the terminal"]) -- "approve or reject each line" --> L
   L --> T[("loan terms and audit log")]
@@ -50,10 +53,11 @@ flowchart LR
 
 - **Approving is the write.** Nothing else puts a term in the loan book. One transaction checks the decision, closes the old value, writes the new one and adds the audit row, so none of these can happen without the others.
 - **Every value can be traced.** `desk loan terms` shows who approved it, when, and the words in the filing it came from. A quote that isn't in the filing is refused when the change is proposed.
+- **Struck-out words don't count.** Some amendments are filed as redlines, with the old words struck out next to the new ones. Read as plain text, "LIBOR" replaced by "SOFR" becomes "LIBORSOFR". Here every word is stored as plain, deleted or inserted, and a quote has to match the text without the deleted words.
 - **The rules hold when things go wrong.** Sending the same proposal or decision twice changes nothing. You can't approve a job you started. A form that no longer matches the proposal is refused. A change built on a value that was rejected is marked as out of date and not written, and the other lines go on.
 - **The database enforces it too.** The roles that the planned job service will use have no rights on loan terms. The loan book's own role can't delete a term or change its value, its approver or its quote. Audit rows can be added but not changed.
 
-**What it doesn't do yet:** names are typed, and nothing checks them until sign-in arrives in phase 7. A rejected change isn't sent back to the agent to be corrected. The terminal shows the oldest filing first, but the loan book doesn't insist on that order yet. Both come in phase 8.
+**What it doesn't do yet:** the parser has only read invented samples, not the real Quantum filings. Names are typed, and nothing checks them until sign-in arrives in phase 7. A rejected change isn't sent back to the agent to be corrected. The terminal shows the oldest filing first, but the loan book doesn't insist on that order yet. Both come in phase 8.
 
 ## See it work
 
@@ -92,6 +96,26 @@ And the record afterwards, like this:
 
 Things to try: `desk loan terms --as-of 2025-06-01` shows the terms on an earlier date, and `desk demo review --as Alice` is refused, because Alice started the job. To start over, run `docker compose down --volumes` and repeat the last two setup steps.
 
+### Check how a filing is read
+
+```bash
+uv run desk filings inspect tests/fixtures/parser/redline.htm   # a file, or a folder of them
+```
+
+```text
+tests/fixtures/parser/redline.htm
+  Sections 2, blocks 4
+  Deleted passages 3 (32% of the text), inserted 2, hidden elements left out 0
+  Inline styles the parser doesn't know, and how it marked the text that has them:
+        1  <u>  (1 plain)  'with respect to all Loans, September 18, 2028'
+        1  color: blue  (1 inserted)  '7.00%'
+        1  color: red  (1 deleted)  '8.75%'
+```
+
+The parser takes strikethrough as deleted, and `<ins>` and double underlines as inserted. Some filings might use only a colour, which looks the same as decoration to a program. So this command lists every inline style that the parser doesn't know, for a person to judge. Here the red text was struck out as well, so it was marked correctly. Red text marked `plain` would be worth a look. Add `--sections` to list the section ids. The command needs no database.
+
+The parser reads inline styles only. A file whose style sheet strikes out or hides text is refused, by this command and by `desk loan seed`, because its deleted words could pass for current ones.
+
 ## How it will work (planned)
 
 ```mermaid
@@ -122,16 +146,19 @@ cd durable-loan-agent-mcp-hitl
 uv sync
 cp .env.example .env                           # made-up passwords for a local database
 docker compose run --build --rm migrate        # starts Postgres and creates the tables
-uv run desk loan seed loans/tiny-loan.toml     # adds the invented loan, without any terms
+uv run desk loan seed loans/tiny-loan.toml     # adds the invented loan and its filings, without any terms
 ```
+
+If your database is from phase 1, pull, run `uv sync`, and repeat the last two steps. Your approved terms stay.
 
 ## Commands and settings
 
 | Command | What it does |
 |---|---|
 | `desk db migrate` | Creates or updates the tables. The Compose job above runs this |
-| `desk loan seed FILE` | Adds a loan, its facilities and the terms to track from a TOML file |
+| `desk loan seed FILE` | Adds a loan, its facilities, the terms to track and its filings from a TOML file |
 | `desk loan terms [--loan ID] [--as-of DATE]` | Shows the approved terms on a date, today by default |
+| `desk filings inspect [--sections] PATH...` | Shows what the parser makes of HTML files, and which inline styles it doesn't know |
 | `desk demo run` | Alice has the scripted agent propose changes for the invented loan |
 | `desk demo review --as NAME` | Shows each proposal and records your decision |
 
@@ -139,7 +166,7 @@ All of them are safe to repeat. Run them from the top folder of the repo.
 
 | Setting | Default | What it does |
 |---|---|---|
-| `DESK_OWNER_DB_PASSWORD` | none | For the role that creates tables and adds loans |
+| `DESK_OWNER_DB_PASSWORD` | none | For the role that creates tables and adds loans and filings |
 | `DESK_LOANBOOK_DB_PASSWORD` | none | For the only role that can write loan terms |
 | `DESK_DB_HOST`, `DESK_DB_PORT`, `DESK_DB_NAME` | `127.0.0.1`, `5433`, `desk` | Where Postgres is |
 | `DESK_ALLOWS_SELF_APPROVAL` | `false` | Lets the person who started a job approve its changes |
@@ -156,7 +183,7 @@ uv run pytest                  # no Docker or network needed
 uv run pytest -m integration   # starts its own Postgres 18 in Docker
 ```
 
-The tests are free: none of them calls a model. The integration tests give every test a database of its own and check each rule above against it, including what each database role is refused. One of the others looks for code that reads environment variables outside the settings object, and fails the build if it finds any. GitHub Actions runs the same checks on every pull request, goes through the demo above on the Compose stack, scans the full history for secrets with gitleaks and audits its own workflow with zizmor. Fake secrets in tests must contain `FAKEFAKEFAKE`; `.gitleaks.toml` lets those through and stops realistic ones.
+The tests are free: none of them calls a model. The integration tests give every test a database of its own and check each rule above against it, including what each database role is refused. Another test makes up redlines and checks that the current words and the deleted words together give back the whole paragraph. One looks for code that reads environment variables outside the settings object, and fails the build if it finds any. GitHub Actions runs the same checks on every pull request, goes through the demo above on the Compose stack, scans the full history for secrets with gitleaks and audits its own workflow with zizmor. Fake secrets in tests must contain `FAKEFAKEFAKE`; `.gitleaks.toml` lets those through and stops realistic ones.
 
 ### Following the work
 

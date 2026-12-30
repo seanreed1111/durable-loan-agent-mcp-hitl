@@ -16,7 +16,10 @@ from loan_desk import __version__, demo
 from loan_desk.agent.scripted import ScriptedAgent, read_script
 from loan_desk.clock import EASTERN, SystemClock
 from loan_desk.db import MissingPassword, migrate, open_engine
-from loan_desk.filings.html_files import HtmlFileFilings
+from loan_desk.filings.inspection import find_files, inspect_files
+from loan_desk.filings.load import load_filings, read_filings
+from loan_desk.filings.parsing import UnreadableFiling
+from loan_desk.filings.store import PostgresFilingStore
 from loan_desk.loan_file import read_loan_file
 from loan_desk.loanbook.models import Refused
 from loan_desk.loanbook.seed import SeedConflict, seed_loan
@@ -25,6 +28,7 @@ from loan_desk.settings import Settings
 
 TINY_LOAN = Path("loans/tiny-loan.toml")
 TINY_LOAN_SCRIPT = Path("loans/tiny-loan-agent-script.toml")
+
 
 Command = Callable[[Settings, argparse.Namespace], Coroutine[None, None, None]]
 
@@ -39,24 +43,47 @@ async def db_migrate(settings: Settings, _: argparse.Namespace) -> None:
 
 async def loan_seed(settings: Settings, args: argparse.Namespace) -> None:
     loan_file = read_loan_file(args.file)
+    loan_id = loan_file.loan.loan_id
+    filings = read_filings(loan_file)
     async with open_engine(settings, "desk_owner") as engine:
         is_new = await seed_loan(engine, loan_file)
-    loan_id = loan_file.loan.loan_id
-    print(f"Added {loan_id}." if is_new else f"{loan_id} is already there. Nothing changed.")
+        print(f"Added {loan_id}." if is_new else f"{loan_id} is already there.")
+        outcomes = list((await load_filings(engine, loan_id, filings)).values())
+    if added := outcomes.count("added"):
+        print(f"Filings added: {added}.")
+    if again := outcomes.count("read_again"):
+        print(f"Filings read again, because the parser has changed: {again}.")
+    if not (is_new or added or again):
+        print("Nothing changed.")
+
+
+async def filings_inspect(_: Settings, args: argparse.Namespace) -> None:
+    files = find_files(args.path)
+    if not files:
+        raise UnreadableFiling("there are no .htm or .html files there.")
+    if not inspect_files(files, print, lists_sections=args.sections):
+        raise UnreadableFiling("some files can't be read. The list above says why.")
 
 
 @asynccontextmanager
 async def _open_loan_book(
-    settings: Settings, filings: HtmlFileFilings
-) -> AsyncGenerator[PostgresLoanBook]:
-    async with open_engine(settings, "loanbook_app") as engine:
-        yield PostgresLoanBook(
+    settings: Settings,
+) -> AsyncGenerator[tuple[PostgresLoanBook, PostgresFilingStore]]:
+    """The filings get connections of their own. The loan book reads them inside a transaction,
+    and with one shared pool, enough of those at once would all wait for each other."""
+    async with (
+        open_engine(settings, "loanbook_app") as engine,
+        open_engine(settings, "loanbook_app") as filings_engine,
+    ):
+        filings = PostgresFilingStore(filings_engine)
+        loan_book = PostgresLoanBook(
             engine, filings, SystemClock(), allows_self_approval=settings.allows_self_approval
         )
+        yield loan_book, filings
 
 
 async def loan_terms(settings: Settings, args: argparse.Namespace) -> None:
-    async with _open_loan_book(settings, HtmlFileFilings(read_loan_file(TINY_LOAN))) as loan_book:
+    async with _open_loan_book(settings) as (loan_book, _):
         loans = [loan for loan in await loan_book.list_loans() if args.loan in (None, loan.loan_id)]
         if not loans:
             raise Refused("not_found", "There is no such loan yet. `desk loan seed FILE` adds one.")
@@ -65,20 +92,24 @@ async def loan_terms(settings: Settings, args: argparse.Namespace) -> None:
 
 
 async def demo_run(settings: Settings, _: argparse.Namespace) -> None:
-    loan_file = read_loan_file(TINY_LOAN)
-    filings = HtmlFileFilings(loan_file)
-    async with _open_loan_book(settings, filings) as loan_book:
+    loan_id = read_loan_file(TINY_LOAN).loan.loan_id
+    async with _open_loan_book(settings) as (loan_book, filings):
+        if not await filings.list_filings(loan_id):
+            raise Refused(
+                "not_found",
+                f"The database has no filings for {loan_id}. "
+                f"`desk loan seed {TINY_LOAN}` adds a loan with its filings.",
+            )
         agent = ScriptedAgent(read_script(TINY_LOAN_SCRIPT), filings, loan_book)
-        await demo.run_agent(agent, demo.typed_actor("Alice"), loan_file.loan.loan_id, print)
+        await demo.run_agent(agent, demo.typed_actor("Alice"), loan_id, print)
 
 
 async def demo_review(settings: Settings, args: argparse.Namespace) -> None:
-    loan_file = read_loan_file(TINY_LOAN)
-    async with _open_loan_book(settings, HtmlFileFilings(loan_file)) as loan_book:
+    async with _open_loan_book(settings) as (loan_book, _):
         await demo.review(
             loan_book,
             demo.typed_actor(args.name),
-            loan_file.loan.loan_id,
+            read_loan_file(TINY_LOAN).loan.loan_id,
             input,
             print,
             allows_self_approval=settings.allows_self_approval,
@@ -110,7 +141,9 @@ def build_parser() -> argparse.ArgumentParser:
     loan = groups.add_parser("loan", help="loans and their terms").add_subparsers(
         required=True, metavar="..."
     )
-    command = loan.add_parser("seed", help="add a loan from a TOML file; safe to repeat")
+    command = loan.add_parser(
+        "seed", help="add a loan and its filings from a TOML file; safe to repeat"
+    )
     command.add_argument("file", type=Path, metavar="FILE", help=f"for example {TINY_LOAN}")
     command.set_defaults(run=loan_seed)
     command = loan.add_parser("terms", help="show the approved terms, their approver and source")
@@ -123,6 +156,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="the terms on this date (default: today)",
     )
     command.set_defaults(run=loan_terms)
+
+    filings = groups.add_parser("filings", help="loan filings as HTML files").add_subparsers(
+        required=True, metavar="..."
+    )
+    command = filings.add_parser(
+        "inspect", help="show what the parser makes of files, and the inline styles it doesn't know"
+    )
+    command.add_argument(
+        "path", type=Path, nargs="+", metavar="PATH", help="an HTML file, or a folder of them"
+    )
+    command.add_argument("--sections", action="store_true", help="also list the section ids")
+    command.set_defaults(run=filings_inspect)
 
     tiny = groups.add_parser("demo", help="one invented loan, end to end").add_subparsers(
         required=True, metavar="..."
@@ -166,7 +211,7 @@ def _run(command: Command, settings: Settings, args: argparse.Namespace) -> int:
         problem = "stopped before the end. What you recorded is kept, and the rest still waits."
     except Refused as refused:
         problem = f"refused ({refused.code}): {demo.printable(refused)}"
-    except (MissingPassword, SeedConflict) as error:
+    except (MissingPassword, SeedConflict, UnreadableFiling) as error:
         problem = str(error)
     except FileNotFoundError as error:
         problem = f"can't find {error.filename}. Run desk from the top folder of the repo."
@@ -174,7 +219,11 @@ def _run(command: Command, settings: Settings, args: argparse.Namespace) -> int:
         problem = f"{error.filename} is a folder, not a file."
     except (tomllib.TOMLDecodeError, ValidationError) as error:
         problem = f"a loan file has a mistake in it: {error}"
-    except OperationalError:
+    except OperationalError as error:
+        # No code: the server wasn't reached. 28 is a wrong password, 3D no such database, 57 a
+        # server that is starting or stopping. Anything else isn't about signing in.
+        if (getattr(error.orig, "sqlstate", None) or "08")[:2] not in {"08", "28", "3D", "57"}:
+            raise
         problem = (
             f"can't sign in to Postgres at {settings.db_host}:{settings.db_port}. "
             "Start it and set it up with: docker compose run --build --rm migrate"
