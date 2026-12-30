@@ -85,6 +85,10 @@ class FileTokenSource:
                 )
             return token
 
+    def drop(self, server: ServerName, token: Token) -> None:
+        if self._tokens.get(server) == token:
+            del self._tokens[server]
+
     def _lasts(self, token: Token, good_for: dt.timedelta) -> bool:
         return token.expires_at - self._clock.now() >= good_for
 

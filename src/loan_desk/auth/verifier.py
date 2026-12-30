@@ -23,6 +23,7 @@ logger = structlog.get_logger()
 
 _KEYS_LAST = dt.timedelta(hours=1)
 _LOOKS_AGAIN_AFTER = dt.timedelta(seconds=5)  # or anybody could have us ask Keycloak all day
+_CLOCKS_DIFFER_BY = dt.timedelta(seconds=5)
 
 
 class KeycloakUnreachable(Exception):
@@ -50,23 +51,32 @@ class SigningKeys:
         self._clock = clock
         self._keys: dict[str, jwt.PyJWK] = {}
         self._fetched_at: dt.datetime | None = None
+        self._failed_at: dt.datetime | None = None
         self._lock = asyncio.Lock()
 
     async def find(self, key_id: str) -> jwt.PyJWK | None:
-        async with self._lock:
-            age = None if self._fetched_at is None else self._clock.now() - self._fetched_at
-            is_unknown = key_id not in self._keys
-            if age is None or age > _KEYS_LAST or (is_unknown and age > _LOOKS_AGAIN_AFTER):
-                await self._fetch()
-            return self._keys.get(key_id)
+        if key_id not in self._keys or self._is_past(self._fetched_at, _KEYS_LAST):
+            async with self._lock:  # only one asks, and the others then have the answer
+                is_unknown = key_id not in self._keys
+                lasts = _LOOKS_AGAIN_AFTER if is_unknown else _KEYS_LAST
+                if self._is_past(self._fetched_at, lasts):
+                    await self._fetch()
+        return self._keys.get(key_id)
+
+    def _is_past(self, moment: dt.datetime | None, lasts: dt.timedelta) -> bool:
+        return moment is None or self._clock.now() - moment > lasts
 
     async def _fetch(self) -> None:
+        # If Keycloak hangs, whoever is waiting shouldn't each have to find that out.
+        if not self._is_past(self._failed_at, _LOOKS_AGAIN_AFTER):
+            raise KeycloakUnreachable(f"Keycloak gave no keys at {self._url} just now.")
         try:
             async with httpx2.AsyncClient(trust_env=False, timeout=5) as http:
                 answer = await http.get(self._url)
                 answer.raise_for_status()
                 keys = jwt.PyJWKSet.from_dict(answer.json()).keys
         except (httpx2.HTTPError, ValueError, jwt.PyJWTError) as error:
+            self._failed_at = self._clock.now()
             raise KeycloakUnreachable(f"Keycloak gives no keys at {self._url}.") from error
         self._keys = {
             key.key_id: key for key in keys if key.key_id and key.public_key_use in (None, "sig")
@@ -96,6 +106,7 @@ class KeycloakVerifier:
                     algorithms=["RS256"],
                     audience=resource,
                     issuer=self._issuer,
+                    leeway=_CLOCKS_DIFFER_BY,
                     # strict_aud: made out to this server alone. One that is good at both could be
                     # taken from one and used at the other.
                     options={"require": ["exp", "iat", "iss", "aud", "sub"], "strict_aud": True},

@@ -135,6 +135,27 @@ async def test_you_cant_approve_your_own_proposal_unless_it_is_allowed(desk: Des
     assert result.decided_by_name == "Alice"
 
 
+async def test_a_proposal_from_before_sign_in_can_only_be_rejected(desk: Desk) -> None:
+    """Whoever typed the name Dana may be the Dana who has signed in now."""
+    agreement, *_ = await desk.run_agent()
+    async with desk.owner.begin() as conn:
+        await conn.exec_driver_sql(
+            "UPDATE loanbook.change_sets SET proposed_by = 'typed:dana', proposed_by_name = 'Dana'"
+        )
+    with pytest.raises(Refused, match="Dana only typed that name") as refused:
+        await desk.loan_book.decide_change_set(DANA, decision_on(agreement))
+    assert refused.value.code == "self_approval"
+    assert await desk.count("loanbook.term_versions") == 0
+
+    lines = tuple(
+        LineDecision(change_id=line.change_id, is_approved=False, reject_reason="Too old.")
+        for line in agreement.lines
+    )
+    rejection = decision_on(agreement).model_copy(update={"lines": lines})
+    result = await desk.loan_book.decide_change_set(DANA, rejection)
+    assert {line.status for line in result.lines} == {"rejected"}
+
+
 async def test_every_line_needs_a_complete_answer(desk: Desk) -> None:
     *_, second = await desk.run_agent()
     good = [approve(second, 0), approve(second, 1), approve(second, 2, MET)]

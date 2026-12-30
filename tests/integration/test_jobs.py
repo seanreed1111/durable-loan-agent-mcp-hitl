@@ -36,7 +36,7 @@ from loan_desk.ports import Filing, FilingTask
 from tests.contracts import check_job_queue
 from tests.integration.conftest import Desk
 from tests.integration.job_support import JobDesk, open_job_desk
-from tests.support import ALICE, LOAN
+from tests.support import ALICE, LOAN, ZOE
 
 pytestmark = pytest.mark.integration
 
@@ -549,6 +549,17 @@ async def test_a_job_has_one_loan(jobs: JobDesk) -> None:
             ALICE, job_id, "other-loan", "credit-agreement", has_no_changes=True, epoch=1
         )
     assert refused.value.code == "wrong_loan"
+
+
+async def test_nobody_else_can_tie_a_job_to_another_loan(jobs: JobDesk) -> None:
+    """Everybody who can read the loan book sees the ids of the jobs in it."""
+    await jobs.add_loan("other-loan")
+    job = await jobs.started()
+    await jobs.desk.loan_book.submit_change_set(
+        ZOE, id_of(job), "other-loan", "credit-agreement", has_no_changes=True
+    )
+    await jobs.work()
+    assert (await jobs.get(job))["waiting_for"] == ["approval"]
 
 
 # --- Stopping the worker ----------------------------------------------------------------

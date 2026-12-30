@@ -97,6 +97,10 @@ class TokenSource(Protocol):
         """A token for one server that lasts at least this long. Raises SignInNeeded."""
         ...
 
+    def drop(self, server: ServerName, token: Token) -> None:
+        """This server has refused this token, so don't give it out again."""
+        ...
+
 
 class FilingList(Protocol):
     async def list_filings(self, loan_id: str) -> Sequence[Filing]:

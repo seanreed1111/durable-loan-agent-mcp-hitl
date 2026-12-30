@@ -50,9 +50,10 @@ async def test_a_good_token_names_the_person_the_program_and_what_they_may_do(
         {"aud": None},
         {"iss": "http://keycloak.localhost:8080/realms/master"},
         {"iss": None},
-        {"exp": int(time.time()) - 1},
+        {"exp": int(time.time()) - 6},  # the clocks may differ by 5 seconds
         {"exp": None},
-        {"nbf": int(time.time()) + 600},
+        {"nbf": int(time.time()) + 10**8},  # it counts from when the tests are collected
+        {"iat": int(time.time()) + 10**8},
         {"iat": None},
         {"typ": "ID"},
         {"typ": "Refresh"},
@@ -182,3 +183,35 @@ async def test_nobody_is_let_in_while_keycloak_is_away(keycloak: FakeKeycloak) -
     verifier = KeycloakVerifier("loanbook", keycloak.issuer, away)
     with pytest.raises(KeycloakUnreachable, match="gives no keys"):
         await verifier.verify_token(keycloak.sign(**GOOD))
+
+
+async def test_a_keycloak_that_hangs_holds_up_one_caller_and_not_the_rest(
+    keycloak: FakeKeycloak,
+) -> None:
+    clock = FixedClock(dt.datetime(2026, 12, 30, tzinfo=dt.UTC))
+    keys = SigningKeys(keycloak.url, clock)
+    assert await keys.find(keycloak.key.id) is not None
+    connected, over = asyncio.Event(), asyncio.Event()
+
+    async def hang(_: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        connected.set()
+        await over.wait()
+        writer.close()
+
+    async with await asyncio.start_server(hang, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        keys._url = f"http://127.0.0.1:{port}/certs"
+        clock.moment += dt.timedelta(minutes=5)
+        asking = [asyncio.create_task(keys.find(f"made up {number}")) for number in range(4)]
+        await connected.wait()
+        assert await keys.find(keycloak.key.id) is not None  # a key it has needs no answer
+        assert not any(task.done() for task in asking)
+        over.set()  # Keycloak hangs up, as a time-out would
+        ended = await asyncio.gather(*asking, return_exceptions=True)
+    assert all(isinstance(error, KeycloakUnreachable) for error in ended)
+    said = [str(error) for error in ended]
+    assert sum("just now" in text for text in said) == 3  # only the first one had to wait
+
+    keys._url = f"{keycloak.url}/protocol/openid-connect/certs"
+    clock.moment += dt.timedelta(seconds=6)
+    assert await keys.find("made up") is None

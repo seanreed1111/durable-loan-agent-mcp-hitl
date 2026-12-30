@@ -23,6 +23,9 @@ class SignedIn:
     ) -> Token:
         return _token(self._actor, server, self._scopes)
 
+    def drop(self, server: ServerName, token: Token) -> None:
+        pass  # each one is new anyway
+
 
 def sign_ins(name: str) -> TokenSource:
     """An analyst's TokenSource by name, as ``saved_sign_ins`` gives it to the worker."""

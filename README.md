@@ -62,7 +62,7 @@ flowchart LR
 - **A killed worker doesn't lose the job.** Progress is saved after each filing, and the agent's conversation line by line. A worker that has been silent for a minute counts as dead, and another one puts its job back in the queue and carries on. Filings that were done aren't gone through again. The one that was cut off continues in the same conversation if that is less than five minutes old, and starts a new one from the job's saved state if not, or if the transcript is lost.
 - **Two workers can't both write.** A worker may only have been paused, and wake up after it was replaced. Every run of a job has a number, and the loan book refuses anything from an older run than the newest it knows. Each filing gets five tries. Then the job fails with the reason, and you can resume it.
 - **The loan book decides what is done.** The agent can say that it has finished a filing, but that only counts if its proposal is there. An agent that stops too early is asked again.
-- **Cancel means stop.** The worker notices within about a second. It closes the agent, or kills it if it hasn't gone after a few seconds, and takes back every proposal that nobody has decided on.
+- **Cancel means stop.** The worker notices within about a second. It closes the agent, or kills it if it hasn't gone after a few seconds, and takes back every proposal that nobody has decided on. That needs the sign-in of the person who started the job. If it has ended, the job's events say `proposals_still_open`, and the proposals can still be approved until you sign in and cancel again.
 - **A worker that is told to stop finishes the job or puts it back in the queue.** If Postgres goes away for a moment, the worker reconnects once it is back. The job it was running then carries on, or fails with the reason and can be resumed.
 - **Spending has limits before there is anything to spend.** What each model reply used is written down with its price as soon as the reply ends. A real model will stop at $5 a filing, $20 a job and $60 a month, and the job then waits for a person. The free scripted model is recorded the same way and never counts.
 - **Nobody gets in without a sign-in.** Both servers check every request for a token: a short text, signed by Keycloak, that says who the person is, through which program they came, what they may do and until when. A token has to be made out to that one server, so one that is taken from the filings server is no good at the loan book.
@@ -132,7 +132,7 @@ To start over, run `docker compose down --volumes` and repeat the setup from `mi
 | alice | `analyst` | Read filings and terms, propose changes | Read filings and terms |
 | bob | `approver` | Read filings and terms. The agent doesn't start for him, because it couldn't propose | Read filings and terms, approve or reject |
 
-They are made-up people in your own Keycloak, from [`desk-realm.json`](deploy/keycloak/desk-realm.json). To have more, add them to that file, then run `docker compose up --detach --wait --force-recreate keycloak`. Give each one an id of their own, because the loan book knows people by it.
+They are made-up people in your own Keycloak, from [`desk-realm.json`](deploy/keycloak/desk-realm.json). To have more, add them to that file, then run `docker compose up --detach --wait --force-recreate keycloak`, which ends every sign-in, so sign in again. Give each one an id of their own, because the loan book knows people by it.
 
 ### Run it as a background job
 
@@ -214,7 +214,7 @@ uv run desk serve filings    # http://127.0.0.1:8101/mcp
 uv run desk serve loanbook   # http://127.0.0.1:8102/mcp, in another terminal
 ```
 
-They speak streamable HTTP and answer only requests with a token, in the header `Authorization: Bearer ...`. Without one, the answer is 401 and says where to sign in. With one that isn't good enough for a tool, it is 403 and names the missing permission. Keycloak only knows this project's own two programs, so another client can't sign in by itself yet. This writes out a token for it, which lasts half an hour:
+They speak streamable HTTP and answer only requests with a token, in the header `Authorization: Bearer ...`. Without one, the answer is 401 and says where to sign in. With one that isn't good enough for a tool, it is 403 and names the missing permission, or the same message as the tool's answer if the client is too old to name the tool in a header. Keycloak only knows this project's own two programs, so another client can't sign in by itself yet. This writes out a token for it, which lasts half an hour:
 
 ```bash
 uv run python -m tests.support.keycloak_sign_in --token loanbook alice:desk-agent
@@ -278,7 +278,7 @@ docker compose up --detach --wait keycloak     # signs people in. It takes about
 
 The whole background stack uses about 1.6 GB of memory, and Keycloak is 0.8 to 1 GB of that. It listens on port 8080. If something else does already, set `DESK_KEYCLOAK_PORT` in `.env`.
 
-**From an earlier phase.** Cancel the jobs that aren't finished, while the old programs still run: `curl -s -X POST http://127.0.0.1:8000/jobs/PASTE-THE-JOB-ID-HERE/cancel`. Their proposals belong to a typed name, and nobody can sign in as one. A proposal that is left over can still be rejected in the review. Then run `docker compose down`, without `--volumes`, pull, and repeat the setup from `uv sync` on. Your approved terms and your jobs stay, and the terms say which approvers had only typed their name.
+**From an earlier phase.** Cancel the jobs that aren't finished, while the old programs still run: `curl -s -X POST http://127.0.0.1:8000/jobs/PASTE-THE-JOB-ID-HERE/cancel`. Their proposals belong to a typed name, and nobody can sign in as one. So a job that you don't cancel can't be finished any more, and a proposal that is left over can only be rejected in the review, not approved. Then run `docker compose down`, without `--volumes`, pull, and repeat the setup from `uv sync` on. Your approved terms and your jobs stay, and the terms say which approvers had only typed their name.
 
 If you have changed your `.env`, add the new lines from `.env.example` instead of copying it. Without them, `docker compose` names the one that is missing. New in phase 6: `DESK_AGENT_CLIENT_SECRET`, `DESK_WEB_CLIENT_SECRET` and `DESK_DEMO_PASSWORD`. `DESK_ALLOWS_DEV_IDENTITY` is gone: the line does nothing any more, so you can delete it. New in phase 4: `DESK_API_DB_PASSWORD`, `DESK_WORKER_DB_PASSWORD` and `DESK_DEV_USER`. New in phase 3: `DESK_FILINGS_DB_PASSWORD`.
 

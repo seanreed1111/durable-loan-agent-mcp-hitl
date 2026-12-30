@@ -15,7 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from loan_desk.agent.runner import AgentStopped, OutOfCredit
 from loan_desk.auth.verifier import KeycloakUnreachable
-from loan_desk.jobs.events import add_event
+from loan_desk.jobs.events import add_event, events_after
 from loan_desk.jobs.faults import Faults
 from loan_desk.jobs.filing_loop import MAX_ATTEMPTS, FilingLoop
 from loan_desk.jobs.spend import SpendLimitReached, SpendLimits
@@ -103,6 +103,10 @@ class JobWorker:
             await book.start_run(person, job_id, job.loan_id, job.lease_epoch)
             async for document_id in _withdraw_undecided(book, job, person):
                 withdrawn.insert(0, document_id)  # in filing order
+        except (KeycloakUnreachable, SignInNeeded, ToolCallFailed) as error:
+            problem = str(error)
+            await write(self._engine, lambda conn: _add_still_open(conn, job_id, problem))
+            raise  # so that the queue tries again
         except asyncio.CancelledError:  # the worker has to stop, so the next one does the rest
             await self._withdraw_later(job_id)
             raise
@@ -222,6 +226,14 @@ class JobWorker:
 async def _add_withdrawn(conn: AsyncConnection, job_id: UUID, document_ids: list[str]) -> None:
     await lock_job(conn, job_id)
     await add_event(conn, job_id, "proposals_withdrawn", document_ids=document_ids)
+
+
+async def _add_still_open(conn: AsyncConnection, job_id: UUID, problem: str) -> None:
+    """Once for each problem, however often the queue tries."""
+    await lock_job(conn, job_id)
+    details = [event.details for event in await events_after(conn, job_id)]
+    if {"problem": problem} not in details:
+        await add_event(conn, job_id, "proposals_still_open", problem=problem)
 
 
 async def _withdraw_undecided(book: JobBook, job: Job, person: Actor) -> AsyncIterator[str]:

@@ -228,3 +228,6 @@ async def check_token_source(source: TokenSource, person: Actor) -> None:
         lasting = await source.token(server, good_for=dt.timedelta(minutes=20))
         assert lasting.expires_at - dt.datetime.now(dt.UTC) >= dt.timedelta(minutes=20)
         assert lasting.value.get_secret_value() not in repr(lasting)
+        source.drop(server, lasting)  # refused by the server, so the next one is another
+        assert (await source.token(server)).expires_at >= lasting.expires_at
+        source.drop(server, tokens[server])  # an old one that isn't in use any more

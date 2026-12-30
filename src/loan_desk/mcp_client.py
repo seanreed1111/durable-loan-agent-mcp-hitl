@@ -5,7 +5,7 @@ go through here.
 """
 
 import json
-from collections.abc import AsyncGenerator, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from typing import Any, get_args
 from uuid import UUID
@@ -13,6 +13,7 @@ from uuid import UUID
 import httpx2
 from mcp.client import Client
 from mcp.client.streamable_http import streamable_http_client
+from mcp.shared.exceptions import MCPError
 from mcp_types import CallToolResult, TextContent
 from pydantic import TypeAdapter
 
@@ -28,7 +29,7 @@ from loan_desk.loanbook.models import (
 )
 from loan_desk.mcp_servers.filing_text import as_written, in_every_text
 from loan_desk.mcp_servers.identity import EPOCH_HEADER, JOB_HEADER, LOAN_HEADER
-from loan_desk.ports import Filing, Token, TokenSource
+from loan_desk.ports import Filing, SignInNeeded, Token, TokenSource
 
 
 class ToolCallFailed(Exception):
@@ -53,10 +54,15 @@ def request_headers(
 
 
 @asynccontextmanager
-async def connect(url: str, headers: dict[str, str]) -> AsyncGenerator[Client]:
+async def connect(
+    url: str,
+    headers: dict[str, str],
+    on_response: Callable[[httpx2.Response], Awaitable[None]] | None = None,
+) -> AsyncGenerator[Client]:
+    hooks = {"response": [on_response]} if on_response else {}
     # Without the proxy settings of the shell: the servers are on this computer.
     async with (
-        httpx2.AsyncClient(headers=headers, timeout=30, trust_env=False) as http,
+        httpx2.AsyncClient(headers=headers, timeout=30, trust_env=False, event_hooks=hooks) as http,
         Client(streamable_http_client(url, http_client=http)) as client,
     ):
         yield client
@@ -73,16 +79,51 @@ async def _call(
     epoch: int = 0,
     **arguments: object,
 ) -> Any:
-    token = await tokens.token(server)
-    if actor is not None and actor.subject != token.actor.subject:
-        raise ValueError("This sign-in belongs to somebody else.")
+    for _ in range(2):
+        token = await tokens.token(server)
+        if actor is not None and actor.subject != token.actor.subject:
+            raise SignInNeeded(f"This sign-in is of {token.actor.name}, not of {actor.name}.")
+        try:
+            result = await _call_once(
+                url, request_headers(token, job_id, epoch=epoch), tool, arguments
+            )
+        except _TokenRefused:
+            # Keycloak may have a new key since. Nothing was done yet, so it's safe to ask again.
+            tokens.drop(server, token)
+        else:
+            return _answer(tool, result)
+    raise ToolCallFailed(f"The server at {url} refuses the sign-in of {token.actor.name}.")
+
+
+class _TokenRefused(Exception):
+    pass
+
+
+async def _call_once(
+    url: str, headers: dict[str, str], tool: str, arguments: dict[str, object]
+) -> CallToolResult:
+    statuses: list[int] = []
+
+    async def note_status(response: httpx2.Response) -> None:
+        statuses.append(response.status_code)
+
+    result: CallToolResult | None = None
     try:
-        async with connect(url, request_headers(token, job_id, epoch=epoch)) as client:
+        async with connect(url, headers, note_status) as client:
             result = await client.call_tool(tool, arguments)
     except* httpx2.TransportError as errors:
         raise ServerUnreachable(f"The server at {url} doesn't answer.") from errors
+    except* MCPError as errors:  # it doesn't say which status it was
+        if 401 in statuses:
+            raise _TokenRefused from errors
+        if 503 in statuses:
+            raise ServerUnreachable(
+                f"The server at {url} can't check sign-ins now. Is Keycloak running?"
+            ) from errors
+        raise ToolCallFailed(f"{tool} failed: the server at {url} refused it.") from errors
     # Out here, because the connection wraps whatever is raised inside it in an ExceptionGroup.
-    return _answer(tool, result)
+    assert result is not None
+    return result
 
 
 def _answer(tool: str, result: CallToolResult) -> Any:
