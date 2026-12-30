@@ -4,6 +4,7 @@ It gets the tools of the two MCP servers and nothing else: no shell, no files, n
 """
 
 from dataclasses import dataclass
+from decimal import Decimal
 from pathlib import Path
 from uuid import UUID
 
@@ -56,14 +57,16 @@ def agent_options(
     servers: ServerUrls,
     actor: Actor,
     job_id: UUID,
+    loan_id: str,
     *,
     working_folder: Path,
     config_folder: Path,
     system_prompt: str = SYSTEM_PROMPT,
+    max_usd: Decimal | None = None,
 ) -> ClaudeAgentOptions:
     """``working_folder`` is named near the start of every request, so all workers use the same
     one. ``config_folder`` is new for each run, so that nothing is left over from another."""
-    names, values = _headers_from_env(identity_headers(actor, job_id))
+    names, values = _headers_from_env(identity_headers(actor, job_id, loan_id))
     env = {
         **values,
         # All four ways to sign in, set or blanked, whatever the shell holds.
@@ -97,6 +100,8 @@ def agent_options(
             "loanbook": McpHttpServerConfig(type="http", url=servers.loan_book, headers=names),
         },
         max_turns=MAX_TURNS,
+        max_budget_usd=None if max_usd is None else float(max_usd),
+        include_partial_messages=True,  # the only place with the real token counts
         cwd=working_folder,
         env=env,
         cli_path=write_launcher(config_folder, env),

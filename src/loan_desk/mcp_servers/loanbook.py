@@ -29,7 +29,7 @@ from loan_desk.loanbook.models import (
 )
 from loan_desk.loanbook.values import TermValue
 from loan_desk.mcp_servers.filing_text import as_written, harmless, in_every_text
-from loan_desk.mcp_servers.identity import caller, job_id
+from loan_desk.mcp_servers.identity import caller, job_on
 from loan_desk.ports import LoanBook
 
 LoanId = Annotated[str, Field(description="The loan, as given in the task.")]
@@ -122,6 +122,7 @@ def loan_book_server(loan_book: LoanBook) -> MCPServer:
         return [shown(term) for term in history]
 
     @server.tool(annotations=_READ_ONLY)
+    @_explains_refusals
     async def get_terms(
         loan_id: LoanId,
         as_of: Annotated[dt.date, Field(description="The date to show the approved terms on.")],
@@ -133,7 +134,7 @@ def loan_book_server(loan_book: LoanBook) -> MCPServer:
         """The approved terms on a date, and what this job has proposed that waits for a person."""
         pending: list[PendingTerm] = []
         if includes_pending:
-            person, job = caller(ctx), job_id(ctx)
+            person, job = caller(ctx), job_on(ctx, loan_id)
             pending = [
                 PendingTerm(document_id=change_set.document_id, **line.model_dump(include=_PENDING))
                 for change_set in await loan_book.get_change_sets(loan_id)
@@ -179,7 +180,7 @@ def loan_book_server(loan_book: LoanBook) -> MCPServer:
         """
         saved = await loan_book.propose_changes(
             caller(ctx),
-            job_id(ctx),
+            job_on(ctx, loan_id),
             loan_id,
             document_id,
             _as_written(lines),
@@ -202,7 +203,7 @@ def loan_book_server(loan_book: LoanBook) -> MCPServer:
         The draft can't be changed after this.
         """
         submitted = await loan_book.submit_change_set(
-            caller(ctx), job_id(ctx), loan_id, document_id, has_no_changes=has_no_changes
+            caller(ctx), job_on(ctx, loan_id), loan_id, document_id, has_no_changes=has_no_changes
         )
         return shown(submitted)
 
@@ -216,7 +217,9 @@ def loan_book_server(loan_book: LoanBook) -> MCPServer:
         Only works before a person has decided, and before a later filing builds on it.
         """
         return shown(
-            await loan_book.withdraw_change_set(caller(ctx), job_id(ctx), loan_id, document_id)
+            await loan_book.withdraw_change_set(
+                caller(ctx), job_on(ctx, loan_id), loan_id, document_id
+            )
         )
 
     @server.tool(annotations=_SAFE_TO_REPEAT)

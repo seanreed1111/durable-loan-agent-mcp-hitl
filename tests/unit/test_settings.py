@@ -38,3 +38,28 @@ def test_self_approval_is_off_unless_switched_on() -> None:
 
 def test_typed_names_are_only_believed_if_switched_on() -> None:
     assert Settings(_env_file=None).allows_dev_identity is False
+
+
+def test_the_spending_limits_have_defaults_and_cant_be_switched_off() -> None:
+    settings = Settings(_env_file=None)
+    limits = (
+        settings.max_usd_per_filing,
+        settings.max_usd_per_job,
+        settings.max_usd_per_credit_period,
+    )
+    assert limits == (5, 20, 60)
+    for name in ("max_usd_per_filing", "max_usd_per_job", "max_usd_per_credit_period"):
+        for value in ("0", "-1", "Infinity", "NaN", ""):
+            with pytest.raises(ValidationError):
+                Settings.model_validate({name: value})
+    for day in (0, 32):
+        with pytest.raises(ValidationError):
+            Settings.model_validate({"credit_period_start_day": day})
+
+
+@pytest.mark.parametrize("name", ["", "  ", "\x1b[2J", "${HOME}", "x" * 101])
+def test_a_dev_user_is_a_plain_name(name: str) -> None:
+    assert Settings(_env_file=None).dev_user is None
+    assert Settings.model_validate({"dev_user": " Zoë O'Brien "}).dev_user == "Zoë O'Brien"
+    with pytest.raises(ValidationError):
+        Settings.model_validate({"dev_user": name})

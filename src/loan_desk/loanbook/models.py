@@ -39,6 +39,7 @@ RefusalCode = Literal[
     "unknown_facility",
     "wrong_facility",
     "wrong_kind",
+    "wrong_loan",
 ]
 
 

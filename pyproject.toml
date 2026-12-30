@@ -15,14 +15,17 @@ dependencies = [
     "alembic==1.20.1",
     "beautifulsoup4==4.15.0",
     "claude-agent-sdk==0.2.205",
+    "fastapi==0.169.1",
     "html5lib==1.1",
     "httpx2==2.18.2",
     "mcp==2.4.1",
+    "procrastinate==3.12.0",
     "psycopg[binary]==3.3.11",
     "pydantic==2.14.4",
     "pydantic-settings==2.16.4",
     "sqlalchemy[asyncio]==2.1.10",
     "starlette==1.11.2",
+    "structlog==26.1.0",
     "tzdata==2026.6",
     "uvicorn==0.58.0",
 ]
@@ -54,9 +57,12 @@ testpaths = ["tests"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 # `uv run pytest` is free, offline and needs no Docker. The integration tests start a real
-# Postgres in Docker: `uv run pytest -m integration`.
-addopts = "-ra --strict-markers -m 'not integration'"
-markers = ["integration: needs Docker, for a real Postgres 18"]
+# Postgres in Docker: `uv run pytest -m integration`. The Compose test uses a running stack.
+addopts = "-ra --strict-markers -m 'not integration and not compose'"
+markers = [
+    "integration: needs Docker, for a real Postgres 18",
+    "compose: needs the whole Compose stack, see tests/e2e/test_start_poll_cancel.py",
+]
 
 [tool.ruff]
 line-length = 100

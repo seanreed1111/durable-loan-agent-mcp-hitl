@@ -5,9 +5,10 @@ import asyncio
 import contextlib
 import datetime as dt
 import errno
+import signal
 import sys
 import tomllib
-from collections.abc import Callable, Coroutine, Sequence
+from collections.abc import Callable, Coroutine, Generator, Sequence
 from pathlib import Path
 
 from pydantic import ValidationError
@@ -18,15 +19,20 @@ from loan_desk.agent.options import ModelConnection, ServerUrls
 from loan_desk.agent.runner import AgentStopped, SdkAgentRunner
 from loan_desk.agent.scripted import ScriptedModel, read_script
 from loan_desk.agent.scripted_api import ScriptedApi
-from loan_desk.clock import EASTERN
-from loan_desk.db import MissingPassword, migrate, open_engine
+from loan_desk.api.app import NoDevUser, serve_api
+from loan_desk.clock import EASTERN, SystemClock
+from loan_desk.db import MissingPassword, database_url, migrate, open_engine
 from loan_desk.filings.inspection import find_files, inspect_files
 from loan_desk.filings.load import load_filings, read_filings
 from loan_desk.filings.parsing import UnreadableFiling
+from loan_desk.jobs.queue import ProcrastinateQueue, work
+from loan_desk.jobs.spend import SpendLimits
+from loan_desk.jobs.worker import JobWorker
 from loan_desk.loan_file import read_loan_file
 from loan_desk.loanbook.models import Refused
 from loan_desk.loanbook.seed import SeedConflict, seed_loan
-from loan_desk.mcp_client import McpApprovalBook, McpFilings, ToolCallFailed
+from loan_desk.logs import configure_logging
+from loan_desk.mcp_client import McpApprovalBook, McpFilings, McpJobBook, ToolCallFailed
 from loan_desk.mcp_servers.identity import typed_actor
 from loan_desk.mcp_servers.serving import (
     DevIdentityOff,
@@ -85,19 +91,66 @@ async def loan_terms(settings: Settings, args: argparse.Namespace) -> None:
 
 
 async def serve(settings: Settings, args: argparse.Namespace) -> None:
-    async with args.server(settings, args.port) as url:
-        print(f"Listening on {url}, for this computer only. Ctrl-C stops it.", flush=True)
-        # Ctrl-C arrives as a cancellation. Here it is the ordinary way to stop.
-        with contextlib.suppress(asyncio.CancelledError):
+    configure_logging()
+    async with args.server(settings, args.port, args.container_name) as url:
+        reach = "its Compose network" if args.container_name else "this computer"
+        print(f"Listening on {url}, for {reach} only. Ctrl-C stops it.", flush=True)
+        with _stops_when_told():
             await asyncio.Event().wait()
     print("Stopped.")
+
+
+async def worker(settings: Settings, _: argparse.Namespace) -> None:
+    configure_logging()
+    limits = SpendLimits.of(settings, SystemClock())
+    async with open_engine(settings, "desk_worker") as engine:
+        with _scripted_model() as model:
+            agent = SdkAgentRunner(
+                model,
+                ServerUrls(filings=settings.filings_url, loan_book=settings.loanbook_url),
+                working_folder=settings.agent_folder,
+            )
+            jobs = JobWorker(
+                engine,
+                ProcrastinateQueue(),
+                agent,
+                lambda job: McpJobBook(settings.loanbook_url, typed_actor(job.started_by_name)),
+                limits,
+            )
+            print("Waiting for jobs. Ctrl-C stops the worker.", flush=True)
+            with _stops_when_told():
+                await work(
+                    database_url(settings, "desk_worker"), run=jobs.run, withdraw=jobs.withdraw
+                )
+    print("Stopped.")
+
+
+@contextlib.contextmanager
+def _stops_when_told() -> Generator[None]:
+    """Ctrl-C arrives as a cancellation, and here so does the SIGTERM that Docker sends. For a
+    program that runs until then, it is the ordinary way to stop."""
+    task = asyncio.current_task()
+    assert task is not None
+    loop = asyncio.get_running_loop()
+    loop.add_signal_handler(signal.SIGTERM, task.cancel)
+    try:
+        with contextlib.suppress(asyncio.CancelledError):
+            yield
+    finally:
+        loop.remove_signal_handler(signal.SIGTERM)
+
+
+@contextlib.contextmanager
+def _scripted_model() -> Generator[ModelConnection]:
+    with ScriptedApi(ScriptedModel(read_script(TINY_LOAN_SCRIPT))) as api:
+        yield ModelConnection(base_url=api.url, api_key="sk-ant-FAKEFAKEFAKE-scripted-model")
 
 
 async def demo_run(settings: Settings, _: argparse.Namespace) -> None:
     """Start both servers and the scripted model, and run the agent against them."""
     loan_id = read_loan_file(TINY_LOAN).loan.loan_id
     alice = typed_actor("Alice")
-    with ScriptedApi(ScriptedModel(read_script(TINY_LOAN_SCRIPT))) as api:
+    with _scripted_model() as model:
         async with serve_filings(settings) as filings, serve_loan_book(settings) as loan_book:
             if not await McpFilings(filings, alice).list_filings(loan_id):
                 raise Refused(
@@ -106,7 +159,7 @@ async def demo_run(settings: Settings, _: argparse.Namespace) -> None:
                     f"`desk loan seed {TINY_LOAN}` adds a loan with its filings.",
                 )
             agent = SdkAgentRunner(
-                ModelConnection(base_url=api.url, api_key="sk-ant-FAKEFAKEFAKE-scripted-model"),
+                model,
                 ServerUrls(filings=filings, loan_book=loan_book),
                 working_folder=settings.agent_folder,
             )
@@ -185,18 +238,27 @@ def build_parser() -> argparse.ArgumentParser:
     command.add_argument("--sections", action="store_true", help="also list the section ids")
     command.set_defaults(run=filings_inspect)
 
-    servers = groups.add_parser("serve", help="run one of the MCP servers").add_subparsers(
+    servers = groups.add_parser("serve", help="run one of the servers").add_subparsers(
         required=True, metavar="..."
     )
     for name, server, port, does in (
         ("filings", serve_filings, 8101, "read, search and compare filings"),
         ("loanbook", serve_loan_book, 8102, "read loan terms, propose changes and decide on them"),
+        ("api", serve_api, 8000, "start, follow, resume and cancel jobs"),
     ):
         command = servers.add_parser(name, help=does)
         command.add_argument(
             "--port", type=_port, default=port, help=f"on 127.0.0.1 (default: {port})"
         )
+        command.add_argument(
+            "--container-name",
+            metavar="NAME",
+            help="in a container: listen for the others on its network, which call it by this name",
+        )
         command.set_defaults(run=serve, server=server)
+
+    command = groups.add_parser("worker", help="run the jobs that the API starts")
+    command.set_defaults(run=worker)
 
     tiny = groups.add_parser("demo", help="one invented loan, end to end").add_subparsers(
         required=True, metavar="..."
@@ -232,6 +294,10 @@ def format_settings_error(error: ValidationError) -> str:
 
 def _run(command: Command, settings: Settings, args: argparse.Namespace) -> int:
     """Run one command. Problems a person can fix are explained instead of raised."""
+    # Closing the terminal stops a program just as Ctrl-C does. Without this, Claude Code would go
+    # on alone, since it runs in a session of its own. ``nohup`` still works.
+    if signal.getsignal(signal.SIGHUP) == signal.SIG_DFL:
+        signal.signal(signal.SIGHUP, lambda *_: signal.raise_signal(signal.SIGINT))
     try:
         asyncio.run(command(settings, args))
         return 0
@@ -246,6 +312,7 @@ def _run(command: Command, settings: Settings, args: argparse.Namespace) -> int:
         AgentStopped,
         DevIdentityOff,
         MissingPassword,
+        NoDevUser,
         SeedConflict,
         ToolCallFailed,
         UnreadableFiling,

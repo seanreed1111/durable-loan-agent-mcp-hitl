@@ -25,6 +25,7 @@ def _options(name: str, folder: Path) -> ClaudeAgentOptions:
         ServerUrls(filings="http://127.0.0.1:2/mcp", loan_book="http://127.0.0.1:3/mcp"),
         typed_actor(name),
         UUID(int=1),
+        "tiny-loan",
         working_folder=Path("/work"),
         config_folder=folder,
     )
@@ -37,6 +38,7 @@ def test_the_agent_has_no_tools_of_its_own_and_reads_no_settings(tmp_path: Path)
     assert options.strict_mcp_config
     assert options.verbatim_prompts
     assert options.fallback_model is None
+    assert options.max_budget_usd is None
     assert options.disallowed_tools == list(HIDDEN_TOOLS)
     assert not set(options.allowed_tools) & set(HIDDEN_TOOLS)
     assert "mcp__loanbook__decide_change_set" in HIDDEN_TOOLS

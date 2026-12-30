@@ -1,5 +1,9 @@
 """Runs the MCP servers over HTTP, for this computer only.
 
+In Compose, each one runs in a container of its own. There it listens on all of the container's
+addresses, or the other containers couldn't reach it, and it only answers requests to the name that
+Compose gives it. Compose doesn't publish its port, so no other computer can connect.
+
 Each server signs in to Postgres as its own role. The filings server's role can't touch the loan
 book at all. Only the loan book server's role can write a loan term.
 """
@@ -11,6 +15,7 @@ from collections.abc import AsyncGenerator, Generator
 from contextlib import asynccontextmanager
 
 import uvicorn
+from mcp.server.transport_security import TransportSecuritySettings
 from starlette.types import ASGIApp
 
 from loan_desk.clock import SystemClock
@@ -37,9 +42,11 @@ class _Server(uvicorn.Server):
 
 
 @asynccontextmanager
-async def listen(app: ASGIApp, port: int = 0) -> AsyncGenerator[str]:
-    """Serve an MCP app until the block ends, and give its address. Port 0 takes a free one."""
-    with socket.create_server((HOST, port)) as listener:
+async def listen(
+    app: ASGIApp, port: int = 0, *, container_name: str | None = None, path: str = "/mcp"
+) -> AsyncGenerator[str]:
+    """Serve an app until the block ends, and give its address. Port 0 takes a free one."""
+    with socket.create_server(("0.0.0.0" if container_name else HOST, port)) as listener:
         server = _Server(
             uvicorn.Config(app, log_level="warning", access_log=False, timeout_graceful_shutdown=2)
         )
@@ -50,7 +57,7 @@ async def listen(app: ASGIApp, port: int = 0) -> AsyncGenerator[str]:
             if serving.done():
                 await serving
                 raise RuntimeError("The server stopped while it was starting.")
-            yield f"http://{HOST}:{listener.getsockname()[1]}/mcp"
+            yield f"http://{container_name or HOST}:{listener.getsockname()[1]}{path}"
         finally:
             server.should_exit = True
             try:
@@ -69,14 +76,32 @@ def _check_dev_identity(settings: Settings) -> None:
         )
 
 
+def allowed_hosts(container_name: str | None) -> list[str]:
+    """The names a request may be addressed to. A web page could give its own name this computer's
+    address, and then call the server from the browser. The browser still sends the page's name."""
+    return [HOST, "localhost", *([container_name] if container_name else [])]
+
+
+def _security(container_name: str | None) -> TransportSecuritySettings:
+    hosts = [f"{host}:*" for host in allowed_hosts(container_name)]
+    return TransportSecuritySettings(
+        allowed_hosts=hosts, allowed_origins=[f"http://{host}" for host in hosts]
+    )
+
+
 @asynccontextmanager
-async def serve_filings(settings: Settings, port: int = 0) -> AsyncGenerator[str]:
+async def serve_filings(
+    settings: Settings, port: int = 0, container_name: str | None = None
+) -> AsyncGenerator[str]:
     _check_dev_identity(settings)
     async with open_engine(settings, "filings_app") as engine:
         store = PostgresFilingStore(engine)
         await store.list_filings("")  # so that a missing database shows up now, with a reason
-        app = filings_server(store).streamable_http_app(stateless_http=True, host=HOST)
-        async with listen(RequireDevUser(app, allows_dev_identity=True), port) as url:
+        app = filings_server(store).streamable_http_app(
+            stateless_http=True, transport_security=_security(container_name)
+        )
+        app = RequireDevUser(app, allows_dev_identity=True)
+        async with listen(app, port, container_name=container_name) as url:
             yield url
 
 
@@ -97,10 +122,15 @@ async def open_loan_book(settings: Settings) -> AsyncGenerator[PostgresLoanBook]
 
 
 @asynccontextmanager
-async def serve_loan_book(settings: Settings, port: int = 0) -> AsyncGenerator[str]:
+async def serve_loan_book(
+    settings: Settings, port: int = 0, container_name: str | None = None
+) -> AsyncGenerator[str]:
     _check_dev_identity(settings)
     async with open_loan_book(settings) as loan_book:
         await loan_book.list_loans()  # as above
-        app = loan_book_server(loan_book).streamable_http_app(stateless_http=True, host=HOST)
-        async with listen(RequireDevUser(app, allows_dev_identity=True), port) as url:
+        app = loan_book_server(loan_book).streamable_http_app(
+            stateless_http=True, transport_security=_security(container_name)
+        )
+        app = RequireDevUser(app, allows_dev_identity=True)
+        async with listen(app, port, container_name=container_name) as url:
             yield url

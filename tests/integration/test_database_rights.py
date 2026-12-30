@@ -7,8 +7,10 @@ from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError, OperationalError
 
 from loan_desk.db import migrate, open_engine
+from loan_desk.jobs.states import create_job
 from loan_desk.settings import Settings
 from tests.integration.conftest import Desk
+from tests.support import ALICE, LOAN
 
 pytestmark = pytest.mark.integration
 
@@ -23,6 +25,7 @@ LOANBOOK_TABLES = (
 )
 
 FILINGS_TABLES = ("documents", "sections", "blocks")
+DESK_TABLES = ("jobs", "job_events", "model_usage", "procrastinate_jobs")
 
 
 async def _error(desk: Desk, role: str, *statements: str) -> str:
@@ -137,6 +140,52 @@ async def test_the_desk_roles_cant_read_filings(desk: Desk, role: str) -> None:
     for table in FILINGS_TABLES:
         statement = f"SELECT * FROM filings.{table}"
         assert "permission denied for schema filings" in await _error(desk, role, statement)
+
+
+@pytest.fixture
+async def with_job(desk: Desk) -> Desk:
+    async with desk.owner.begin() as conn:
+        await create_job(conn, ALICE, LOAN, "a key")
+    return desk
+
+
+async def test_what_the_job_roles_cant_do(with_job: Desk) -> None:
+    """The API starts jobs and the worker runs them. Neither can rewrite what happened."""
+    usage = (
+        "INSERT INTO desk.model_usage (job_id, document_id, attempt, model_source, model, "
+        "started_at, seconds, input_tokens, output_tokens, cache_write_tokens, cache_read_tokens, "
+        "usd) SELECT job_id, 'x', 1, 'claude', 'x', now(), 0, 0, 0, 0, 0, 0 FROM desk.jobs"
+    )
+    for role in ("desk_api", "desk_worker"):
+        for statement in (
+            "UPDATE desk.jobs SET started_by = 'typed:bob'",
+            "UPDATE desk.jobs SET loan_id = 'x'",
+            "DELETE FROM desk.jobs",
+            "UPDATE desk.job_events SET kind = 'x'",
+            "DELETE FROM desk.job_events",
+            "UPDATE desk.model_usage SET usd = 0",
+            "DELETE FROM desk.model_usage",
+            "DELETE FROM desk.procrastinate_jobs",
+        ):
+            assert "permission denied" in await _error(with_job, role, statement), statement
+    assert "permission denied" in await _error(with_job, "desk_api", usage)
+    for statement in (
+        "INSERT INTO desk.jobs DEFAULT VALUES",
+        "SELECT * FROM desk.procrastinate_periodic_defers",
+    ):
+        assert "permission denied" in await _error(with_job, "desk_worker", statement)
+    for role in ("filings_app", "loanbook_app"):
+        for table in DESK_TABLES:
+            statement = f"SELECT * FROM desk.{table}"
+            assert "permission denied for schema desk" in await _error(with_job, role, statement)
+
+
+async def test_the_database_keeps_one_active_job_for_a_loan(with_job: Desk) -> None:
+    second = """
+        INSERT INTO desk.jobs (job_id, loan_id, started_by, started_by_name, idempotency_key, state)
+        VALUES (uuidv7(), 'tiny-loan', 'typed:bob', 'Bob', 'another key', 'queued')
+    """
+    assert "one_active_job_per_loan" in await _error(with_job, "desk_api", second)
 
 
 async def test_the_audit_function_ignores_the_callers_search_path(desk: Desk) -> None:

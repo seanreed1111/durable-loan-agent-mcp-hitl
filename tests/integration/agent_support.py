@@ -17,7 +17,7 @@ from loan_desk.agent.prompts import SYSTEM_PROMPT
 from loan_desk.agent.scripted_api import Block, Request
 from loan_desk.loanbook.models import Actor
 from loan_desk.mcp_servers.serving import listen
-from tests.support import ALICE
+from tests.support import ALICE, LOAN
 
 FAKE_KEY = "sk-ant-FAKEFAKEFAKE-scripted-model"
 READ = "mcp__filings__read_section"
@@ -53,6 +53,7 @@ def options_for(
     folder: Path,
     *,
     actor: Actor = ALICE,
+    loan_id: str = LOAN,
     job_id: UUID | None = None,
     system_prompt: str = SYSTEM_PROMPT,
     env: dict[str, str] | None = None,
@@ -68,6 +69,7 @@ def options_for(
         servers,
         actor,
         job_id or uuid4(),
+        loan_id,
         working_folder=working_folder,
         config_folder=config_folder,
         system_prompt=system_prompt,

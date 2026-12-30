@@ -17,6 +17,7 @@ uv run ruff format --check
 uv run ty check
 uv run pytest                # free and offline: no API key, no model, no Docker
 uv run pytest -m integration # a real Postgres 18, in Docker, and the real Claude Code CLI
+uv run pytest -m compose     # the running Compose stack: tests/e2e/test_start_poll_cancel.py says how
 ```
 
 ## Conventions
@@ -26,7 +27,10 @@ uv run pytest -m integration # a real Postgres 18, in Docker, and the real Claud
 - **Swappable parts** are `typing.Protocol` classes in `ports.py`. Every implementation passes the same checks, in `tests/contracts.py`.
 - **Loan terms** are written by `decide_change_set` in `loanbook/service.py` and nowhere else, in one transaction with the audit row.
 - **The agent** has no database connection. It works through the two servers in `mcp_servers/`. Put every new tool on `ALLOWED_TOOLS` or `HIDDEN_TOOLS` in `agent/options.py`: a test fails if one is on neither. `decide_change_set` stays hidden.
-- **Who is calling** comes from the request's headers, never from a tool's arguments. Until phase 6 nothing checks it, so the servers listen on 127.0.0.1 only.
+- **Jobs:** every change of state goes through `change_state` in `jobs/states.py`, which checks the table of moves, and adds the event. A worker gives the epoch of its claim, so that one that was replaced can't write. A queue entry goes into the same transaction as the change it belongs to. Add an event only while the job's row is locked, or polling can miss one.
+- **The job queue** is procrastinate's, in the `desk` schema. Its tables come from the copy in `migrations/`. After an upgrade, put the library's own migrations into a new one here: `tests/unit/test_queue_tables.py` fails until then.
+- **Spending:** the three limits count only rows whose model source is `claude`. A test that needs one to be reached passes `counted_sources`. Prices are in `agent/usage.py`, and a test compares them with the SDK's.
+- **Who is calling** comes from the request's headers, never from a tool's arguments, and so does the loan that a job is for. Until phase 6 nothing checks it, so the servers listen on 127.0.0.1 only. In Compose they listen inside its network, and only Postgres and the job API have a published port, on 127.0.0.1.
 - **The agent's prompt** is fixed text. Anything that varies goes into the message for a filing, or prompts can't be cached.
 - **The CLI's environment** holds only what `agent/launcher.py` lets through. A new variable goes into `env` in `agent/options.py`.
 - **The scripted model** is the only one so far. `tests/integration/test_sdk_facts.py` holds what the project relies on in the Agent SDK. If an upgrade breaks one of those tests, change the design and not the test.

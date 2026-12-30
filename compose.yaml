@@ -1,8 +1,24 @@
-# Postgres, and the one-off job that creates its tables. Start both with:
-#   docker compose run --build --rm migrate
-# Remove everything, the loan terms and the audit log included, with:
-#   docker compose down --volumes
+# The whole desk: Postgres, the job API, a worker and the two MCP servers.
+#   docker compose run --build --rm migrate    creates the tables
+#   docker compose up --build --detach --wait  starts everything
+#   docker compose down                        stops it and keeps the data
+#   docker compose down --volumes              removes everything, the audit log included
+#
+# Each program gets the one database password that it needs, and no other. Only Postgres and the
+# job API have a published port, and only this computer can connect to it.
 name: loan-desk
+
+x-desk: &desk
+  build: .
+  image: loan-desk:local
+  depends_on: &after-migrate
+    migrate:
+      condition: service_completed_successfully
+
+x-database: &database
+  DESK_DB_HOST: postgres
+  DESK_DB_PORT: "5432"
+  DESK_DB_NAME: ${DESK_DB_NAME:-desk}
 
 services:
   postgres:
@@ -23,17 +39,89 @@ services:
       retries: 30
 
   migrate:
-    build: .
+    <<: *desk
     command: ["desk", "db", "migrate"]
     environment:
-      DESK_DB_HOST: postgres
-      DESK_DB_PORT: "5432"
-      DESK_DB_NAME: ${DESK_DB_NAME:-desk}
+      <<: *database
       DESK_OWNER_DB_PASSWORD: ${DESK_OWNER_DB_PASSWORD:?copy .env.example to .env first}
       DESK_LOANBOOK_DB_PASSWORD: ${DESK_LOANBOOK_DB_PASSWORD:?copy .env.example to .env first}
-      DESK_FILINGS_DB_PASSWORD: ${DESK_FILINGS_DB_PASSWORD:?copy the new .env.example to .env}
+      DESK_FILINGS_DB_PASSWORD: ${DESK_FILINGS_DB_PASSWORD:?add this line from .env.example to .env}
+      DESK_API_DB_PASSWORD: ${DESK_API_DB_PASSWORD:?add this line from .env.example to .env}
+      DESK_WORKER_DB_PASSWORD: ${DESK_WORKER_DB_PASSWORD:?add this line from .env.example to .env}
     depends_on:
       postgres:
+        condition: service_healthy
+
+  filings-mcp:
+    <<: *desk
+    command: ["desk", "serve", "filings", "--container-name", "filings-mcp"]
+    environment:
+      <<: *database
+      DESK_FILINGS_DB_PASSWORD: ${DESK_FILINGS_DB_PASSWORD}
+      DESK_ALLOWS_DEV_IDENTITY: ${DESK_ALLOWS_DEV_IDENTITY:-false}
+    healthcheck: &answers
+      # Any answer will do. Without a name in the request, it is a refusal.
+      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8101), 2)"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  loanbook-mcp:
+    <<: *desk
+    command: ["desk", "serve", "loanbook", "--container-name", "loanbook-mcp"]
+    environment:
+      <<: *database
+      DESK_LOANBOOK_DB_PASSWORD: ${DESK_LOANBOOK_DB_PASSWORD}
+      DESK_ALLOWS_DEV_IDENTITY: ${DESK_ALLOWS_DEV_IDENTITY:-false}
+      DESK_ALLOWS_SELF_APPROVAL: ${DESK_ALLOWS_SELF_APPROVAL:-false}
+    healthcheck:
+      <<: *answers
+      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8102), 2)"]
+
+  api:
+    <<: *desk
+    command: ["desk", "serve", "api", "--container-name", "api"]
+    environment:
+      <<: *database
+      DESK_API_DB_PASSWORD: ${DESK_API_DB_PASSWORD}
+      DESK_DEV_USER: ${DESK_DEV_USER:?add this line from .env.example to .env}
+      DESK_FILINGS_URL: http://filings-mcp:8101/mcp
+      DESK_MODEL_SOURCE: ${DESK_MODEL_SOURCE:-scripted}
+      DESK_MAX_USD_PER_FILING: ${DESK_MAX_USD_PER_FILING:-5}
+      DESK_MAX_USD_PER_JOB: ${DESK_MAX_USD_PER_JOB:-20}
+      DESK_MAX_USD_PER_CREDIT_PERIOD: ${DESK_MAX_USD_PER_CREDIT_PERIOD:-60}
+      DESK_CREDIT_PERIOD_START_DAY: ${DESK_CREDIT_PERIOD_START_DAY:-1}
+    ports:
+      - "127.0.0.1:${DESK_API_PORT:-8000}:8000" # only this computer can connect
+    depends_on:
+      <<: *after-migrate
+      filings-mcp:
+        condition: service_healthy
+    healthcheck:
+      <<: *answers
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2)"]
+
+  worker:
+    <<: *desk
+    command: ["desk", "worker"]
+    environment:
+      <<: *database
+      DESK_WORKER_DB_PASSWORD: ${DESK_WORKER_DB_PASSWORD}
+      DESK_FILINGS_URL: http://filings-mcp:8101/mcp
+      DESK_LOANBOOK_URL: http://loanbook-mcp:8102/mcp
+      DESK_MODEL_SOURCE: ${DESK_MODEL_SOURCE:-scripted}
+      DESK_MAX_USD_PER_FILING: ${DESK_MAX_USD_PER_FILING:-5}
+      DESK_MAX_USD_PER_JOB: ${DESK_MAX_USD_PER_JOB:-20}
+      DESK_MAX_USD_PER_CREDIT_PERIOD: ${DESK_MAX_USD_PER_CREDIT_PERIOD:-60}
+      DESK_CREDIT_PERIOD_START_DAY: ${DESK_CREDIT_PERIOD_START_DAY:-1}
+    # On SIGTERM a running job gets 10 seconds to finish. Then the agent is stopped, which takes
+    # a few more, and the job goes back into the queue.
+    stop_grace_period: 40s
+    depends_on:
+      <<: *after-migrate
+      filings-mcp:
+        condition: service_healthy
+      loanbook-mcp:
         condition: service_healthy
 
 volumes:

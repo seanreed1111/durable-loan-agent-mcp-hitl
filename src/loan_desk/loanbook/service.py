@@ -256,6 +256,7 @@ class PostgresLoanBook:
                 raise Refused("no_lines", "Send at least one changed term.")
             filing = await self._find_filing(loan_id, document_id)
             await _lock_loan(conn, loan_id)
+            await _check_job_has_one_loan(conn, job_id, loan_id)
 
             existing = await _find_change_set(conn, actor, job_id, loan_id, document_id)
             if existing is not None:
@@ -314,6 +315,7 @@ class PostgresLoanBook:
         async with self._transaction(call) as conn:
             filing = await self._find_filing(loan_id, document_id)
             await _lock_loan(conn, loan_id)
+            await _check_job_has_one_loan(conn, job_id, loan_id)
             existing = await _find_change_set(conn, actor, job_id, loan_id, document_id)
 
             if has_no_changes:
@@ -525,6 +527,20 @@ async def _lock_loan(conn: AsyncConnection, loan_id: str) -> None:
     )
     if not found:
         raise Refused("not_found", f"The loan book has no {loan_id}. `desk loan seed` adds a loan.")
+
+
+async def _check_job_has_one_loan(conn: AsyncConnection, job_id: UUID, loan_id: str) -> None:
+    other = await conn.scalar(
+        text(
+            """
+            SELECT loan_id FROM loanbook.change_sets
+            WHERE job_id = :job_id AND loan_id <> :loan_id LIMIT 1
+            """
+        ),
+        {"job_id": job_id, "loan_id": loan_id},
+    )
+    if other is not None:
+        raise Refused("wrong_loan", f"This job is for {other}, so it can't propose for {loan_id}.")
 
 
 async def _audit(conn: AsyncConnection, call: _Call, outcome: str) -> None:

@@ -2,15 +2,17 @@
 
 The agent works through the filings in one conversation, one message for each. Whether a filing is
 done is decided by asking the loan book, not by what the agent says. Later phases save progress
-after each filing. For now, a run that stops has to be started again, which is safe: everything
-that was submitted stays, and the same proposal again changes nothing.
+after each filing. For now, a run that stops has to start again at the first filing, which is safe:
+everything that was submitted stays, and the same proposal again changes nothing.
 """
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import UUID
 
+import structlog
 from claude_agent_sdk import (
     AssistantMessage,
     ClaudeSDKClient,
@@ -21,15 +23,38 @@ from claude_agent_sdk import (
 )
 
 from loan_desk.agent.launcher import MANAGED_SETTINGS
-from loan_desk.agent.options import ALLOWED_TOOLS, ModelConnection, ServerUrls, agent_options
+from loan_desk.agent.options import (
+    ALLOWED_TOOLS,
+    MODEL,
+    ModelConnection,
+    ServerUrls,
+    agent_options,
+)
 from loan_desk.agent.prompts import filing_prompt
+from loan_desk.agent.usage import UsageMeter
+from loan_desk.clock import SystemClock
 from loan_desk.loanbook.models import Actor, ChangeSet
-from loan_desk.mcp_client import McpApprovalBook, McpFilings
-from loan_desk.ports import AgentReport, Filing
+from loan_desk.mcp_client import McpFilings, McpJobBook
+from loan_desk.ports import AgentReport, Filing, ModelUse, RunLog
+
+logger = structlog.get_logger()
 
 
 class AgentStopped(Exception):
     """The agent ended without finishing a filing."""
+
+
+class OutOfCredit(AgentStopped):
+    """The model can't go on because of money: a limit, a used-up credit, or an error that may
+    well be one. Whether to go on is for a person to say, so it isn't a failed attempt."""
+
+
+class _NoLog:
+    async def filing_started(self, document_id: str) -> None: ...
+
+    async def filing_submitted(self, change_set: ChangeSet) -> None: ...
+
+    async def model_used(self, use: ModelUse) -> None: ...
 
 
 class SdkAgentRunner:
@@ -42,9 +67,25 @@ class SdkAgentRunner:
         self._servers = servers
         self._working_folder = working_folder
 
-    async def run(self, actor: Actor, job_id: UUID, loan_id: str) -> AgentReport:
-        _check_computer()
+    async def run(
+        self,
+        actor: Actor,
+        job_id: UUID,
+        loan_id: str,
+        *,
+        log: RunLog | None = None,
+        max_usd: Decimal | None = None,
+    ) -> AgentReport:
+        log = log or _NoLog()
         filings = await McpFilings(self._servers.filings, actor).list_filings(loan_id)
+        if not filings:
+            raise AgentStopped(f"There are no filings for {loan_id}.")
+        submitted = await self._submitted(actor, job_id, loan_id)
+        if all(filing.document_id in submitted for filing in filings):
+            # Nothing is left for the agent. Starting it would only cost money.
+            return _report(filings, submitted)
+
+        _check_computer()
         self._working_folder.mkdir(parents=True, exist_ok=True)
         with TemporaryDirectory(prefix="loan-desk-") as config_folder:
             options = agent_options(
@@ -52,58 +93,79 @@ class SdkAgentRunner:
                 self._servers,
                 actor,
                 job_id,
+                loan_id,
                 working_folder=self._working_folder,
                 config_folder=Path(config_folder),
+                max_usd=max_usd,
             )
+            meter = UsageMeter(MODEL, SystemClock())
             try:
                 async with ClaudeSDKClient(options) as client:
                     for filing in filings:
+                        await log.filing_started(filing.document_id)
                         await client.query(filing_prompt(loan_id, filing))
-                        said = await _finish_turn(client, filing)
-                        await self._submitted(actor, job_id, loan_id, filing, said)
+                        said = await _finish_turn(client, filing, meter, log)
+                        submitted = await self._submitted(actor, job_id, loan_id)
+                        report = _report([filing], submitted, said)
+                        await log.filing_submitted(report.change_sets[0])
             except ClaudeSDKError as error:
                 raise AgentStopped(f"Claude Code stopped: {error}") from error
-        # Asked again, because a later turn may have withdrawn what an earlier one submitted.
-        change_sets = [
-            await self._submitted(actor, job_id, loan_id, filing, "") for filing in filings
-        ]
-        return AgentReport(change_sets=tuple(change_sets))
+        # Looked up again, because a later turn may have withdrawn what an earlier one submitted.
+        return _report(filings, await self._submitted(actor, job_id, loan_id))
 
-    async def _submitted(
-        self, actor: Actor, job_id: UUID, loan_id: str, filing: Filing, said: str
-    ) -> ChangeSet:
-        """What the job has submitted for the filing, from the loan book."""
-        everything = await McpApprovalBook(self._servers.loan_book, actor).get_change_sets(loan_id)
+    async def _submitted(self, actor: Actor, job_id: UUID, loan_id: str) -> dict[str, ChangeSet]:
+        """What the job has submitted, by filing, from the loan book."""
+        everything = await McpJobBook(self._servers.loan_book, actor).get_change_sets(loan_id)
         own = [
             change_set
             for change_set in everything
             if change_set.job_id == job_id
             and change_set.proposed_by == actor.subject
-            and change_set.document_id == filing.document_id
             and change_set.status not in ("draft", "withdrawn")
         ]
-        if not own:
+        return {s.document_id: s for s in sorted(own, key=lambda change_set: change_set.revision)}
+
+
+def _report(
+    filings: Sequence[Filing], submitted: Mapping[str, ChangeSet], said: str = ""
+) -> AgentReport:
+    for filing in filings:
+        if filing.document_id not in submitted:
             raise AgentStopped(
                 f"The agent stopped with nothing submitted for {filing.document_id}. "
                 f"It said: {said or 'nothing'}"
             )
-        return max(own, key=lambda change_set: change_set.revision)
+    return AgentReport(change_sets=tuple(submitted[filing.document_id] for filing in filings))
 
 
-async def _finish_turn(client: ClaudeSDKClient, filing: Filing) -> str:
+async def _finish_turn(
+    client: ClaudeSDKClient, filing: Filing, meter: UsageMeter, log: RunLog
+) -> str:
     """Wait for the end of the turn, and return the last thing the agent said."""
     said = ""
     async for message in client.receive_response():
+        if use := meter.read(message, filing.document_id):
+            if not use.model.startswith(MODEL):
+                logger.warning("another_model_answered", expected=MODEL, answered=use.model)
+            await log.model_used(use)
         if isinstance(message, SystemMessage) and message.subtype == "init":
             _check_tools(message.data.get("tools", []))
         elif isinstance(message, AssistantMessage):
             said = "\n".join(b.text for b in message.content if isinstance(b, TextBlock)) or said
         elif isinstance(message, ResultMessage) and message.is_error:
-            raise AgentStopped(
-                f"The agent stopped on {filing.document_id} ({message.subtype}): "
-                f"{message.result or said or 'no reason given'}"
-            )
+            problem = OutOfCredit if _is_about_money(message) else AgentStopped
+            reason = message.result or "; ".join(message.errors or []) or said or "no reason given"
+            kind = "" if message.subtype == "success" else f" ({message.subtype})"
+            raise problem(f"The agent stopped on {filing.document_id}{kind}: {reason}")
     return said
+
+
+def _is_about_money(result: ResultMessage) -> bool:
+    """The API's wording for a used-up credit or limit isn't documented in full. So every error
+    with a status that it uses for them counts, but for the one that is known to be another."""
+    return result.subtype == "error_max_budget_usd" or (
+        result.api_error_status in (400, 402, 429) and result.terminal_reason != "prompt_too_long"
+    )
 
 
 def _check_computer() -> None:

@@ -51,6 +51,8 @@ def shell(
         "DESK_OWNER_DB_PASSWORD=owner-FAKEFAKEFAKE\n"
         "DESK_LOANBOOK_DB_PASSWORD=loanbook-FAKEFAKEFAKE\n"
         "DESK_FILINGS_DB_PASSWORD=filings-FAKEFAKEFAKE\n"
+        "DESK_API_DB_PASSWORD=api-FAKEFAKEFAKE\n"
+        "DESK_WORKER_DB_PASSWORD=worker-FAKEFAKEFAKE\n"
         "DESK_ALLOWS_DEV_IDENTITY=true\n"
         f"DESK_AGENT_FOLDER={tmp_path}/agent\n"
     )

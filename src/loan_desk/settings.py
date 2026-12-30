@@ -5,13 +5,15 @@ variables: ruff's banned-api rule and ``tests/unit/test_no_env_access.py`` fail 
 anything does. Tests build their own ``Settings`` with keyword arguments.
 """
 
+from decimal import Decimal
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import Field, SecretStr, field_validator
+from pydantic import Field, SecretStr, StringConstraints, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 ModelSource = Literal["scripted", "local", "claude"]
+Usd = Annotated[Decimal, Field(gt=0, max_digits=8, decimal_places=2)]
 
 
 class Settings(BaseSettings):
@@ -42,6 +44,39 @@ class Settings(BaseSettings):
         description="Lets the MCP servers believe the name in a header, until sign-in exists.",
     )
 
+    dev_user: (
+        Annotated[
+            str,
+            StringConstraints(strip_whitespace=True, max_length=100, pattern=r"^[^\W_][\w .'-]*$"),
+        ]
+        | None
+    ) = Field(
+        default=None,
+        description="Who the job API takes every request to be from, until sign-in exists.",
+    )
+
+    filings_url: str = Field(
+        default="http://127.0.0.1:8101/mcp",
+        description="Where the job API and the worker find the filings server.",
+    )
+    loanbook_url: str = Field(
+        default="http://127.0.0.1:8102/mcp",
+        description="Where the worker finds the loan book server.",
+    )
+
+    # Only rows of the real Claude count towards these. The free runs never reach them.
+    max_usd_per_filing: Usd = Decimal(5)
+    max_usd_per_job: Usd = Decimal(20)
+    max_usd_per_credit_period: Usd = Field(
+        default=Decimal(60), description="For all jobs together, from one credit date to the next."
+    )
+    credit_period_start_day: int = Field(
+        default=1,
+        ge=1,
+        le=31,
+        description="The day of the month, in UTC. In a shorter month it is the last day.",
+    )
+
     db_host: str = "127.0.0.1"
     db_port: int = Field(default=5433, description="Not 5432, which is often taken already.")
     db_name: str = "desk"
@@ -56,6 +91,14 @@ class Settings(BaseSettings):
     filings_db_password: SecretStr | None = Field(
         default=None,
         description="For filings_app, which can read filings and nothing else.",
+    )
+    api_db_password: SecretStr | None = Field(
+        default=None,
+        description="For desk_api, which keeps the jobs and can't touch the loan book.",
+    )
+    worker_db_password: SecretStr | None = Field(
+        default=None,
+        description="For desk_worker, which runs the jobs and can't touch the loan book.",
     )
 
     @field_validator("model_source")

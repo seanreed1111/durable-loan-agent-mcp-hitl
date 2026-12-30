@@ -1,0 +1,147 @@
+"""For the tests of the job service: the API and a worker on a test's own database."""
+
+import asyncio
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
+from dataclasses import replace
+from decimal import Decimal
+from typing import Any
+from uuid import UUID, uuid4
+
+import httpx2
+from sqlalchemy.ext.asyncio import AsyncEngine
+
+from loan_desk.api import desk as api
+from loan_desk.api.app import create_app
+from loan_desk.clock import SystemClock
+from loan_desk.db import database_url, open_engine
+from loan_desk.filings.load import load_filings, read_filings
+from loan_desk.jobs.queue import ProcrastinateQueue, work
+from loan_desk.jobs.spend import SpendLimits
+from loan_desk.jobs.worker import JobWorker
+from loan_desk.loanbook.seed import seed_loan
+from loan_desk.mcp_servers.identity import typed_actor
+from loan_desk.ports import AgentRunner, JobBook, JobQueue
+from tests.integration.conftest import Desk
+from tests.support import LOAN, tiny_loan
+
+NEVER_REACHED = SpendLimits(
+    Decimal(5), Decimal(20), Decimal(60), 1, model_source="scripted", clock=SystemClock()
+)
+
+
+class JobDesk:
+    """The API as one person uses it, and a worker that runs when a test says so."""
+
+    def __init__(self, desk: Desk, api_engine: AsyncEngine, worker_engine: AsyncEngine) -> None:
+        self.desk = desk
+        self.queue: JobQueue = ProcrastinateQueue()
+        self.limits = NEVER_REACHED
+        self.agent: AgentRunner = desk.agent
+        self.book: JobBook = desk.loan_book
+        self.api_engine = api_engine
+        self.worker_engine = worker_engine
+
+    def counting_every_model(self, **changes: Any) -> None:
+        """Have the scripted model count towards the limits, as only Claude does otherwise."""
+        self.limits = replace(NEVER_REACHED, counted_sources=("scripted",), **changes)
+
+    async def request(
+        self, method: str, path: str, *, person: str = "Alice", **options: Any
+    ) -> httpx2.Response:
+        app = create_app(
+            api.Desk(
+                engine=self.api_engine,
+                queue=self.queue,
+                limits=self.limits,
+                filings=self.desk.filings,
+                person=typed_actor(person),
+            )
+        )
+        transport = httpx2.ASGITransport(app=app)
+        async with httpx2.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
+            return await client.request(method, path, **options)
+
+    async def start(self, key: str | None = None, loan_id: str = LOAN) -> httpx2.Response:
+        return await self.request(
+            "POST",
+            "/jobs",
+            json={"loan_id": loan_id},
+            headers={"Idempotency-Key": key or uuid4().hex},
+        )
+
+    async def started(self) -> str:
+        """The address of a new job."""
+        response = await self.start()
+        assert response.status_code == 202, response.text
+        return response.headers["Location"]
+
+    async def post(self, path: str, **options: Any) -> httpx2.Response:
+        return await self.request("POST", path, **options)
+
+    async def get(self, path: str) -> Any:
+        response = await self.request("GET", path)
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    async def kinds(self, job: str) -> list[str]:
+        return [event["kind"] for event in (await self.get(f"{job}/events"))["events"]]
+
+    def worker(self) -> JobWorker:
+        return JobWorker(
+            self.worker_engine, self.queue, self.agent, lambda _: self.book, self.limits
+        )
+
+    async def work(self, *, waits: bool = False) -> None:
+        """Do everything that is in the queue, and with ``waits``, everything that gets there."""
+        worker = self.worker()
+        await work(
+            database_url(self.desk.settings, "desk_worker"),
+            run=worker.run,
+            withdraw=worker.withdraw,
+            waits=waits,
+        )
+
+    @asynccontextmanager
+    async def working(self) -> AsyncGenerator[asyncio.Task[None]]:
+        """A worker that goes on until the end of the block."""
+        task = asyncio.create_task(self.work(waits=True))
+        try:
+            yield task
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def until(self, job: str, *states: str, seconds: float = 40) -> Any:
+        async with asyncio.timeout(seconds):
+            while (now := await self.get(job))["state"] not in states:  # noqa: ASYNC110
+                await asyncio.sleep(0.05)
+        return now
+
+    async def queued(self) -> list[tuple[str, UUID]]:
+        rows = await self.desk.rows(
+            "SELECT task_name, args ->> 'job_id' AS job_id FROM desk.procrastinate_jobs "
+            "WHERE status = 'todo' ORDER BY id"
+        )
+        return [(row["task_name"], UUID(row["job_id"])) for row in rows]
+
+    async def add_loan(self, loan_id: str) -> None:
+        """Another loan, with the same filings."""
+        tiny = tiny_loan()
+        loan = tiny.loan.model_copy(update={"loan_id": loan_id})
+        other = tiny.model_copy(update={"loan": loan})
+        await seed_loan(self.desk.owner, other)
+        await load_filings(self.desk.owner, loan_id, read_filings(other))
+
+    async def proposals(self) -> list[str]:
+        """The status of every change set, in filing order."""
+        return [s.status for s in await self.desk.loan_book.get_change_sets(LOAN)]
+
+
+@asynccontextmanager
+async def open_job_desk(desk: Desk) -> AsyncGenerator[JobDesk]:
+    async with (
+        open_engine(desk.settings, "desk_api") as api_engine,
+        open_engine(desk.settings, "desk_worker") as worker_engine,
+    ):
+        yield JobDesk(desk, api_engine, worker_engine)

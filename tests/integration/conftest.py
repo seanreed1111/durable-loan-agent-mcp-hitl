@@ -62,6 +62,8 @@ def template() -> Generator[Settings]:
                 "owner_db_password": "owner-FAKEFAKEFAKE",
                 "loanbook_db_password": "loanbook-FAKEFAKEFAKE",
                 "filings_db_password": "filings-FAKEFAKEFAKE",
+                "api_db_password": "api-FAKEFAKEFAKE",
+                "worker_db_password": "worker-FAKEFAKEFAKE",
                 "allows_dev_identity": True,
             }
         )

@@ -1,0 +1,175 @@
+"""`desk serve api` and `desk worker` as programs of their own, stopped the way Docker does it."""
+
+import os
+import signal
+import subprocess
+import sys
+import time
+from collections.abc import Generator
+from pathlib import Path
+
+import httpx2
+import pytest
+
+from loan_desk.cli import main
+from loan_desk.settings import Settings
+from tests.support import ROOT
+
+pytestmark = pytest.mark.integration
+
+
+class Programs:
+    """Each runs in a folder that looks like the repo and has its own .env."""
+
+    def __init__(self, folder: Path) -> None:
+        self.folder = folder
+        self.running: dict[str, subprocess.Popen[str]] = {}
+
+    def start(self, command: str) -> str:
+        """Start one, and give the first line that it prints."""
+        program = subprocess.Popen(
+            [sys.executable, "-m", "loan_desk.cli", *command.split()],
+            cwd=self.folder,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,  # a group of its own, as in a terminal
+        )
+        self.running[command] = program
+        assert program.stdout is not None
+        return program.stdout.readline()
+
+    def stop(
+        self, command: str, sent: signal.Signals, *, whole_group: bool = False
+    ) -> tuple[int, str, str]:
+        program = self.running.pop(command)
+        if whole_group:
+            os.killpg(program.pid, sent)
+        else:
+            program.send_signal(sent)
+        out, err = program.communicate(timeout=30)
+        return program.returncode, out, err
+
+
+@pytest.fixture
+def programs(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> Generator[Programs]:
+    (tmp_path / "loans").symlink_to(ROOT / "loans")
+    example = (ROOT / ".env.example").read_text()
+    (tmp_path / ".env").write_text(
+        f"{example}\n"
+        f"DESK_DB_HOST={settings.db_host}\n"
+        f"DESK_DB_PORT={settings.db_port}\n"
+        f"DESK_DB_NAME={settings.db_name}\n"
+        f"DESK_AGENT_FOLDER={tmp_path}/agent\n"
+    )
+    monkeypatch.chdir(tmp_path)
+    assert main(["loan", "seed", "loans/tiny-loan.toml"]) == 0
+    started = Programs(tmp_path)
+    yield started
+    for program in started.running.values():
+        program.kill()
+        program.communicate()
+
+
+def _address(line: str) -> str:
+    assert line.startswith("Listening on http://127.0.0.1:")
+    return line.split()[2].rstrip(",")
+
+
+def test_a_job_through_the_programs(programs: Programs) -> None:
+    urls = {
+        name: _address(programs.start(f"serve {name} --port 0")) for name in ("filings", "loanbook")
+    }
+    with (programs.folder / ".env").open("a") as env_file:
+        env_file.write(
+            f"DESK_FILINGS_URL={urls['filings']}\nDESK_LOANBOOK_URL={urls['loanbook']}\n"
+        )
+    api = _address(programs.start("serve api --port 0"))
+    assert programs.start("worker") == "Waiting for jobs. Ctrl-C stops the worker.\n"
+
+    with httpx2.Client(base_url=api, trust_env=False) as client:
+        assert client.get("/healthz").json() == {"status": "ok"}
+        started = client.post(
+            "/jobs", json={"loan_id": "tiny-loan"}, headers={"Idempotency-Key": "a key"}
+        )
+        assert started.status_code == 202
+        job = started.headers["Location"]
+        deadline = time.monotonic() + 40
+        while (now := client.get(job).json())["state"] in ("queued", "running"):
+            assert time.monotonic() < deadline
+            time.sleep(0.1)
+        assert (now["state"], now["waiting_for"]) == ("waiting_for_person", ["approval"])
+
+        code, _, _ = programs.stop("serve filings --port 0", signal.SIGTERM)
+        assert code == 0
+        down = client.post("/jobs", json={"loan_id": "tiny-loan"}, headers={"Idempotency-Key": "b"})
+        assert down.status_code == 503
+        assert "doesn't answer" in down.json()["detail"]
+
+    code, log, _ = programs.stop("worker", signal.SIGTERM)
+    assert (code, log.splitlines()[-1]) == (0, "Stopped.")
+    assert "job_started" in log
+    assert "waiting_for_person" in log
+    assert "FAKEFAKEFAKE" not in log
+    code, log, errors = programs.stop("serve api --port 0", signal.SIGINT)
+    assert (code, log.splitlines()[-1]) == (0, "Stopped.")
+    assert "Traceback" not in log + errors
+
+
+@pytest.mark.parametrize("sent", [signal.SIGINT, signal.SIGHUP])
+def test_ctrl_c_or_a_closed_terminal_stops_the_agent_and_keeps_the_job(
+    programs: Programs, sent: signal.Signals
+) -> None:
+    """A terminal sends these to every program in its group."""
+    urls = {
+        name: _address(programs.start(f"serve {name} --port 0")) for name in ("filings", "loanbook")
+    }
+    with (programs.folder / ".env").open("a") as env_file:
+        env_file.write(
+            f"DESK_FILINGS_URL={urls['filings']}\nDESK_LOANBOOK_URL={urls['loanbook']}\n"
+        )
+    api = _address(programs.start("serve api --port 0"))
+    programs.start("worker")
+    with httpx2.Client(base_url=api, trust_env=False) as client:
+        job = client.post(
+            "/jobs", json={"loan_id": "tiny-loan"}, headers={"Idempotency-Key": "a key"}
+        ).headers["Location"]
+        deadline = time.monotonic() + 30
+        while not client.get(job).json()["filings"]:
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
+        code, log, _ = programs.stop("worker", sent, whole_group=True)
+        assert (code, log.splitlines()[-1]) == (0, "Stopped.")
+        assert client.get(job).json()["state"] in ("waiting_for_person", "queued")
+    # Claude Code has the program's folder in its arguments.
+    assert str(programs.folder) not in subprocess.check_output(["ps", "-eo", "args"], text=True)
+
+
+def test_the_api_needs_to_know_who_its_requests_are_from(
+    programs: Programs, capsys: pytest.CaptureFixture[str]
+) -> None:
+    env = programs.folder / ".env"
+    env.write_text(env.read_text().replace("DESK_DEV_USER", "UNUSED"))
+    assert main(["serve", "api"]) == 1
+    assert "Add DESK_DEV_USER=Alice to .env" in capsys.readouterr().err
+
+
+def test_in_a_container_a_server_answers_to_its_own_name_only(programs: Programs) -> None:
+    line = programs.start("serve filings --port 0 --container-name filings-mcp")
+    assert "for its Compose network only" in line
+    port = line.split()[2].rstrip(",").rpartition(":")[2].removesuffix("/mcp")
+    url, person = f"http://127.0.0.1:{port}/mcp", {"X-Desk-Dev-User": "Alice"}
+    with httpx2.Client(trust_env=False) as client:
+        for host, status in (("filings-mcp", 200), ("evil.example", 421)):
+            answer = client.post(
+                url,
+                headers={
+                    **person,
+                    "Host": f"{host}:{port}",
+                    "Accept": "application/json, text/event-stream",
+                },
+                json={"jsonrpc": "2.0", "id": 1, "method": "ping"},
+            )
+            assert answer.status_code == status, answer.text
