@@ -13,7 +13,8 @@ import pytest
 
 from loan_desk.cli import main
 from loan_desk.settings import Settings
-from tests.support import ROOT
+from tests.support import ALICE, ROOT
+from tests.support.fake_keycloak import FakeKeycloak
 
 pytestmark = pytest.mark.integration
 
@@ -53,8 +54,9 @@ class Programs:
 
 @pytest.fixture
 def programs(
-    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    settings: Settings, keycloak: FakeKeycloak, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> Generator[Programs]:
+    keycloak.save_sign_in(tmp_path / ".sign-in", "alice", "desk-agent")
     (tmp_path / "loans").symlink_to(ROOT / "loans")
     example = (ROOT / ".env.example").read_text()
     (tmp_path / ".env").write_text(
@@ -62,6 +64,7 @@ def programs(
         f"DESK_DB_HOST={settings.db_host}\n"
         f"DESK_DB_PORT={settings.db_port}\n"
         f"DESK_DB_NAME={settings.db_name}\n"
+        f"DESK_KEYCLOAK_PORT={keycloak.port}\n"
         f"DESK_AGENT_FOLDER={tmp_path}/agent\n"
     )
     monkeypatch.chdir(tmp_path)
@@ -156,13 +159,21 @@ def test_the_api_needs_to_know_who_its_requests_are_from(
     assert "Add DESK_DEV_USER=Alice to .env" in capsys.readouterr().err
 
 
-def test_in_a_container_a_server_answers_to_its_own_name_only(programs: Programs) -> None:
+def test_in_a_container_a_server_answers_to_its_own_name_only(
+    programs: Programs, keycloak: FakeKeycloak
+) -> None:
     line = programs.start("serve filings --port 0 --container-name filings-mcp")
     assert "for its Compose network only" in line
     port = line.split()[2].rstrip(",").rpartition(":")[2].removesuffix("/mcp")
-    url, person = f"http://127.0.0.1:{port}/mcp", {"X-Desk-Dev-User": "Alice"}
+    url = f"http://127.0.0.1:{port}/mcp"
+    person = {"Authorization": f"Bearer {keycloak.token_for(ALICE, 'filings')}"}
     with httpx2.Client(trust_env=False) as client:
-        for host, status in (("filings-mcp", 200), ("evil.example", 421)):
+        for host, status in (
+            ("filings-mcp", 200),
+            ("filings.localhost", 200),
+            ("loanbook.localhost", 421),
+            ("evil.example", 421),
+        ):
             answer = client.post(
                 url,
                 headers={

@@ -1,9 +1,9 @@
 from pathlib import Path
 
 import pytest
-from pydantic import ValidationError
+from pydantic import SecretStr, ValidationError
 
-from loan_desk.settings import Settings
+from loan_desk.settings import MissingSecret, Settings
 
 
 def test_the_free_scripted_model_is_the_default() -> None:
@@ -36,8 +36,17 @@ def test_self_approval_is_off_unless_switched_on() -> None:
     assert Settings.model_validate({"allows_self_approval": "true"}).allows_self_approval is True
 
 
-def test_typed_names_are_only_believed_if_switched_on() -> None:
-    assert Settings(_env_file=None).allows_dev_identity is False
+def test_keycloak_has_one_name_and_each_program_its_own_way_there() -> None:
+    settings = Settings.model_validate({"keycloak_host": "keycloak", "keycloak_port": 9000})
+    assert settings.sign_in_issuer == "http://keycloak.localhost:9000/realms/desk"
+    assert settings.keycloak_url == "http://keycloak:9000/realms/desk"
+
+
+def test_a_missing_secret_is_named() -> None:
+    settings = Settings(_env_file=None, agent_client_secret=SecretStr("agent-FAKEFAKEFAKE"))
+    assert settings.client_secret("desk-agent").get_secret_value() == "agent-FAKEFAKEFAKE"
+    with pytest.raises(MissingSecret, match="DESK_WEB_CLIENT_SECRET is not set"):
+        settings.client_secret("desk-web")
 
 
 def test_the_spending_limits_have_defaults_and_cant_be_switched_off() -> None:

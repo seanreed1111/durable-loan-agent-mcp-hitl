@@ -11,9 +11,10 @@ from typing import Literal, NamedTuple, Protocol
 from uuid import UUID
 
 from claude_agent_sdk import SessionStore
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, SecretStr
 from sqlalchemy.ext.asyncio import AsyncConnection
 
+from loan_desk.auth.scopes import ServerName
 from loan_desk.filings.redlines import Run, current_text
 from loan_desk.loanbook.models import (
     Actor,
@@ -71,6 +72,33 @@ class SearchHit(BaseModel):
 class Clock(Protocol):
     def now(self) -> dt.datetime:
         """The time, in UTC."""
+        ...
+
+
+class SignInNeeded(Exception):
+    """There is no token to be had until a person signs in, or gets a role that is missing."""
+
+
+@dataclass(frozen=True)
+class Token:
+    """Lets its holder call one server, as one person, for a while."""
+
+    value: SecretStr
+    actor: Actor
+    expires_at: dt.datetime
+
+
+class TokenSource(Protocol):
+    """The sign-in of one person, through one program."""
+
+    async def token(
+        self, server: ServerName, *, good_for: dt.timedelta = dt.timedelta(minutes=1)
+    ) -> Token:
+        """A token for one server that lasts at least this long. Raises SignInNeeded."""
+        ...
+
+    def drop(self, server: ServerName, token: Token) -> None:
+        """This server has refused this token, so don't give it out again."""
         ...
 
 

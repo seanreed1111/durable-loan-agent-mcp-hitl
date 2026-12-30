@@ -6,7 +6,7 @@ nor can one that finds no Postgres for over a minute. Then the reconciler of ano
 """
 
 import asyncio
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from uuid import UUID, uuid4
 
 import structlog
@@ -14,7 +14,8 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from loan_desk.agent.runner import AgentStopped, OutOfCredit
-from loan_desk.jobs.events import add_event
+from loan_desk.auth.verifier import KeycloakUnreachable
+from loan_desk.jobs.events import add_event, events_after
 from loan_desk.jobs.faults import Faults
 from loan_desk.jobs.filing_loop import MAX_ATTEMPTS, FilingLoop
 from loan_desk.jobs.spend import SpendLimitReached, SpendLimits
@@ -32,8 +33,7 @@ from loan_desk.jobs.steps import PostgresJobRecord, leave_step
 from loan_desk.jobs.transactions import write
 from loan_desk.loanbook.models import Actor, ChangeSet, Refused
 from loan_desk.mcp_client import ToolCallFailed
-from loan_desk.mcp_servers.identity import typed_actor
-from loan_desk.ports import AgentRunner, FilingList, JobBook, JobQueue, JobRun
+from loan_desk.ports import AgentRunner, FilingList, JobBook, JobQueue, JobRun, SignInNeeded
 
 logger = structlog.get_logger()
 
@@ -49,6 +49,7 @@ class JobWorker:
         engine: AsyncEngine,
         queue: JobQueue,
         agent: AgentRunner,
+        people: Callable[[Job], Awaitable[Actor]],
         books: Callable[[Job], JobBook],
         filings: Callable[[Job], FilingList],
         limits: SpendLimits,
@@ -59,6 +60,7 @@ class JobWorker:
         self._engine = engine
         self._queue = queue
         self._agent = agent
+        self._people = people  # who started a job, as Keycloak knows them
         self._books = books
         self._filings = filings
         self._limits = limits
@@ -97,9 +99,14 @@ class JobWorker:
                 return
             book = self._books(job)
             # From then on, an agent that is still at it can't propose anything more.
-            await book.start_run(_actor(job), job_id, job.loan_id, job.lease_epoch)
-            async for document_id in _withdraw_undecided(book, job):
+            person = await self._people(job)
+            await book.start_run(person, job_id, job.loan_id, job.lease_epoch)
+            async for document_id in _withdraw_undecided(book, job, person):
                 withdrawn.insert(0, document_id)  # in filing order
+        except (KeycloakUnreachable, SignInNeeded, ToolCallFailed) as error:
+            problem = str(error)
+            await write(self._engine, lambda conn: _add_still_open(conn, job_id, problem))
+            raise  # so that the queue tries again
         except asyncio.CancelledError:  # the worker has to stop, so the next one does the rest
             await self._withdraw_later(job_id)
             raise
@@ -151,7 +158,7 @@ class JobWorker:
             raise
         except (SpendLimitReached, OutOfCredit) as limit:
             waiting_for, problem = ("spend_limit",), str(limit)
-        except (AgentStopped, ToolCallFailed) as error:
+        except (AgentStopped, KeycloakUnreachable, SignInNeeded, ToolCallFailed) as error:
             to, problem = "failed", str(error)
         except Exception as error:
             # Whatever it was, it ended this attempt. The person sees the reason and can resume.
@@ -189,7 +196,7 @@ class JobWorker:
             await asyncio.gather(agent, lost, return_exceptions=True)
 
     async def _run_agent(self, job: Job) -> Sequence[ChangeSet]:
-        run = JobRun(_actor(job), job.job_id, job.loan_id, job.lease_epoch)
+        run = JobRun(await self._people(job), job.job_id, job.loan_id, job.lease_epoch)
         book = self._books(job)
         await book.start_run(run.actor, run.job_id, run.loan_id, run.epoch)
         loop = FilingLoop(
@@ -216,29 +223,33 @@ class JobWorker:
                 raise LeaseLost(f"The job is {now.state} now.")
 
 
-def _actor(job: Job) -> Actor:
-    return typed_actor(job.started_by_name)
-
-
 async def _add_withdrawn(conn: AsyncConnection, job_id: UUID, document_ids: list[str]) -> None:
     await lock_job(conn, job_id)
     await add_event(conn, job_id, "proposals_withdrawn", document_ids=document_ids)
 
 
-async def _withdraw_undecided(book: JobBook, job: Job) -> AsyncIterator[str]:
+async def _add_still_open(conn: AsyncConnection, job_id: UUID, problem: str) -> None:
+    """Once for each problem, however often the queue tries."""
+    await lock_job(conn, job_id)
+    details = [event.details for event in await events_after(conn, job_id)]
+    if {"problem": problem} not in details:
+        await add_event(conn, job_id, "proposals_still_open", problem=problem)
+
+
+async def _withdraw_undecided(book: JobBook, job: Job, person: Actor) -> AsyncIterator[str]:
     """Gives each filing whose proposal it took back. The latest filing goes first, because a
     proposal can't be taken back while a later one builds on it."""
     undecided = [
         change_set
         for change_set in await book.get_change_sets(job.loan_id)
         if change_set.job_id == job.job_id
-        and change_set.proposed_by == job.started_by  # anybody can use a job's id for a proposal
+        and change_set.proposed_by == person.subject  # anybody can use a job's id for a proposal
         and change_set.status in ("draft", "pending")
     ]
     for change_set in sorted(undecided, key=lambda s: s.document_order, reverse=True):
         try:
             await book.withdraw_change_set(
-                _actor(job),
+                person,
                 job.job_id,
                 job.loan_id,
                 change_set.document_id,

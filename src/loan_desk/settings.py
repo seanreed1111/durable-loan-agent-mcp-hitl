@@ -12,12 +12,18 @@ from typing import Annotated, Literal
 from pydantic import Field, SecretStr, StringConstraints, ValidationInfo, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from loan_desk.auth.scopes import ClientId
+
 ModelSource = Literal["scripted", "local", "claude"]
 FaultPoint = Literal["before_proposal", "after_proposal", "before_checkpoint", "between_filings"]
 Usd = Annotated[Decimal, Field(gt=0, max_digits=8, decimal_places=2)]
 
 LOOKS_FOR_LOST_JOBS_EVERY_SECONDS = 30  # at most, see seconds_between_looks
 _MUST_BE_BACK_WITHIN_SECONDS = 240
+
+
+class MissingSecret(Exception):
+    """A program needs a secret that isn't set."""
 
 
 class Settings(BaseSettings):
@@ -43,9 +49,27 @@ class Settings(BaseSettings):
         default=Path.home() / ".cache" / "loan-desk" / "agent",
         description="An empty folder that the agent runs in. It can't read or write files.",
     )
-    allows_dev_identity: bool = Field(
-        default=False,
-        description="Lets the MCP servers believe the name in a header, until sign-in exists.",
+
+    # Keycloak signs people in. Its name for itself is fixed, because every token carries it. Where
+    # a program finds it differs: on this computer, or by its name in Compose.
+    keycloak_host: str = Field(
+        default="127.0.0.1", description="Where this program reaches Keycloak."
+    )
+    keycloak_port: int = Field(default=8080, ge=1, le=65535)
+    agent_client_secret: SecretStr | None = Field(
+        default=None,
+        description="Proves to Keycloak that a request is from the agent's program, desk-agent.",
+    )
+    web_client_secret: SecretStr | None = Field(
+        default=None,
+        description="The same for desk-web, which a person decides with. The worker never has it.",
+    )
+    demo_password: SecretStr | None = Field(
+        default=None, description="Of the two demo people in the local Keycloak, alice and bob."
+    )
+    sign_in_folder: Path = Field(
+        default=Path(".sign-in"),
+        description="Where sign-ins are kept until phase 7, one folder for each program.",
     )
 
     dev_user: (
@@ -56,7 +80,7 @@ class Settings(BaseSettings):
         | None
     ) = Field(
         default=None,
-        description="Who the job API takes every request to be from, until sign-in exists.",
+        description="Who the job API takes every request to be from, until phase 7.",
     )
 
     filings_url: str = Field(
@@ -164,6 +188,25 @@ class Settings(BaseSettings):
                 f"and less than {latest}"
             )
         return value
+
+    @property
+    def sign_in_issuer(self) -> str:
+        """Keycloak's name for itself, which is in every token. Compose gives it to Keycloak too."""
+        return f"http://keycloak.localhost:{self.keycloak_port}/realms/desk"
+
+    @property
+    def keycloak_url(self) -> str:
+        """Where this program finds Keycloak."""
+        return f"http://{self.keycloak_host}:{self.keycloak_port}/realms/desk"
+
+    def client_secret(self, client_id: ClientId) -> SecretStr:
+        name, secret = {
+            "desk-agent": ("DESK_AGENT_CLIENT_SECRET", self.agent_client_secret),
+            "desk-web": ("DESK_WEB_CLIENT_SECRET", self.web_client_secret),
+        }[client_id]
+        if secret is None:
+            raise MissingSecret(f"{name} is not set. Copy the line from .env.example to .env.")
+        return secret
 
     @property
     def seconds_between_looks(self) -> float:

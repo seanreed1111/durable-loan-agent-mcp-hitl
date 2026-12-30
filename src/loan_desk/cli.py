@@ -20,6 +20,8 @@ from loan_desk.agent.runner import AgentStopped, SdkAgentRunner
 from loan_desk.agent.scripted import ScriptedModel, read_script
 from loan_desk.agent.scripted_api import ScriptedApi
 from loan_desk.api.app import NoDevUser, serve_api
+from loan_desk.auth.file_token_source import saved_sign_ins
+from loan_desk.auth.verifier import KeycloakUnreachable
 from loan_desk.clock import EASTERN, SystemClock
 from loan_desk.db import MissingPassword, database_url, migrate, open_engine
 from loan_desk.filings.inspection import find_files, inspect_files
@@ -30,22 +32,19 @@ from loan_desk.jobs.filing_loop import FilingLoop
 from loan_desk.jobs.queue import ProcrastinateQueue, work
 from loan_desk.jobs.reconciler import Reconciler
 from loan_desk.jobs.spend import SpendLimits
+from loan_desk.jobs.states import Job
 from loan_desk.jobs.steps import MemoryJobRecord
 from loan_desk.jobs.worker import JobWorker
 from loan_desk.loan_file import read_loan_file
-from loan_desk.loanbook.models import Refused
+from loan_desk.loanbook.models import Actor, Refused
 from loan_desk.loanbook.seed import SeedConflict, seed_loan
 from loan_desk.logs import configure_logging
 from loan_desk.mcp_client import McpApprovalBook, McpFilings, McpJobBook, ToolCallFailed
-from loan_desk.mcp_servers.identity import typed_actor
-from loan_desk.mcp_servers.serving import (
-    DevIdentityOff,
-    open_loan_book,
-    serve_filings,
-    serve_loan_book,
-)
-from loan_desk.settings import Settings
+from loan_desk.mcp_servers.serving import open_loan_book, serve_filings, serve_loan_book
+from loan_desk.ports import SignInNeeded
+from loan_desk.settings import MissingSecret, Settings
 
+DEMO_ANALYST = "alice"
 TINY_LOAN = Path("loans/tiny-loan.toml")
 TINY_LOAN_SCRIPT = Path("loans/tiny-loan-agent-script.toml")
 
@@ -117,10 +116,16 @@ async def run_worker(settings: Settings, model: ModelConnection) -> None:
     faults = Faults.of(settings)
     queue = ProcrastinateQueue()
     silent_after = settings.worker_stalled_after_seconds
+    sign_ins = saved_sign_ins(settings, "desk-agent")
+
+    async def who_started(job: Job) -> Actor:
+        return (await sign_ins(job.started_by_name).token("loanbook")).actor
+
     async with open_engine(settings, "desk_worker") as engine:
         agent = SdkAgentRunner(
             model,
             ServerUrls(filings=settings.filings_url, loan_book=settings.loanbook_url),
+            sign_ins,
             working_folder=settings.agent_folder,
             faults=faults,
         )
@@ -128,8 +133,9 @@ async def run_worker(settings: Settings, model: ModelConnection) -> None:
             engine,
             queue,
             agent,
-            lambda job: McpJobBook(settings.loanbook_url, typed_actor(job.started_by_name)),
-            lambda job: McpFilings(settings.filings_url, typed_actor(job.started_by_name)),
+            who_started,
+            lambda job: McpJobBook(settings.loanbook_url, sign_ins(job.started_by_name)),
+            lambda job: McpFilings(settings.filings_url, sign_ins(job.started_by_name)),
             limits,
             max_attempts=settings.step_max_attempts,
             faults=faults,
@@ -177,10 +183,12 @@ def _scripted_model() -> Generator[ModelConnection]:
 async def demo_run(settings: Settings, _: argparse.Namespace) -> None:
     """Start both servers and the scripted model, and run the agent against them."""
     loan_id = read_loan_file(TINY_LOAN).loan.loan_id
-    alice = typed_actor("Alice")
+    sign_ins = saved_sign_ins(settings, "desk-agent")
+    sign_in = sign_ins(DEMO_ANALYST)
+    alice = (await sign_in.token("loanbook")).actor
     with _scripted_model() as model:
         async with serve_filings(settings) as filings, serve_loan_book(settings) as loan_book:
-            if not await McpFilings(filings, alice).list_filings(loan_id):
+            if not await McpFilings(filings, sign_in).list_filings(loan_id):
                 raise Refused(
                     "not_found",
                     f"The database has no filings for {loan_id}. "
@@ -189,12 +197,13 @@ async def demo_run(settings: Settings, _: argparse.Namespace) -> None:
             agent = SdkAgentRunner(
                 model,
                 ServerUrls(filings=filings, loan_book=loan_book),
+                sign_ins,
                 working_folder=settings.agent_folder,
             )
             loop = FilingLoop(
                 agent,
-                McpJobBook(loan_book, alice),
-                McpFilings(filings, alice),
+                McpJobBook(loan_book, sign_in),
+                McpFilings(filings, sign_in),
                 MemoryJobRecord(),
                 max_attempts=settings.step_max_attempts,
             )
@@ -202,10 +211,11 @@ async def demo_run(settings: Settings, _: argparse.Namespace) -> None:
 
 
 async def demo_review(settings: Settings, args: argparse.Namespace) -> None:
-    approver = typed_actor(args.name)
+    sign_in = saved_sign_ins(settings, "desk-web")(args.name)
+    approver = (await sign_in.token("loanbook")).actor
     async with serve_loan_book(settings) as loan_book:
         await demo.review(
-            McpApprovalBook(loan_book, approver),
+            McpApprovalBook(loan_book, sign_in),
             approver,
             read_loan_file(TINY_LOAN).loan.loan_id,
             input,
@@ -299,7 +309,7 @@ def build_parser() -> argparse.ArgumentParser:
         required=True, metavar="..."
     )
     command = tiny.add_parser(
-        "run", help="Alice has the agent propose changes, with a scripted model; free"
+        "run", help="alice has the agent propose changes, with a scripted model; free"
     )
     command.set_defaults(run=demo_run)
     command = tiny.add_parser("review", help="approve or reject what the agent proposed")
@@ -309,7 +319,7 @@ def build_parser() -> argparse.ArgumentParser:
         type=_name,
         required=True,
         metavar="NAME",
-        help="who decides; not Alice, who started the job",
+        help="who decides, by user name in Keycloak: somebody who has signed in, such as bob",
     )
     command.set_defaults(run=demo_review)
     return parser
@@ -345,10 +355,12 @@ def _run(command: Command, settings: Settings, args: argparse.Namespace) -> int:
         problem = f"refused ({refused.code}): {demo.printable(refused)}"
     except (
         AgentStopped,
-        DevIdentityOff,
+        KeycloakUnreachable,
         MissingPassword,
+        MissingSecret,
         NoDevUser,
         SeedConflict,
+        SignInNeeded,
         ToolCallFailed,
         UnreadableFiling,
     ) as error:

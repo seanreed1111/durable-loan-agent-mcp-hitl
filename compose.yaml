@@ -1,11 +1,11 @@
-# The whole desk: Postgres, the job API, two workers and the two MCP servers.
+# The whole desk: Postgres, Keycloak, the job API, two workers and the two MCP servers.
 #   docker compose run --build --rm migrate    creates the tables
 #   docker compose up --build --detach --wait  starts everything
 #   docker compose down                        stops it and keeps the data
 #   docker compose down --volumes              removes everything, the audit log included
 #
-# Each program gets the one database password that it needs, and no other. Only Postgres and the
-# job API have a published port, and only this computer can connect to it.
+# Each program gets the one database password that it needs, and no other. Only Postgres, Keycloak
+# and the job API have a published port, and only this computer can connect to it.
 name: loan-desk
 
 x-desk: &desk
@@ -19,6 +19,24 @@ x-database: &database
   DESK_DB_HOST: postgres
   DESK_DB_PORT: "5432"
   DESK_DB_NAME: ${DESK_DB_NAME:-desk}
+
+x-keycloak: &keycloak
+  DESK_KEYCLOAK_HOST: keycloak
+  DESK_KEYCLOAK_PORT: ${DESK_KEYCLOAK_PORT:-8080}
+
+# The API and the workers act for the person who started a job, as the program desk-agent. They get
+# that program's secret and its sign-ins, and nothing of desk-web's. So they can't approve.
+x-agent-sign-in: &agent-sign-in
+  DESK_AGENT_CLIENT_SECRET: ${DESK_AGENT_CLIENT_SECRET:?add this line from .env.example to .env}
+  DESK_SIGN_IN_FOLDER: /run/desk-sign-in
+
+x-agent-sign-ins: &agent-sign-ins
+  type: bind
+  source: ${DESK_SIGN_IN_FOLDER:-./.sign-in}/desk-agent
+  target: /run/desk-sign-in/desk-agent
+  read_only: true
+  bind:
+    create_host_path: false # or Docker would make it, and it would belong to root
 
 services:
   postgres:
@@ -38,6 +56,42 @@ services:
       timeout: 3s
       retries: 30
 
+  # Signs people in and says what they may do. It starts from desk-realm.json each time, in a
+  # database of its own that goes with the container: a new container ends every sign-in. The people
+  # keep their ids, which are in the loan book, because the file has them.
+  keycloak:
+    image: keycloak/keycloak:26.8.4 # Keycloak's own image, on Docker Hub
+    command: ["start-dev", "--import-realm"]
+    environment:
+      # The name that is in every token. The port has to be the same inside and outside.
+      KC_HOSTNAME: http://keycloak.localhost:${DESK_KEYCLOAK_PORT:-8080}
+      KC_HTTP_PORT: ${DESK_KEYCLOAK_PORT:-8080}
+      KC_HEALTH_ENABLED: "true"
+      # desk-realm.json refers to these three. There is no admin account, because nothing needs one.
+      DESK_AGENT_CLIENT_SECRET: ${DESK_AGENT_CLIENT_SECRET:?add this line from .env.example to .env}
+      DESK_WEB_CLIENT_SECRET: ${DESK_WEB_CLIENT_SECRET:?add this line from .env.example to .env}
+      DESK_DEMO_PASSWORD: ${DESK_DEMO_PASSWORD:?add this line from .env.example to .env}
+    volumes:
+      - ./deploy/keycloak/desk-realm.json:/opt/keycloak/data/import/desk-realm.json:ro
+    ports:
+      - "127.0.0.1:${DESK_KEYCLOAK_PORT:-8080}:${DESK_KEYCLOAK_PORT:-8080}" # only this computer
+    networks:
+      default:
+        aliases: [keycloak.localhost]
+    healthcheck:
+      # The image has no curl.
+      test:
+        - CMD
+        - bash
+        - -c
+        - >-
+          exec 3<>/dev/tcp/127.0.0.1/9000 &&
+          printf 'GET /health/ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' >&3 &&
+          grep -q '"status": "UP"' <&3
+      interval: 3s
+      timeout: 3s
+      retries: 60
+
   migrate:
     <<: *desk
     command: ["desk", "db", "migrate"]
@@ -56,11 +110,10 @@ services:
     <<: *desk
     command: ["desk", "serve", "filings", "--container-name", "filings-mcp"]
     environment:
-      <<: *database
+      <<: [*database, *keycloak]
       DESK_FILINGS_DB_PASSWORD: ${DESK_FILINGS_DB_PASSWORD}
-      DESK_ALLOWS_DEV_IDENTITY: ${DESK_ALLOWS_DEV_IDENTITY:-false}
     healthcheck: &answers
-      # Any answer will do. Without a name in the request, it is a refusal.
+      # Any answer will do. Without a token in the request, it is a refusal.
       test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8101), 2)"]
       interval: 2s
       timeout: 3s
@@ -70,9 +123,8 @@ services:
     <<: *desk
     command: ["desk", "serve", "loanbook", "--container-name", "loanbook-mcp"]
     environment:
-      <<: *database
+      <<: [*database, *keycloak]
       DESK_LOANBOOK_DB_PASSWORD: ${DESK_LOANBOOK_DB_PASSWORD}
-      DESK_ALLOWS_DEV_IDENTITY: ${DESK_ALLOWS_DEV_IDENTITY:-false}
       DESK_ALLOWS_SELF_APPROVAL: ${DESK_ALLOWS_SELF_APPROVAL:-false}
     healthcheck:
       <<: *answers
@@ -82,7 +134,7 @@ services:
     <<: *desk
     command: ["desk", "serve", "api", "--container-name", "api"]
     environment:
-      <<: *database
+      <<: [*database, *keycloak, *agent-sign-in]
       DESK_API_DB_PASSWORD: ${DESK_API_DB_PASSWORD}
       DESK_DEV_USER: ${DESK_DEV_USER:?add this line from .env.example to .env}
       DESK_FILINGS_URL: http://filings-mcp:8101/mcp
@@ -91,10 +143,13 @@ services:
       DESK_MAX_USD_PER_JOB: ${DESK_MAX_USD_PER_JOB:-20}
       DESK_MAX_USD_PER_CREDIT_PERIOD: ${DESK_MAX_USD_PER_CREDIT_PERIOD:-60}
       DESK_CREDIT_PERIOD_START_DAY: ${DESK_CREDIT_PERIOD_START_DAY:-1}
+    volumes: [*agent-sign-ins]
     ports:
       - "127.0.0.1:${DESK_API_PORT:-8000}:8000" # only this computer can connect
     depends_on:
       <<: *after-migrate
+      keycloak:
+        condition: service_healthy
       filings-mcp:
         condition: service_healthy
     healthcheck:
@@ -105,7 +160,7 @@ services:
     <<: *desk
     command: ["desk", "worker"]
     environment:
-      <<: *database
+      <<: [*database, *keycloak, *agent-sign-in]
       DESK_WORKER_DB_PASSWORD: ${DESK_WORKER_DB_PASSWORD}
       DESK_FILINGS_URL: http://filings-mcp:8101/mcp
       DESK_LOANBOOK_URL: http://loanbook-mcp:8102/mcp
@@ -121,6 +176,7 @@ services:
       DESK_ALLOWS_FAULT_INJECTION: ${DESK_ALLOWS_FAULT_INJECTION:-false}
       DESK_FAULT_POINT: ${DESK_FAULT_POINT:-}
       DESK_FAULT_DOCUMENT_ID: ${DESK_FAULT_DOCUMENT_ID:-}
+    volumes: [*agent-sign-ins]
     # If one is killed, the other takes over its job. Docker doesn't restart it: there is no
     # restart policy, on purpose, so that nothing here depends on one.
     deploy:
@@ -132,6 +188,8 @@ services:
     stop_grace_period: 40s
     depends_on:
       <<: *after-migrate
+      keycloak:
+        condition: service_healthy
       filings-mcp:
         condition: service_healthy
       loanbook-mcp:

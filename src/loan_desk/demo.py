@@ -102,7 +102,7 @@ async def review(
     allows_self_approval: bool = False,
 ) -> None:
     """Show each pending proposal, oldest filing first, and send in what the approver decides."""
-    say(f"Reviewing as {approver.name}. The name is typed, and nothing checks it yet.")
+    say(f"Reviewing as {printable(approver.name)}, who has signed in.")
     decided = 0
     while pending := await loan_book.get_change_sets(loan_id, status="pending"):
         change_set = pending[0]  # read again every time: a decision can change what comes next
@@ -248,11 +248,10 @@ async def show_terms(loan_book: LoanBook, loan: Loan, as_of: dt.date, say: Say) 
         say(f"  {printable(term.term_label)}, {printable(term.facility_name)}")
         say(_field("Value", term.value))
         say(_field("In force", _period(term)))
-        say(_field("Approved", f"by {term.approved_by_name}, {show_time(term.approved_at)}"))
+        typed = "" if term.approver_signed_in else " (a typed name, from before sign-in)"
+        say(_field("Approved", f"by {term.approved_by_name}{typed}, {show_time(term.approved_at)}"))
         say(_field("Source", f"{term.document_id}, section {term.source_section}"))
         say(_field("Quote", _quoted(term.source_quote)))
-    say("")
-    say("Approver names were typed. Nothing checks them until sign-in exists.")
 
 
 def _period(term: LoanTerm) -> str:

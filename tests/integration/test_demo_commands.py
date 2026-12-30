@@ -13,6 +13,7 @@ import pytest
 from loan_desk.cli import main
 from loan_desk.settings import Settings
 from tests.support import ROOT
+from tests.support.fake_keycloak import FakeKeycloak
 
 pytestmark = pytest.mark.integration
 
@@ -39,10 +40,13 @@ class Shell:
 @pytest.fixture
 def shell(
     settings: Settings,
+    keycloak: FakeKeycloak,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> Shell:
+    keycloak.save_sign_in(tmp_path / ".sign-in", "alice", "desk-agent")
+    keycloak.save_sign_in(tmp_path / ".sign-in", "dana", "desk-web")
     (tmp_path / "loans").symlink_to(ROOT / "loans")
     (tmp_path / ".env").write_text(
         f"DESK_DB_HOST={settings.db_host}\n"
@@ -53,7 +57,9 @@ def shell(
         "DESK_FILINGS_DB_PASSWORD=filings-FAKEFAKEFAKE\n"
         "DESK_API_DB_PASSWORD=api-FAKEFAKEFAKE\n"
         "DESK_WORKER_DB_PASSWORD=worker-FAKEFAKEFAKE\n"
-        "DESK_ALLOWS_DEV_IDENTITY=true\n"
+        f"DESK_KEYCLOAK_PORT={keycloak.port}\n"
+        "DESK_AGENT_CLIENT_SECRET=agent-FAKEFAKEFAKE\n"
+        "DESK_WEB_CLIENT_SECRET=web-FAKEFAKEFAKE\n"
         f"DESK_AGENT_FOLDER={tmp_path}/agent\n"
     )
     monkeypatch.chdir(tmp_path)
@@ -75,7 +81,7 @@ def test_the_whole_demo(seeded: Shell) -> None:
 
     code, shown = seeded("demo review --as Dana", APPROVE_ALL)
     assert code == 0
-    assert "The name is typed, and nothing checks it yet." in shown
+    assert "Reviewing as Dana, who has signed in." in shown
     assert "Done: 3 filings decided." in shown
     assert "3 approved, 0 rejected. Minimum liquidity changes on 2026-08-15." in shown
     new = shown.split("Maturity date, Incremental Term Loan")[1].split("Old value")[0]
@@ -90,7 +96,7 @@ def test_the_whole_demo(seeded: Shell) -> None:
     assert "amendment-2, section 1" in maturity
     quote = 'From June 1, 2026, "Maturity Date" means, for the Initial Term Loan, June 30, 2029.'
     assert quote in " ".join(maturity.split())
-    assert "Nothing checks them until sign-in exists." in shown
+    assert "typed name" not in shown
 
     before = seeded("loan terms --as-of 2025-06-01")[1]
     assert "2025-03-14 to 2026-05-31" in before
@@ -108,8 +114,20 @@ def test_running_everything_twice_changes_nothing(seeded: Shell) -> None:
     assert seeded("loan terms") == terms
 
 
-def test_the_person_who_started_the_job_cant_review_it(seeded: Shell) -> None:
+def test_the_person_who_started_the_job_cant_review_it(
+    seeded: Shell, keycloak: FakeKeycloak
+) -> None:
     seeded("demo run")
+    code, shown = seeded("demo review --as alice", APPROVE_ALL)
+    assert code == 1
+    assert "alice isn't signed in for desk-web." in shown
+    keycloak.save_sign_in(seeded.folder / ".sign-in", "alice", "desk-web")
+    code, shown = seeded("demo review --as alice", APPROVE_ALL)
+    assert code == 1
+    assert "alice can't have loanbook:approve: that needs the role approver" in shown
+
+    subject, name, roles = keycloak.people["alice"]
+    keycloak.people["alice"] = (subject, name, roles | {"approver"})
     code, shown = seeded("demo review --as ALICE", APPROVE_ALL)
     assert code == 1
     assert "refused (self_approval)" in shown
@@ -159,11 +177,17 @@ def test_what_is_missing_is_explained(shell: Shell) -> None:
     assert "desk loan seed loans/tiny-loan.toml" in shell("demo run")[1]
     assert "adds one" in shell("loan terms")[1]
     env = (shell.folder / ".env").read_text()
-    (shell.folder / ".env").write_text(env.replace("DESK_ALLOWS_DEV_IDENTITY", "UNUSED"))
-    for command in ("demo run", "demo review --as Dana", "serve filings"):
+    for change, command, expected in (
+        (("DESK_AGENT_CLIENT_SECRET", "UNUSED"), "demo run", "DESK_AGENT_CLIENT_SECRET is not set"),
+        (("DESK_WEB_CLIENT_SECRET", "UNUSED"), "demo review --as Dana", "DESK_WEB_CLIENT_SECRET"),
+        (("agent-FAKE", "wrong-FAKE"), "demo run", "Is its secret in .env the one"),
+        (("DESK_KEYCLOAK_PORT=", "DESK_KEYCLOAK_PORT=9 #"), "demo run", "Keycloak doesn't answer"),
+    ):
+        (shell.folder / ".env").write_text(env.replace(*change))
         code, shown = shell(command)
         assert code == 1
-        assert "DESK_ALLOWS_DEV_IDENTITY isn't true" in shown
+        assert expected in shown
+        assert "FAKEFAKEFAKE" not in shown
     for change, expected in (
         (("loanbook-FAKE", "wrong-FAKE"), "can't sign in to Postgres"),
         (("DESK_LOANBOOK_DB_PASSWORD", "UNUSED"), "DESK_LOANBOOK_DB_PASSWORD is not set"),

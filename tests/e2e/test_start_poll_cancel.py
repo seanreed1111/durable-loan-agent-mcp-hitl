@@ -5,6 +5,7 @@ It needs a stack with the tiny loan and no job yet:
     docker compose run --build --rm migrate
     uv run desk loan seed loans/tiny-loan.toml
     docker compose up --build --detach --wait
+    uv run python -m tests.support.keycloak_sign_in
     uv run pytest -m compose
 """
 
@@ -35,8 +36,8 @@ def test_start_poll_cancel_and_approve(client: httpx2.Client) -> None:
 
     job = start(client).headers["Location"]
     follow(client, job, "waiting_for_person")
-    review = run("desk", "demo", "review", "--as", "Dana", typed=APPROVE_ALL)
+    review = run("desk", "demo", "review", "--as", "bob", typed=APPROVE_ALL)
     assert "Done: 3 filings decided." in review
     assert client.post(f"{job}/resume").status_code == 202
     follow(client, job, "succeeded")
-    assert "by Dana" in run("desk", "loan", "terms")
+    assert "by bob, " in run("desk", "loan", "terms")

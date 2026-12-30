@@ -87,7 +87,7 @@ _WRITTEN_TERMS = """
 SELECT v.facility_id, f.name AS facility_name, v.term_key, d.label AS term_label, v.value,
        lower(v.valid) AS starts, upper(v.valid) AS ends,
        s.document_id, c.source_section, c.source_quote, c.quotes_deleted_text,
-       v.approved_by_name, v.approved_at
+       v.approved_by_name, v.approved_by NOT LIKE 'typed:%' AS approver_signed_in, v.approved_at
 FROM loanbook.term_versions v
 JOIN loanbook.facilities f USING (loan_id, facility_id)
 JOIN loanbook.term_definitions d USING (term_key)
@@ -281,7 +281,7 @@ class PostgresLoanBook:
             filing = await self._find_filing(loan_id, document_id)
             await _lock_loan(conn, loan_id)
             await _check_is_newest_run(conn, actor, job_id, epoch)
-            await _check_job_has_one_loan(conn, job_id, loan_id)
+            await _check_job_has_one_loan(conn, actor, job_id, loan_id)
 
             existing = await _find_change_set(conn, actor, job_id, loan_id, document_id)
             if existing is not None:
@@ -342,7 +342,7 @@ class PostgresLoanBook:
             filing = await self._find_filing(loan_id, document_id)
             await _lock_loan(conn, loan_id)
             await _check_is_newest_run(conn, actor, job_id, epoch)
-            await _check_job_has_one_loan(conn, job_id, loan_id)
+            await _check_job_has_one_loan(conn, actor, job_id, loan_id)
             existing = await _find_change_set(conn, actor, job_id, loan_id, document_id)
 
             if has_no_changes:
@@ -516,6 +516,13 @@ class PostgresLoanBook:
             raise Refused("payload_changed", "The proposal isn't the one you were shown.")
         if any(line.status == "stale" for line in change_set.lines):
             raise Refused("needs_redo", "An earlier decision made part of this out of date.")
+        approves = any(line.is_approved for line in decision.lines)
+        if approves and change_set.proposed_by.startswith("typed:"):
+            raise Refused(
+                "self_approval",
+                f"{change_set.proposed_by_name} only typed that name, before people had to sign "
+                "in, so it could have been you. This proposal can only be rejected.",
+            )
         if change_set.proposed_by == actor.subject and not self._allows_self_approval:
             raise Refused(
                 "self_approval",
@@ -578,15 +585,17 @@ async def _check_is_newest_run(
         )
 
 
-async def _check_job_has_one_loan(conn: AsyncConnection, job_id: UUID, loan_id: str) -> None:
+async def _check_job_has_one_loan(
+    conn: AsyncConnection, actor: Actor, job_id: UUID, loan_id: str
+) -> None:
     other = await conn.scalar(
         text(
             """
             SELECT loan_id FROM loanbook.change_sets
-            WHERE job_id = :job_id AND loan_id <> :loan_id LIMIT 1
+            WHERE proposed_by = :subject AND job_id = :job_id AND loan_id <> :loan_id LIMIT 1
             """
         ),
-        {"job_id": job_id, "loan_id": loan_id},
+        {"subject": actor.subject, "job_id": job_id, "loan_id": loan_id},
     )
     if other is not None:
         raise Refused("wrong_loan", f"This job is for {other}, so it can't propose for {loan_id}.")

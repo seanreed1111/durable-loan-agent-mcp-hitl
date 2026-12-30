@@ -14,7 +14,9 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from loan_desk import __version__
 from loan_desk.api import jobs
-from loan_desk.api.desk import Desk
+from loan_desk.api.desk import Desk, typed_person
+from loan_desk.auth.file_token_source import saved_sign_ins
+from loan_desk.auth.verifier import KeycloakUnreachable
 from loan_desk.clock import SystemClock
 from loan_desk.db import open_engine
 from loan_desk.jobs.control import KeyReused, LoanIsBusy, NotYours
@@ -22,8 +24,8 @@ from loan_desk.jobs.queue import ProcrastinateQueue
 from loan_desk.jobs.spend import SpendLimitReached, SpendLimits
 from loan_desk.jobs.states import MoveRefused, NoSuchJob
 from loan_desk.mcp_client import McpFilings, ToolCallFailed
-from loan_desk.mcp_servers.identity import typed_actor
 from loan_desk.mcp_servers.serving import allowed_hosts, listen
+from loan_desk.ports import SignInNeeded
 from loan_desk.settings import Settings
 
 logger = structlog.get_logger()
@@ -75,6 +77,12 @@ def create_app(desk: Desk, *, container_name: str | None = None) -> FastAPI:
             {"detail": "The filings server doesn't answer. Try again in a moment."}, status_code=503
         )
 
+    @app.exception_handler(SignInNeeded)
+    @app.exception_handler(KeycloakUnreachable)
+    async def no_sign_in(_: Request, error: Exception) -> JSONResponse:
+        logger.warning("no_token", problem=str(error))
+        return JSONResponse({"detail": str(error)}, status_code=503)
+
     return app
 
 
@@ -84,10 +92,11 @@ async def serve_api(
 ) -> AsyncGenerator[str]:
     if settings.dev_user is None:
         raise NoDevUser(
-            "DESK_DEV_USER isn't set. Until sign-in exists, the job API takes every request to be "
-            "from that person. Add DESK_DEV_USER=Alice to .env."
+            "DESK_DEV_USER isn't set. Until people can sign in on a page, the job API takes every "
+            "request to be from that person. Add DESK_DEV_USER=Alice to .env."
         )
-    person = typed_actor(settings.dev_user)
+    person = typed_person(settings.dev_user)
+    sign_in = saved_sign_ins(settings, "desk-agent")(person.name)
     async with open_engine(settings, "desk_api") as engine:
         async with engine.connect() as conn:  # a wrong password shows now, not at a request
             await conn.execute(text("SELECT FROM desk.jobs LIMIT 1"))
@@ -95,7 +104,7 @@ async def serve_api(
             engine=engine,
             queue=ProcrastinateQueue(),
             limits=SpendLimits.of(settings, SystemClock()),
-            filings=McpFilings(settings.filings_url, person),
+            filings=McpFilings(settings.filings_url, sign_in),
             person=person,
         )
         app = create_app(desk, container_name=container_name)

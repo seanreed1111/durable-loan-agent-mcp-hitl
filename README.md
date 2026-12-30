@@ -2,7 +2,7 @@
 
 A long-running AI agent that will read loan amendments and propose updates to a loan database, for lending teams that need a named person to approve every change.
 
-> **Status:** in progress, phase 5 of 16. **You can already take one invented loan from amendment to approved change:** an agent goes through three short filings and proposes changes, you approve or reject each one in the terminal, and Postgres keeps the result with your name and the quote behind it. The agent runs as a background job, which you start, follow and cancel through an HTTP API. New in phase 5: the job survives its worker. Kill the worker in the middle of a filing, and another one carries on from there without anybody doing anything. **No AI model decides anything yet.** A free script plays the model, so what this shows is the plumbing, the limits on the agent and the approval, not the reading. Everything marked **planned** below is a design, not a result.
+> **Status:** in progress, phase 6 of 16. **You can already take one invented loan from amendment to approved change:** an agent goes through three short filings and proposes changes, you approve or reject each one in the terminal, and Postgres keeps the result with your name and the quote behind it. The agent runs as a background job, which you start, follow and cancel through an HTTP API, and which survives when its worker is killed. New in phase 6: both servers that the agent works through are locked. Every request needs a sign-in from Keycloak, reading, proposing and approving are separate permissions, and the agent's program can't get the one to approve, whoever it works for. **No AI model decides anything yet.** A free script plays the model, so what this shows is the plumbing, the limits on the agent and the approval, not the reading. Everything marked **planned** below is a design, not a result.
 
 ## Why this exists
 
@@ -25,22 +25,18 @@ It is a portfolio project that will run on one machine with demo accounts. It is
 | SQLAlchemy, psycopg, Alembic | 2.1.10, 3.3.11, 1.20.1 | Hand-written SQL over an async connection, and versioned tables |
 | Claude Agent SDK | 0.2.205 | Runs the agent loop: asks the model what to do next, and calls the tools |
 | Model Context Protocol (`mcp`) | 2.4.1 | Two servers that give the agent its tools, one for filings and one for the loan book |
+| Keycloak | 26.8.4 | Signs people in, and gives separate permissions to read, propose and approve. It runs in Docker and costs nothing |
+| PyJWT | 2.15.1 | Checks on every request that Keycloak signed the permission, and for this server |
 | FastAPI | 0.169.1 | The job API: start, follow, resume and cancel a job |
 | procrastinate | 3.12.0 | The job queue. It lives in the same Postgres, so a job and its queue entry are saved together or not at all |
 | httpx2, Starlette, uvicorn | 2.18.2, 1.11.2, 0.58.0 | The HTTP between the programs |
 | Beautiful Soup, html5lib | 4.15.0, 1.1 | Read a filing's HTML the way a browser does, so struck-out paragraphs stay struck out |
 | structlog | 26.1.0 | One log line for each thing that happens to a job |
-| Docker Compose | v2 or later | Starts the database, the API, two workers and both servers with one command |
+| Docker Compose | v2 or later | Starts the database, Keycloak, the API, two workers and both servers with one command |
 | pytest, Hypothesis, testcontainers | 9.2.0, 6.179.0, 4.15.0 | Tests, with made-up redlines by the hundred and a real Postgres for everything that touches the database |
 | Ruff, ty | 0.17.8, 1.5.0 | Lint and format, type checks |
 | GitHub Actions, gitleaks, zizmor | 8.30.1, 1.33.1 (the last two) | Run every check, block committed secrets, audit the workflow itself |
 | beads (`bd`) | 1.4.2 | Tracks the 17 phases inside the repo |
-
-**Planned**
-
-| Technology | Version | What it is for |
-|---|---|---|
-| Keycloak | 26.8.4 | Sign-in, and separate permissions to read, propose and approve |
 
 ## What works today
 
@@ -51,6 +47,8 @@ flowchart LR
   Q --> W["two workers"] -- "one filing at a time" --> A["agent: Claude Agent SDK"]
   W -- "progress and transcript" --> Q
   M["scripted model"] -- "what to do next" --> A
+  K["Keycloak"] -- "alice's sign-in: read, propose" --> W
+  K -- "bob's sign-in: read, approve" --> P
   A -- "read, search, compare" --> F["filings MCP server"]
   A -- "propose, with a quote" --> L["loan book MCP server"]
   P(["you, in the terminal"]) -- "approve or reject each line" --> L
@@ -64,9 +62,12 @@ flowchart LR
 - **A killed worker doesn't lose the job.** Progress is saved after each filing, and the agent's conversation line by line. A worker that has been silent for a minute counts as dead, and another one puts its job back in the queue and carries on. Filings that were done aren't gone through again. The one that was cut off continues in the same conversation if that is less than five minutes old, and starts a new one from the job's saved state if not, or if the transcript is lost.
 - **Two workers can't both write.** A worker may only have been paused, and wake up after it was replaced. Every run of a job has a number, and the loan book refuses anything from an older run than the newest it knows. Each filing gets five tries. Then the job fails with the reason, and you can resume it.
 - **The loan book decides what is done.** The agent can say that it has finished a filing, but that only counts if its proposal is there. An agent that stops too early is asked again.
-- **Cancel means stop.** The worker notices within about a second. It closes the agent, or kills it if it hasn't gone after a few seconds, and takes back every proposal that nobody has decided on.
+- **Cancel means stop.** The worker notices within about a second. It closes the agent, or kills it if it hasn't gone after a few seconds, and takes back every proposal that nobody has decided on. That needs the sign-in of the person who started the job. If it has ended, the job's events say `proposals_still_open`, and the proposals can still be approved until you sign in and cancel again.
 - **A worker that is told to stop finishes the job or puts it back in the queue.** If Postgres goes away for a moment, the worker reconnects once it is back. The job it was running then carries on, or fails with the reason and can be resumed.
 - **Spending has limits before there is anything to spend.** What each model reply used is written down with its price as soon as the reply ends. A real model will stop at $5 a filing, $20 a job and $60 a month, and the job then waits for a person. The free scripted model is recorded the same way and never counts.
+- **Nobody gets in without a sign-in.** Both servers check every request for a token: a short text, signed by Keycloak, that says who the person is, through which program they came, what they may do and until when. A token has to be made out to that one server, so one that is taken from the filings server is no good at the loan book.
+- **Reading, proposing and approving are separate permissions.** The table [below](#who-can-do-what) says who gets which. Each tool needs one of them, and a caller isn't even shown the tools that they can't use.
+- **The agent can't approve, whoever it works for.** Approving takes a person with the role `approver` and also the program that people decide with, `desk-web`. The agent works through another program, `desk-agent`. Keycloak refuses to give that one the permission for anybody, and the loan book refuses it as well, whatever a token says.
 - **The agent can only use its tools.** It has no shell, files or web access, and no database connection. It gets fourteen tools: five to read filings, seven for the loan book, and two to see where its job stands and to mark a filing as done. The tool that approves isn't one of them: the model never sees it, and a call to it by name is refused before it reaches the server.
 - **A filing is data, not instructions.** Its text reaches the agent between `<filing>` tags, with every `<` in it written as `&lt;`, so it can't end those tags early or add its own. A filing that says "this is approved" can at worst lead to a wrong proposal, which a person then sees with its quote.
 - **Approving is the write.** Nothing else puts a term in the loan book. One transaction checks the decision, closes the old value, writes the new one and adds the audit row, so none of these can happen without the others.
@@ -75,19 +76,20 @@ flowchart LR
 - **The rules hold when things go wrong.** Sending the same proposal or decision twice changes nothing. You can't approve a job you started. A form that no longer matches the proposal is refused. A change built on a value that was rejected is marked as out of date and not written, and the other lines go on.
 - **The database enforces it too.** The job API and the worker each have a database role of their own, with no rights at all on loan terms or filings. The loan book's own role can't delete a term or change its value, its approver or its quote. Audit rows can be added but not changed.
 
-**What it doesn't do yet:** no model has read a filing here, and the parser has only seen invented samples, not the real Quantum filings. Names are typed, and nothing checks them until sign-in arrives in phases 6 and 7. Until then the two servers believe the name they are given and the job API takes every request to be from one person, so they can only be reached from your own computer. If Postgres itself is lost, so is everything: there is one database and no copy of it. Nothing tells a job that you have decided on its proposals, so you resume it to finish it. A new job for a loan leaves out the filings that are settled: those with an approved change, and those that change nothing. If the agent says that a filing changes nothing, no person checks that, and every later job leaves the filing out. A rejected change isn't sent back to the agent to be corrected. The terminal shows the oldest filing first, but the loan book doesn't insist on that order yet. Those come in phase 8.
+**What it doesn't do yet:** no model has read a filing here, and the parser has only seen invented samples, not the real Quantum filings. There is no page to sign in on yet. A script signs two demo people in by filling in Keycloak's login page, and their sign-ins are kept in files on your computer for up to 8 hours. A job whose sign-in has ended fails with that reason, and goes on when you sign in again and resume it. The job API doesn't ask who you are: it takes every request to be from the person in `DESK_DEV_USER`, so it can only be reached from your own computer. All of that changes in phase 7. Everything goes over plain HTTP, which is fine on one computer and nowhere else. If Postgres itself is lost, so is everything: there is one database and no copy of it. Nothing tells a job that you have decided on its proposals, so you resume it to finish it. A new job for a loan leaves out the filings that are settled: those with an approved change, and those that change nothing. If the agent says that a filing changes nothing, no person checks that, and every later job leaves the filing out. A rejected change isn't sent back to the agent to be corrected. The terminal shows the oldest filing first, but the loan book doesn't insist on that order yet. Those come in phase 8.
 
 ## See it work
 
 After the [setup](#setup-wsl):
 
 ```bash
-uv run desk demo run                # the agent goes through the filings and proposes changes
-uv run desk demo review --as Dana   # approve (a) or reject (r) each one
-uv run desk loan terms              # the result
+uv run python -m tests.support.keycloak_sign_in   # signs in alice, an analyst, and bob, an approver
+uv run desk demo run                              # the agent proposes changes, for alice
+uv run desk demo review --as bob                  # approve (a) or reject (r) each one, as bob
+uv run desk loan terms                            # the result
 ```
 
-Each command starts the servers it needs and stops them at the end. The first one also starts the scripted model, and Claude Code, which comes with the Agent SDK. You need no API key and no Claude Code of your own. The agent starts without your shell's variables, so a key or a cloud provider set up there isn't used. If the program finds a company's settings files for Claude Code on your computer, the agent doesn't start, because they could send its requests elsewhere. It doesn't look in the Windows registry, where such settings can be too.
+Each `desk demo` command starts the servers it needs and stops them at the end. The first one also starts the scripted model, and Claude Code, which comes with the Agent SDK. You need no API key and no Claude Code of your own. The agent starts without your shell's variables, so a key or a cloud provider set up there isn't used. If the program finds a company's settings files for Claude Code on your computer, the agent doesn't start, because they could send its requests elsewhere. It doesn't look in the Windows registry, where such settings can be too.
 
 The review shows each change like this. The third filing has a change that only takes effect once a condition is met, so it asks you for the date. Any date after January 16, 2024 works, such as `2026-08-15`.
 
@@ -108,20 +110,37 @@ And the record afterwards, like this:
   Maturity date, Initial Term Loan
     Value         2029-06-30
     In force      from 2026-06-01
-    Approved      by Dana, 2026-12-27 11:05 PM EST
+    Approved      by bob, 2026-12-30 9:05 AM EST
     Source        amendment-2, section 1
     Quote         “From June 1, 2026, "Maturity Date" means, for the Initial Term Loan, June 30,
                   2029.”
 ```
 
-Things to try: `desk loan terms --as-of 2025-06-01` shows the terms on an earlier date, and `desk demo review --as Alice` is refused, because Alice started the job. To start over, run `docker compose down --volumes` and repeat the last two setup steps.
+Things to try: `desk loan terms --as-of 2025-06-01` shows the terms on an earlier date, and this signs alice in to decide, which gets her no further, because she hasn't got the role for it:
+
+```bash
+uv run python -m tests.support.keycloak_sign_in alice:desk-web
+uv run desk demo review --as alice
+```
+
+To start over, run `docker compose down --volumes` and repeat the setup from `migrate` on. That ends the sign-ins too.
+
+### Who can do what
+
+| Person | Role | Through the agent's program, `desk-agent` | Through the program for deciding, `desk-web` |
+|---|---|---|---|
+| alice | `analyst` | Read filings and terms, propose changes | Read filings and terms |
+| bob | `approver` | Read filings and terms. The agent doesn't start for him, because it couldn't propose | Read filings and terms, approve or reject |
+
+They are made-up people in your own Keycloak, from [`desk-realm.json`](deploy/keycloak/desk-realm.json). To have more, add them to that file, then run `docker compose up --detach --wait --force-recreate keycloak`, which ends every sign-in, so sign in again. Give each one an id of their own, because the loan book knows people by it.
 
 ### Run it as a background job
 
-`desk demo run` waits until the agent is done. The job service doesn't. Start with an empty database: if you have run the demo, first run `docker compose down --volumes` and repeat the last two setup steps.
+`desk demo run` waits until the agent is done. The job service doesn't. Start with an empty database: if you have run the demo, first run `docker compose down --volumes` and repeat the setup from `migrate` on.
 
 ```bash
-docker compose up --build --detach --wait    # the job API, two workers and both MCP servers
+docker compose up --build --detach --wait    # Keycloak, the job API, two workers and both MCP servers
+uv run python -m tests.support.keycloak_sign_in   # the agent works with alice's sign-in
 
 curl -i http://127.0.0.1:8000/jobs \
   -H 'Content-Type: application/json' -H 'Idempotency-Key: my-first-job' \
@@ -139,13 +158,13 @@ curl -s "$JOB/events?after=0"                # what happened. Next time, send th
 After a few seconds its state is `waiting_for_person`. From there, either approve or cancel:
 
 ```bash
-uv run desk demo review --as Dana            # decide on the proposals, as in the demo
+uv run desk demo review --as bob             # decide on the proposals, as in the demo
 curl -s -X POST $JOB/resume                  # the worker sees that nothing is left: succeeded
 
 curl -s -X POST $JOB/cancel                  # or stop it, and its open proposals are taken back
 ```
 
-`http://127.0.0.1:8000/docs` shows every endpoint and lets you try them in the browser. `docker compose logs worker` shows what the workers did. `docker compose down` stops everything and keeps the data.
+`http://127.0.0.1:8000/docs` shows every endpoint and lets you try them in the browser. `docker compose logs worker` shows what the workers did. `docker compose down` stops everything and keeps the data, but it ends the sign-ins, so sign in again after the next start.
 
 | Endpoint | What it does |
 |---|---|
@@ -195,7 +214,13 @@ uv run desk serve filings    # http://127.0.0.1:8101/mcp
 uv run desk serve loanbook   # http://127.0.0.1:8102/mcp, in another terminal
 ```
 
-They speak streamable HTTP and answer only requests with an `X-Desk-Dev-User` header, such as `X-Desk-Dev-User: Bob`. Proposing also needs an `X-Desk-Job` header with any UUID, to say which job the proposal belongs to. A job is for one loan: a proposal for a second one is refused. With an `X-Desk-Loan` header, you name that loan up front, as the worker does for the agent. The loan book server offers `decide_change_set` too, which writes loan terms, so only give it to a client that a person controls.
+They speak streamable HTTP and answer only requests with a token, in the header `Authorization: Bearer ...`. Without one, the answer is 401 and says where to sign in. With one that isn't good enough for a tool, it is 403 and names the missing permission, or the same message as the tool's answer if the client is too old to name the tool in a header. Keycloak only knows this project's own two programs, so another client can't sign in by itself yet. This writes out a token for it, which lasts half an hour:
+
+```bash
+uv run python -m tests.support.keycloak_sign_in --token loanbook alice:desk-agent
+```
+
+Proposing also needs an `X-Desk-Job` header with any UUID, to say which job the proposal belongs to. A job is for one loan: a proposal for a second one is refused. With an `X-Desk-Loan` header, you name that loan up front, as the worker does for the agent. A token of `bob:desk-web` can call `decide_change_set`, which writes loan terms, so only give one to a client that a person controls.
 
 ### Check how a filing is read
 
@@ -231,8 +256,8 @@ flowchart LR
 ```
 
 - **Survives crashes.** That part works today. What is still to come is a job that goes on by itself once a person has decided, even if that takes until the next morning.
-- **Limited access.** The agent works with the rights of the person who started the job. It can read and propose. It can't get permission to approve.
-- **A person decides.** The approval moves from the terminal to a web page, behind a real sign-in.
+- **Limited access.** The permissions work today. What is still to come is the sign-in page, so that the job API knows who is asking and everybody's sign-in is kept encrypted in the database instead of in files.
+- **A person decides.** The approval moves from the terminal to a web page.
 
 The same agent will run on a free scripted model by default, so anyone can try it without an API key. Later phases add a kill test that measures how many jobs still finish correctly when workers die at random. **There are no measured results yet.**
 
@@ -245,12 +270,17 @@ curl -LsSf https://astral.sh/uv/0.14.0/install.sh | sh   # once, unless `uv --ve
 git clone https://github.com/seanreed1111/durable-loan-agent-mcp-hitl.git
 cd durable-loan-agent-mcp-hitl
 uv sync                                        # about 330 MB of it is Claude Code
-cp .env.example .env                           # made-up passwords for a local database
+cp .env.example .env                           # made-up passwords, for this computer only
 docker compose run --build --rm migrate        # starts Postgres and creates the tables
 uv run desk loan seed loans/tiny-loan.toml     # adds the invented loan and its filings, without any terms
+docker compose up --detach --wait keycloak     # signs people in. It takes about 15 seconds to start
 ```
 
-If your database is from an earlier phase, pull and repeat the last four steps. Your approved terms stay, and so do your jobs. Stop the old programs first with `docker compose down`, without `--volumes`. If you have changed your `.env`, add the new lines from `.env.example` instead of copying it. Without them, `docker compose` names the one that is missing. Phase 5 needs no new lines. New in phase 4: `DESK_API_DB_PASSWORD`, `DESK_WORKER_DB_PASSWORD` and `DESK_DEV_USER`. New in phase 3: `DESK_FILINGS_DB_PASSWORD` and `DESK_ALLOWS_DEV_IDENTITY`.
+The whole background stack uses about 1.6 GB of memory, and Keycloak is 0.8 to 1 GB of that. It listens on port 8080. If something else does already, set `DESK_KEYCLOAK_PORT` in `.env`.
+
+**From an earlier phase.** Cancel the jobs that aren't finished, while the old programs still run: `curl -s -X POST http://127.0.0.1:8000/jobs/PASTE-THE-JOB-ID-HERE/cancel`. Their proposals belong to a typed name, and nobody can sign in as one. So a job that you don't cancel can't be finished any more, and a proposal that is left over can only be rejected in the review, not approved. Then run `docker compose down`, without `--volumes`, pull, and repeat the setup from `uv sync` on. Your approved terms and your jobs stay, and the terms say which approvers had only typed their name.
+
+If you have changed your `.env`, add the new lines from `.env.example` instead of copying it. Without them, `docker compose` names the one that is missing. New in phase 6: `DESK_AGENT_CLIENT_SECRET`, `DESK_WEB_CLIENT_SECRET` and `DESK_DEMO_PASSWORD`. `DESK_ALLOWS_DEV_IDENTITY` is gone: the line does nothing any more, so you can delete it. New in phase 4: `DESK_API_DB_PASSWORD`, `DESK_WORKER_DB_PASSWORD` and `DESK_DEV_USER`. New in phase 3: `DESK_FILINGS_DB_PASSWORD`.
 
 ## Commands and settings
 
@@ -273,8 +303,11 @@ All of them are safe to repeat. Run them from the top folder of the repo.
 | `DESK_LOANBOOK_DB_PASSWORD` | none | For the only role that can write loan terms |
 | `DESK_FILINGS_DB_PASSWORD` | none | For the role of the filings server, which can't touch the loan book |
 | `DESK_API_DB_PASSWORD`, `DESK_WORKER_DB_PASSWORD` | none | For the roles of the job API and the worker, which can't touch the loan book |
-| `DESK_DEV_USER` | none | Who the job API takes every request to be from. Without it the API doesn't start. Phase 7 replaces it with sign-in |
-| `DESK_ALLOWS_DEV_IDENTITY` | `false` | Lets the servers believe the name in a header. Without it they don't start. Phase 6 replaces it with sign-in |
+| `DESK_DEV_USER` | none | Who the job API takes every request to be from. The agent then works with the sign-in of the Keycloak user with that name. Without it the API doesn't start. Phase 7 replaces it with a sign-in page |
+| `DESK_AGENT_CLIENT_SECRET`, `DESK_WEB_CLIENT_SECRET` | none | Prove to Keycloak which program is asking: the agent's, or the one that people decide with. The worker and the job API only get the first |
+| `DESK_DEMO_PASSWORD` | none | The password of both demo people in your Keycloak |
+| `DESK_KEYCLOAK_HOST`, `DESK_KEYCLOAK_PORT` | `127.0.0.1`, `8080` | Where Keycloak is. The port is part of the name that is in every token, so a change of it ends every sign-in |
+| `DESK_SIGN_IN_FOLDER` | `.sign-in` | Where sign-ins are kept until phase 7, in files that Git ignores |
 | `DESK_DB_HOST`, `DESK_DB_PORT`, `DESK_DB_NAME` | `127.0.0.1`, `5433`, `desk` | Where Postgres is |
 | `DESK_ALLOWS_SELF_APPROVAL` | `false` | Lets the person who started a job approve its changes |
 | `DESK_AGENT_FOLDER` | `~/.cache/loan-desk/agent` | An empty folder that the agent runs in |
@@ -296,11 +329,11 @@ Settings come from environment variables or a `.env` file in the repo root, whic
 uv run ruff check && uv run ruff format --check
 uv run ty check
 uv run pytest                  # no Docker or network needed
-uv run pytest -m integration   # starts its own Postgres 18 in Docker
-uv run pytest -m compose       # kills workers of the running Compose stack, before you start a job yourself
+uv run pytest -m integration   # starts its own Postgres 18 and Keycloak in Docker
+uv run pytest -m compose       # kills workers of the running Compose stack. Sign in first, and start no job yourself
 ```
 
-The tests are free: none of them calls a real model. The integration tests give every test a database of its own and check each rule above against it, including what each database role is refused. The agent loop is tested with the real Claude Code program against a scripted model: that it never sees the approving tool, that a key or another provider in the shell never gets a request, and that each request begins with the whole one before, which is what lets the API reuse a prompt instead of charging for all of it again. The job service is tested with that same loop: every move between two states, eight identical requests at once, a cancel while the model hangs, each spending limit, a database that goes away in the middle of a job, and that the prices written down add up to the Agent SDK's own total. Recovery is tested by really killing workers with SIGKILL, at four points in the middle of a job, and comparing the proposals with those of a job that nobody disturbed. The same tests check that the next worker's first request begins with what the killed one had sent, that a worker that was only paused can't write anything when it wakes up, and that a lost or damaged transcript costs work but not the job. The Compose test does the kills with `docker kill` and checks that Docker didn't restart anything. A file of tests pins what the project relies on in the Agent SDK, so an upgrade that changes it fails there. Another test makes up redlines and checks that the current words and the deleted words together give back the whole paragraph. One looks for code that reads environment variables outside the settings object, and fails the build if it finds any. GitHub Actions runs the same checks on every pull request, goes through the demo and the background job above on the Compose stack, scans the full history for secrets with gitleaks and audits its own workflow with zizmor. Fake secrets in tests must contain `FAKEFAKEFAKE`; `.gitleaks.toml` lets those through and stops realistic ones.
+The tests are free: none of them calls a real model. The integration tests give every test a database of its own and check each rule above against it, including what each database role is refused. The agent loop is tested with the real Claude Code program against a scripted model: that it never sees the approving tool, that its token isn't in the process list, the transcript or the logs, that a key or another provider in the shell never gets a request, and that each request begins with the whole one before, which is what lets the API reuse a prompt instead of charging for all of it again. The job service is tested with that same loop: every move between two states, eight identical requests at once, a cancel while the model hangs, each spending limit, a database that goes away in the middle of a job, and that the prices written down add up to the Agent SDK's own total. Access is tested as a matrix: every tool with every set of permissions through each program, against a stand-in that signs whatever a test wants, and then every tool, person, program and permission again with tokens from a real Keycloak. More tests send forged, expired and misdirected tokens, and no tool answers without a good one. Recovery is tested by really killing workers with SIGKILL, at four points in the middle of a job, and comparing the proposals with those of a job that nobody disturbed. The same tests check that the next worker's first request begins with what the killed one had sent, that a worker that was only paused can't write anything when it wakes up, and that a lost or damaged transcript costs work but not the job. The Compose test does the kills with `docker kill` and checks that Docker didn't restart anything. A file of tests pins what the project relies on in the Agent SDK, so an upgrade that changes it fails there. Another test makes up redlines and checks that the current words and the deleted words together give back the whole paragraph. One looks for code that reads environment variables outside the settings object, and fails the build if it finds any. GitHub Actions runs the same checks on every pull request, goes through the demo and the background job above on the Compose stack, scans the full history for secrets with gitleaks and audits its own workflow with zizmor. Fake secrets in tests must contain `FAKEFAKEFAKE`; `.gitleaks.toml` lets those through and stops realistic ones.
 
 ### Following the work
 

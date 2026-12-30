@@ -24,6 +24,7 @@ EventKind = Literal[
     "filing_started",
     "filing_submitted",
     "proposals_withdrawn",
+    "proposals_still_open",
     "conversation_lost",
 ]
 

@@ -492,10 +492,10 @@ async def test_what_somebody_else_proposed_under_the_jobs_id_isnt_the_jobs(
     await jobs.work()
     sets = await jobs.desk.loan_book.get_change_sets(LOAN)
     assert {(s.proposed_by, s.document_id, s.status) for s in sets} == {
-        ("typed:alice", "credit-agreement", "withdrawn"),
-        ("typed:alice", "amendment-1", "withdrawn"),
-        ("typed:bob", "amendment-1", "no_changes"),
-        ("typed:bob", "amendment-2", "draft"),
+        (ALICE.subject, "credit-agreement", "withdrawn"),
+        (ALICE.subject, "amendment-1", "withdrawn"),
+        (BOB.subject, "amendment-1", "no_changes"),
+        (BOB.subject, "amendment-2", "draft"),
     }
 
 

@@ -6,13 +6,17 @@ python -m tests.integration.agent_process '{"api": ..., "filings": ..., "loan_bo
 import asyncio
 import json
 import sys
+from dataclasses import replace
 from pathlib import Path
 from uuid import UUID
 
 from claude_agent_sdk.types import SessionKey, SessionStoreEntry
+from pydantic import SecretStr
 
 from loan_desk.agent.options import ServerUrls
 from tests.integration.agent_support import options_for, run
+from tests.support import ALICE
+from tests.support.tokens import tokens_of
 
 
 class FileSessionStore:
@@ -38,6 +42,10 @@ async def main(arguments: dict[str, str]) -> None:
         ServerUrls(filings=arguments["filings"], loan_book=arguments["loan_book"]),
         folder,
         job_id=UUID(arguments["job_id"]),
+        tokens={
+            server: replace(token, value=SecretStr(arguments[f"{server}_token"]))
+            for server, token in tokens_of(ALICE).items()
+        },
         session_id=arguments["session_id"],
         session_store=FileSessionStore(folder / "session.jsonl"),
         session_store_flush="eager",

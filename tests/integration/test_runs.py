@@ -7,10 +7,11 @@ import pytest
 from loan_desk.agent.options import ServerUrls
 from loan_desk.agent.scripted import read_script
 from loan_desk.loanbook.models import Refused
-from loan_desk.mcp_client import McpJobBook, connect, identity_headers
+from loan_desk.mcp_client import McpJobBook, connect, request_headers
 from loan_desk.mcp_servers.identity import EPOCH_HEADER, JOB_HEADER
 from tests.integration.conftest import Desk
 from tests.support import ALICE, BOB, LOAN, TINY_LOAN_SCRIPT
+from tests.support.tokens import SignedIn, tokens_of
 
 pytestmark = pytest.mark.integration
 
@@ -56,7 +57,7 @@ async def test_an_unknown_loan_has_no_runs(desk: Desk) -> None:
 
 async def test_the_run_number_goes_over_http_in_a_header(desk: Desk, servers: ServerUrls) -> None:
     await desk.run_agent()
-    book = McpJobBook(servers.loan_book, ALICE)
+    book = McpJobBook(servers.loan_book, SignedIn(ALICE))
     names = (ALICE, desk.job_id, LOAN)
     await book.start_run(*names, 2)
     with pytest.raises(Refused, match="another worker has taken it over"):
@@ -69,7 +70,7 @@ async def test_the_run_number_goes_over_http_in_a_header(desk: Desk, servers: Se
 async def test_a_run_number_that_isnt_one_is_refused(
     desk: Desk, servers: ServerUrls, number: str
 ) -> None:
-    headers = identity_headers(ALICE, desk.job_id) | {EPOCH_HEADER: number}
+    headers = request_headers(tokens_of(ALICE)["loanbook"], desk.job_id) | {EPOCH_HEADER: number}
     assert JOB_HEADER in headers
     async with connect(servers.loan_book, headers) as client:
         result = await client.call_tool(
