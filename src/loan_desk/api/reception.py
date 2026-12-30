@@ -13,7 +13,14 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 
 import structlog
-from mcp.client.oauth import AuthorizationFailedError, OAuthApp, OAuthUnavailableError, UserAuth
+from mcp.client.oauth import (
+    AuthorizationFailedError,
+    AuthorizationRequiredError,
+    OAuthApp,
+    OAuthError,
+    OAuthUnavailableError,
+    UserAuth,
+)
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from loan_desk.api.session import Session, Sessions
@@ -22,7 +29,7 @@ from loan_desk.auth.oauth_apps import ROLE_MISSING, SERVER_AT, SOMEBODY_ELSE
 from loan_desk.auth.oauth_store import PostgresOAuthStore
 from loan_desk.auth.scopes import RESOURCES, ServerName
 from loan_desk.auth.verifier import KeycloakRefuses, KeycloakUnreachable
-from loan_desk.jobs.sign_ins import welcome_back
+from loan_desk.jobs.sign_ins import say_goodbye, welcome_back
 from loan_desk.ports import JobQueue
 
 logger = structlog.get_logger()
@@ -81,8 +88,13 @@ class Reception:
                 callback_url, user_id=session.subject, session_id=session.session_key
             )
         except OAuthUnavailableError as error:
+            if error.reason == "store_failed" and error.__cause__ is not None:
+                raise error.__cause__ from None  # it's Postgres that is away, not Keycloak
             raise KeycloakUnreachable("Keycloak doesn't answer now.") from error
         except AuthorizationFailedError as error:
+            # The code can't be used again after that, so the SDK says that the sign-in failed.
+            if isinstance(error.__cause__, OAuthUnavailableError):
+                raise KeycloakUnreachable("Keycloak doesn't answer now.") from error
             logger.info("agent_not_let_in", subject=session.subject, reason=error.reason)
             if error.reason == ROLE_MISSING:
                 await self._forget_agent(session)
@@ -112,6 +124,28 @@ class Reception:
         logger.info("signed_out", subject=session.subject)
         return await self._leave(session)
 
+    async def is_still_known(self, session: Session) -> bool:
+        """Whether Keycloak still stands by this sign-in. It is asked when the token of
+        ``desk-web`` runs out, so every half hour. If not, the session ends here too."""
+        sign_in = self._web_sign_in(session)
+        try:
+            tokens = await sign_in.get_tokens()
+            if tokens is None or tokens.expires_soon:
+                await sign_in.refresh()
+        except AuthorizationRequiredError:
+            logger.info("session_ended", subject=session.subject, reason="ended at Keycloak")
+            await self._leave(session)
+            return False
+        except OAuthUnavailableError as error:
+            if error.reason == "store_failed" and error.__cause__ is not None:
+                raise error.__cause__ from None
+            logger.warning("cannot_ask_keycloak", subject=session.subject)
+        except (
+            OAuthError
+        ) as error:  # the desk's own secret is wrong, which isn't the person's fault
+            logger.warning("keycloak_refuses", problem=error.error_code or error.reason)
+        return True
+
     async def _leave(self, session: Session, *, unless: str | None = None) -> bool:
         """``unless`` names a sign-in at Keycloak that has to go on."""
         await self.sessions.end(session)
@@ -138,6 +172,7 @@ class Reception:
             kept = await sign_in.get_tokens()
             if kept and only in (None, _keycloak_session(kept.extra)):
                 await sign_in.delete_tokens(revoke=False)
+                await say_goodbye(self.engine, session.subject)
 
     async def _ask_for_agent(self, session: Session, server: ServerName) -> str:
         sign_in = self._agent_sign_in(session, server)

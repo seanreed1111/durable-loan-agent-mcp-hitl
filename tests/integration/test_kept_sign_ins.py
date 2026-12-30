@@ -2,16 +2,19 @@
 
 import asyncio
 import datetime as dt
+from typing import Any
 from uuid import UUID
 
 import pytest
 from mcp.client.oauth import InMemoryOAuthStore
 from pydantic import SecretStr
+from sqlalchemy.ext.asyncio import AsyncConnection
 
 from loan_desk.auth.oauth_apps import AGENT_TOKENS_LAST, sign_ins_of
 from loan_desk.auth.oauth_store import PostgresOAuthStore
 from loan_desk.auth.scopes import RESOURCES
 from loan_desk.db import open_engine
+from loan_desk.jobs.sign_ins import has_signed_in_since
 from loan_desk.ports import SignInNeeded
 from tests.contracts import check_oauth_store, check_token_source
 from tests.integration.conftest import Desk
@@ -144,6 +147,34 @@ async def test_a_sign_in_during_the_very_end_of_a_run_is_never_missed(desk: Desk
             await run_and_sign_in(milliseconds / 1000)
         # One entry in the queue from the start, and one more for each time.
         assert len(await jobs.queued()) == 13
+
+
+async def test_a_sign_in_waits_for_a_worker_that_is_just_leaving_the_job(
+    desk: Desk, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The worker has looked for a new sign-in and seen none. The next moment there is one."""
+    has_looked = asyncio.Event()
+
+    async def look_and_dawdle(conn: AsyncConnection, *args: Any) -> bool:
+        found = await has_signed_in_since(conn, *args)
+        has_looked.set()
+        await asyncio.sleep(1)
+        return found
+
+    monkeypatch.setattr("loan_desk.jobs.worker.has_signed_in_since", look_and_dawdle)
+    async with open_job_desk(desk) as jobs:
+
+        class SignInHasEnded:
+            async def work_on(self, *_: object, **__: object) -> str:
+                raise SignInNeeded("The sign-in of Alice has ended.")
+
+        jobs.agent = SignInHasEnded()
+        job = await jobs.started()
+        run = asyncio.create_task(jobs.worker().run(UUID(job.removeprefix("/jobs/"))))
+        await has_looked.wait()
+        await let_agent_work_for(desk.settings, "alice")
+        await run
+        assert (await jobs.get(job))["state"] == "queued"
 
 
 async def test_a_sign_in_from_before_a_run_doesnt_start_it_again_and_again(desk: Desk) -> None:

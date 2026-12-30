@@ -49,7 +49,8 @@ def headers_of(browser: Browser) -> dict[str, str]:
 async def _sign_in(settings: Settings, person: str) -> dict[str, str]:
     async with Browser.for_desk(settings) as browser:
         await sign_in_at_the_desk(browser, settings, person)
-        print(browser.shows().partition("Sign out")[0].partition("Signed in")[2], file=sys.stderr)
+        until = browser.shows().partition(" until ")[2].partition(" Sign out")[0]
+        print(f"{person} is signed in until {until}", file=sys.stderr)
         return headers_of(browser)
 
 

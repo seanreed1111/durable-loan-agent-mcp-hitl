@@ -609,6 +609,73 @@ async def test_a_sign_in_that_is_nearly_over_is_asked_for_again(
     assert "Start" in alice.buttons()
 
 
+async def test_a_session_ends_when_keycloak_no_longer_stands_by_it(
+    site: Site, keycloak: FakeKeycloak
+) -> None:
+    """Somebody ended it there, or removed her. The desk hears of it when it renews the token."""
+    keycloak.token_seconds = 1
+    alice = await site.browser("alice")
+    headers = headers_of(alice)
+    assert await _ask(site, "GET", "/jobs", headers) == 200  # renewed
+    async with site.with_other(keycloak_host="127.0.0.2") as away:
+        assert await _ask(away, "GET", "/jobs", headers) == 200  # it can't be asked, so she stays
+    keycloak.has_ended = True
+    answers = await asyncio.gather(*(_ask(site, "GET", "/jobs", headers) for _ in range(4)))
+    assert set(answers) == {401}
+    await alice.open(site.settings.desk_url)
+    assert "Signed in" not in alice.shows()
+    assert set((await site.kept()).values()) == {0}
+
+
+async def test_signing_in_again_in_the_same_browser(site: Site, keycloak: FakeKeycloak) -> None:
+    """Keycloak goes on with the sign-in that it has. Only the desk's session is a new one."""
+    alice = await site.browser("alice")
+    before = alice.cookie(SESSION_COOKIE)
+    await alice.open(f"{site.settings.desk_url}/sign-in")
+    assert "Start" in alice.buttons()
+    assert alice.cookie(SESSION_COOKIE) != before
+    assert len(keycloak.sign_ins) == 1
+    assert await site.kept() == {"sessions": 1, "web tokens": 1, "agent tokens": 2}
+
+
+async def test_keycloak_going_away_in_the_middle_isnt_a_refusal(
+    site: Site, keycloak: FakeKeycloak
+) -> None:
+    alice = await site.browser()
+    await alice.open(f"{site.settings.desk_url}/sign-in")
+    real = keycloak._token
+
+    def not_for_the_agent(client_id: str, form: dict[str, str]) -> tuple[int, dict[str, object]]:
+        return (503, {}) if client_id == "desk-agent" else real(client_id, form)
+
+    keycloak._token = not_for_the_agent
+    try:
+        await alice.press("Sign In", username="alice", password="FAKEFAKEFAKE")
+    finally:
+        keycloak._token = real
+    assert alice.page.status_code == 503
+    assert "Keycloak doesn't answer now." in alice.shows()
+    assert "Sign in again" in alice.buttons()
+
+
+async def test_a_job_of_somebody_who_lost_the_role_says_what_it_needs(
+    site: Site, keycloak: FakeKeycloak
+) -> None:
+    alice = await site.browser("alice")
+    await alice.press("Start")
+    await alice.press("Sign out")
+    async with open_job_desk(site.desk) as jobs:
+        sign_ins = sign_ins_of(site.settings, "desk-agent", jobs.worker_engine).of
+        jobs.agent = _NeedsTheSignIn(sign_ins)
+        await jobs.work()
+    subject, name, _ = keycloak.people["alice"]
+    keycloak.people["alice"] = (subject, name, set())
+    await sign_in_at_the_desk(alice, site.settings, "alice", password=PASSWORD)
+    assert "waits for you to sign in with the role analyst" in alice.shows()
+    await alice.press("Cancel")
+    assert "tiny-loan : cancelled" in alice.shows()
+
+
 async def test_a_role_that_was_taken_away_counts_from_the_next_sign_in(
     site: Site, keycloak: FakeKeycloak
 ) -> None:

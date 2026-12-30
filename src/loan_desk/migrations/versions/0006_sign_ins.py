@@ -41,7 +41,8 @@ CREATE TABLE desk.web_sessions (
 CREATE TABLE desk.agent_sign_ins (             -- when a person last let the agent work for them
   subject text PRIMARY KEY,
   name text NOT NULL,
-  signed_in_at timestamptz NOT NULL
+  signed_in_at timestamptz NOT NULL,
+  signed_out_at timestamptz                    -- NULL once they are back
 );
 """
 

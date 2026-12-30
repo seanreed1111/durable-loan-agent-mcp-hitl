@@ -227,7 +227,7 @@ def _forget_pending[R: Response](answer: R) -> R:
 async def home(
     request: Request, desk_session: Annotated[str | None, Cookie()] = None
 ) -> HTMLResponse:
-    session = await _desk(request).sessions.find(desk_session)
+    session = await _desk(request).session_of(desk_session)
     if session is None:
         return signed_out_page()
     return await _home(request, session)
@@ -354,7 +354,7 @@ def _job(job: JobView, session: Session, token: str) -> Markup:
         '<a href="/jobs/{}">All about it, as JSON</a></p>\n{}</div>\n'
     ).format(
         job.loan_id,
-        _standing(job, is_theirs=is_theirs),
+        _standing(job, session),
         Markup("<p>{}</p>\n").format(job.problem) if job.problem else "",
         job.started_by,
         show_time(job.created_at),
@@ -365,7 +365,10 @@ def _job(job: JobView, session: Session, token: str) -> Markup:
     )
 
 
-def _standing(job: JobView, *, is_theirs: bool) -> str:
+def _standing(job: JobView, session: Session) -> str:
+    is_theirs = job.started_by_id == session.subject
+    if is_theirs and session.is_analyst is False and "sign_in" in job.waiting_for:
+        return "waits for you to sign in with the role analyst. You don't have it any more"
     who = "you" if is_theirs else job.started_by
     waits_for = {
         "approval": "for an approver, in a terminal: uv run desk demo review --as bob",

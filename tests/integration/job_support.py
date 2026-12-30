@@ -13,7 +13,7 @@ import httpx2
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from loan_desk.api.app import create_app, open_desk
-from loan_desk.api.session import CSRF_HEADER, SESSION_COOKIE
+from loan_desk.api.session import CSRF_HEADER, SESSION_COOKIE, Session
 from loan_desk.clock import SystemClock
 from loan_desk.db import database_url, open_engine
 from loan_desk.filings.load import load_filings, read_filings
@@ -31,6 +31,10 @@ from tests.support.tokens import sign_ins
 NEVER_REACHED = SpendLimits(
     Decimal(5), Decimal(20), Decimal(60), 1, model_source="scripted", clock=SystemClock()
 )
+
+
+async def _always(_: Session) -> bool:
+    return True
 
 
 class JobDesk:
@@ -61,6 +65,7 @@ class JobDesk:
             limits=self.limits,
             filings=lambda _: self.desk.filings,
             agent_sign_ins=sign_ins,
+            is_still_known=_always,  # these sessions don't come from Keycloak
         )
         if person not in self._cookies:
             subject = f"id-of-{person.casefold()}"

@@ -1,5 +1,6 @@
 """A job works with the kept sign-in of the person who started it. This is the real agent loop."""
 
+import asyncio
 import datetime as dt
 import json
 from collections.abc import AsyncGenerator
@@ -19,6 +20,7 @@ from loan_desk.auth.oauth_apps import AGENT_TOKENS_LAST, sign_ins_of
 from loan_desk.auth.scopes import ServerName
 from loan_desk.auth.verifier import KeycloakUnreachable
 from loan_desk.db import open_engine
+from loan_desk.jobs.sign_ins import say_goodbye
 from loan_desk.mcp_client import McpFilings, McpJobBook, ServerUnreachable, ToolCallFailed
 from loan_desk.mcp_servers.serving import serve_filings
 from loan_desk.ports import AgentRunner, FilingTask, SignInNeeded, Token, TokenSource
@@ -224,6 +226,66 @@ async def test_a_cancelled_job_takes_its_proposals_back_after_the_next_sign_in(
     await jobs.work()
     assert await jobs.proposals() == ["withdrawn"] * 3
     assert (await jobs.get(job))["state"] == "cancelled"
+
+
+async def test_proposals_that_were_only_partly_taken_back_arent_forgotten(
+    jobs: JobDesk, keycloak: FakeKeycloak, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The sign-in ends between the first and the second. Then the queue gives up."""
+    job = await jobs.started()
+    await jobs.work()
+    real = jobs.book.withdraw_change_set
+
+    async def ends_after_the_first(*args: Any, **options: Any) -> None:
+        await real(*args, **options)
+        keycloak.has_ended = True
+        await _run_out(jobs)
+
+    monkeypatch.setattr(jobs.book, "withdraw_change_set", ends_after_the_first)
+    await jobs.post(f"{job}/cancel")
+    await jobs.work()
+    assert sorted(await jobs.proposals()) == ["pending", "pending", "withdrawn"]
+    assert (await jobs.kinds(job))[-2:] == ["proposals_withdrawn", "proposals_still_open"]
+    async with jobs.desk.owner.begin() as conn:
+        await conn.exec_driver_sql("SET LOCAL search_path = desk")
+        await conn.exec_driver_sql(
+            "UPDATE procrastinate_jobs SET status = 'failed' WHERE status = 'todo'"
+        )
+    monkeypatch.undo()
+    keycloak.reset()
+    await let_agent_work_for(jobs.desk.settings, "alice")
+    await jobs.work()
+    assert await jobs.proposals() == ["withdrawn"] * 3
+
+
+async def test_signing_out_stops_an_agent_that_is_at_work(jobs: JobDesk) -> None:
+    """Its tokens would be good for another half hour, and the servers don't ask Keycloak."""
+    at_work = asyncio.Event()
+    was_stopped = asyncio.Event()
+
+    class NeverDone:
+        async def work_on(self, *_: Any, **__: Any) -> str:
+            at_work.set()
+            try:
+                await asyncio.sleep(60)
+            finally:
+                was_stopped.set()
+            return "done"
+
+    jobs.agent, real = NeverDone(), jobs.agent
+    job = await jobs.started()
+    async with jobs.working():
+        await asyncio.wait_for(at_work.wait(), 20)
+        async with open_engine(jobs.desk.settings, "desk_api") as engine:
+            await say_goodbye(engine, ALICE.subject)
+        await asyncio.wait_for(was_stopped.wait(), 5)
+        waiting = await jobs.until(job, "waiting_for_person")
+    assert waiting["waiting_for"] == ["sign_in"]
+    assert waiting["problem"] == "Alice has signed out."
+    jobs.agent = real
+    await let_agent_work_for(jobs.desk.settings, "alice")
+    await jobs.work()
+    assert (await jobs.get(job))["waiting_for"] == ["approval"]
 
 
 async def test_nobody_works_on_a_job_with_somebody_elses_sign_in(

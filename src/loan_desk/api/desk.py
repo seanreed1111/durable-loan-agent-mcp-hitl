@@ -1,6 +1,6 @@
 """What the endpoints work with, put together once at start-up."""
 
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -30,7 +30,13 @@ class Desk:
     sessions: Sessions
     reception: Reception
     filings: Callable[[Actor], LoanFinder]
+    is_still_known: Callable[[Session], Awaitable[bool]]  # whether Keycloak stands by a session
     agent_sign_ins: Callable[[Actor], TokenSource]  # what each person has let the agent do
+
+    async def session_of(self, cookie: str | None) -> Session | None:
+        """Who a request with this cookie is from."""
+        session = await self.sessions.find(cookie)
+        return session if session and await self.is_still_known(session) else None
 
     async def check_agent_can_work(self, session: Session) -> None:
         """For this person, and for long enough to go through a filing. Raises RoleMissing or

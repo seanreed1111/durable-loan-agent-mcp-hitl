@@ -94,8 +94,18 @@ async def loan_terms(settings: Settings, args: argparse.Namespace) -> None:
             await demo.show_terms(loan_book, loan, args.as_of, print)
 
 
+class WrongPort(Exception):
+    """People couldn't sign in there."""
+
+
 async def serve(settings: Settings, args: argparse.Namespace) -> None:
     configure_logging()
+    is_api_elsewhere = args.server is serve_api and args.port not in (None, settings.api_port)
+    if is_api_elsewhere and args.container_name is None:  # Compose publishes it at the right one
+        raise WrongPort(
+            "The port of the job API is part of the address that Keycloak sends people back to. "
+            f"Put DESK_API_PORT={args.port} in .env, and start Keycloak again."
+        )
     async with args.server(settings, args.port, args.container_name) as url:
         reach = "its Compose network" if args.container_name else "this computer"
         print(f"Listening on {url}, for {reach} only. Ctrl-C stops it.", flush=True)
@@ -381,6 +391,7 @@ def _run(command: Command, settings: Settings, args: argparse.Namespace) -> int:
         SeedConflict,
         SignInNeeded,
         ToolCallFailed,
+        WrongPort,
         UnreadableFiling,
     ) as error:
         problem = demo.printable(error)
@@ -391,7 +402,10 @@ def _run(command: Command, settings: Settings, args: argparse.Namespace) -> int:
     except OSError as error:
         if error.errno != errno.EADDRINUSE:
             raise
-        problem = "another program uses that port. Choose one with --port."
+        problem = (
+            "another program uses that port. Choose one with --port, or for the job API with "
+            "DESK_API_PORT in .env."
+        )
     except (tomllib.TOMLDecodeError, ValidationError) as error:
         problem = f"a loan file has a mistake in it: {error}"
     except OperationalError as error:

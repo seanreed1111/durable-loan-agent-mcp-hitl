@@ -28,7 +28,8 @@ async def welcome_back(engine: AsyncEngine, queue: JobQueue, person: Actor) -> S
                 INSERT INTO desk.agent_sign_ins (subject, name, signed_in_at)
                 VALUES (:subject, :name, clock_timestamp())
                 ON CONFLICT (subject) DO UPDATE
-                SET name = excluded.name, signed_in_at = excluded.signed_in_at
+                SET name = excluded.name, signed_in_at = excluded.signed_in_at,
+                    signed_out_at = NULL
                 """
             ),
             {"subject": person.subject, "name": person.name},
@@ -64,6 +65,30 @@ async def welcome_back(engine: AsyncEngine, queue: JobQueue, person: Actor) -> S
         for job_id in still_open.all():
             await queue.put_withdrawal(conn, job_id)
     return waiting
+
+
+async def say_goodbye(engine: AsyncEngine, subject: str) -> None:
+    """The agent has no sign-in of this person any more. A worker that is on one of their jobs
+    notices within about a second, and stops its agent."""
+    async with engine.begin() as conn:
+        await conn.execute(
+            text(
+                "UPDATE desk.agent_sign_ins SET signed_out_at = clock_timestamp() "
+                "WHERE subject = :subject"
+            ),
+            {"subject": subject},
+        )
+
+
+async def has_signed_out(conn: AsyncConnection, subject: str) -> bool:
+    return bool(
+        await conn.scalar(
+            text(
+                "SELECT signed_out_at IS NOT NULL FROM desk.agent_sign_ins WHERE subject = :subject"
+            ),
+            {"subject": subject},
+        )
+    )
 
 
 async def has_signed_in_since(conn: AsyncConnection, subject: str, moment: dt.datetime) -> bool:

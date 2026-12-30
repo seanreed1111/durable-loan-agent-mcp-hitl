@@ -135,22 +135,18 @@ class Sessions:
             return [Session.model_validate(dict(row)) for row in rows.mappings()]
 
 
-def _sessions(request: Request) -> Sessions:
-    return request.app.state.desk.sessions
-
-
 async def signed_in(
     request: Request,
     cookie: Annotated[str | None, Depends(_COOKIE_SCHEME)],
     csrf_token: Annotated[str | None, Depends(_CSRF_SCHEME)],
 ) -> Session:
     """Every endpoint but the sign-in itself depends on this. Raises NotSignedIn or NotMeant."""
-    sessions = _sessions(request)
-    session = await sessions.find(cookie)
+    desk = request.app.state.desk
+    session = await desk.session_of(cookie)
     if session is None or cookie is None:
-        raise NotSignedIn(f"Sign in first, at {request.app.state.desk.url}")
+        raise NotSignedIn(f"Sign in first, at {desk.url}")
     if request.method not in ("GET", "HEAD"):
-        await _check_meant(request, sessions.csrf_token(cookie), csrf_token)
+        await _check_meant(request, desk.sessions.csrf_token(cookie), csrf_token)
     return session
 
 

@@ -137,21 +137,23 @@ def open_desk(settings: Settings, engine: AsyncEngine) -> Desk:
     web = sign_ins_of(settings, "desk-web", engine, keys)
     sessions = Sessions(engine, settings.tokens_key("desk-web"))
     queue = ProcrastinateQueue()
+    reception = Reception(
+        engine=engine,
+        queue=queue,
+        sessions=sessions,
+        login=Login(settings, keys, SystemClock()),
+        web=web.app,
+        agent=agent.app,
+        stores=(agent.store, web.store),
+    )
     return Desk(
         url=settings.desk_url,
         engine=engine,
         queue=queue,
         limits=SpendLimits.of(settings, SystemClock()),
         sessions=sessions,
-        reception=Reception(
-            engine=engine,
-            queue=queue,
-            sessions=sessions,
-            login=Login(settings, keys, SystemClock()),
-            web=web.app,
-            agent=agent.app,
-            stores=(agent.store, web.store),
-        ),
+        reception=reception,
+        is_still_known=reception.is_still_known,
         filings=lambda person: McpFilings(settings.filings_url, agent.of(person)),
         agent_sign_ins=agent.of,
     )

@@ -189,6 +189,13 @@ def test_the_api_says_which_secret_it_lacks(
     assert f"{name} is not set. Copy the line from .env.example" in capsys.readouterr().err
 
 
+def test_the_api_only_runs_at_the_port_that_keycloak_knows(
+    programs: Programs, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert main(["serve", "api", "--port", str(free_port())]) == 1
+    assert "Put DESK_API_PORT=" in capsys.readouterr().err
+
+
 def test_in_a_container_a_server_answers_to_its_own_name_only(
     programs: Programs, keycloak: FakeKeycloak
 ) -> None:

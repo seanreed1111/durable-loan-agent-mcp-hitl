@@ -70,7 +70,7 @@ flowchart LR
 - **Spending has limits before there is anything to spend.** What each model reply used is written down with its price as soon as the reply ends. A real model will stop at $5 a filing, $20 a job and $60 a month, and the job then waits for a person. The free scripted model is recorded the same way and never counts.
 - **You sign in at Keycloak, and the desk never sees your password.** Keycloak says who you are, and the desk checks that this is the answer to its own question, from this browser, just now. The browser then gets a cookie with a random text, new for each sign-in. The database only has a fingerprint of it.
 - **The agent works as you, and only as you.** The same sign-in gives the agent's program its own permission to read and propose in your name. So the loan book records that Alice proposed something through `desk-agent`. Every token is checked for whose it is before it is used, and nobody can resume or cancel somebody else's job.
-- **A job waits when your sign-in ends.** Keycloak ends one after 8 hours, and signing out does it at once. The agent also doesn't start on a filing with less than 21 minutes left, because one can take 20. The job then says that it waits for you. It loses nothing and uses up no try, and it goes on by itself as soon as you sign in again.
+- **A job waits when your sign-in ends.** Keycloak ends one after 8 hours, and signing out does it at once: an agent that is at work for you is stopped within about a second. The agent also doesn't start on a filing with less than 21 minutes left, because one can take 20. The job then says that it waits for you. It loses nothing and uses up no try, and it goes on by itself as soon as you sign in again.
 - **Sign-ins are encrypted in the database.** There are two keys, neither of them in the database: one for what the agent uses, and one for what people decide with. The workers have neither the second key nor the right to read that table. If you lose a key, everybody signs in again, and that is all.
 - **Another website can't act for you.** Every change needs a second secret that only the desk's own page has, and has to come from that page. The page runs no script and can't be shown inside another one.
 - **Nobody gets past the servers without a sign-in either.** Both check every request for a token: a short text, signed by Keycloak, that says who the person is, through which program they came, what they may do and until when. A token has to be made out to that one server, so one that is taken from the filings server is no good at the loan book.
@@ -84,7 +84,7 @@ flowchart LR
 - **The rules hold when things go wrong.** Sending the same proposal or decision twice changes nothing. You can't approve a job you started. A form that no longer matches the proposal is refused. A change built on a value that was rejected is marked as out of date and not written, and the other lines go on.
 - **The database enforces it too.** The job API and the worker each have a database role of their own, with no rights at all on loan terms or filings. The loan book's own role can't delete a term or change its value, its approver or its quote. Audit rows can be added but not changed.
 
-**What it doesn't do yet:** no model has read a filing here, and the parser has only seen invented samples, not the real Quantum filings. You can't approve on the page yet, only in the terminal, with the sign-in that you started in the browser. Everybody who signs in sees everybody's jobs. The page has only been tested by a program that follows links and fills in forms by a browser's rules, not in a real browser. A role that you take away at Keycloak counts from the person's next sign-in on, or when their token is renewed, which is after half an hour at most. Everything goes over plain HTTP, which is fine on one computer and nowhere else. If Postgres itself is lost, so is everything: there is one database and no copy of it. Nothing tells a job that you have decided on its proposals, so you resume it to finish it. A new job for a loan leaves out the filings that are settled: those with an approved change, and those that change nothing. If the agent says that a filing changes nothing, no person checks that, and every later job leaves the filing out. A rejected change isn't sent back to the agent to be corrected. The terminal shows the oldest filing first, but the loan book doesn't insist on that order yet. Those come in phase 8.
+**What it doesn't do yet:** no model has read a filing here, and the parser has only seen invented samples, not the real Quantum filings. You can't approve on the page yet, only in the terminal, with the sign-in that you started in the browser. Everybody who signs in sees everybody's jobs. The page has only been tested by a program that follows links and fills in forms by a browser's rules, not in a real browser. What changes at Keycloak, such as a role that you take away or a person that you remove, counts from the moment that the person's token is renewed, which is after half an hour at most. If somebody loses the role `analyst` while they have an unfinished job, it can only be cancelled, and an approver has to reject what it proposed. Everything goes over plain HTTP, which is fine on one computer and nowhere else. If Postgres itself is lost, so is everything: there is one database and no copy of it. Nothing tells a job that you have decided on its proposals, so you resume it to finish it. A new job for a loan leaves out the filings that are settled: those with an approved change, and those that change nothing. If the agent says that a filing changes nothing, no person checks that, and every later job leaves the filing out. A rejected change isn't sent back to the agent to be corrected. The terminal shows the oldest filing first, but the loan book doesn't insist on that order yet. Those come in phase 8.
 
 ## See it work
 
@@ -287,7 +287,20 @@ The stack uses about 1.6 GB of memory, and Keycloak is 0.8 to 1 GB of that. It l
 
 The two keys in `.env` that encrypt sign-ins are made up, like the passwords. To have your own, put the output of `openssl rand -hex 32` in place of each.
 
-**From an earlier phase.** Run `docker compose down`, without `--volumes`, and pull. Then add the new lines from `.env.example` to your `.env`, or copy the file again if you never changed it. Without them, `docker compose` names the one that is missing. After that, repeat the setup from `uv sync` on.
+**From an earlier phase.** In your clone, stop the old programs and get the new code. Your data stays, as long as you leave out `--volumes`:
+
+```bash
+docker compose down
+git pull
+uv sync
+```
+
+Then add the lines that are new since your phase from `.env.example` to your `.env`. Don't copy the whole file over it if you ever changed a password, because the database keeps the old one. Without a new line, `docker compose` names the one that is missing. After that:
+
+```bash
+docker compose run --build --rm migrate        # updates the tables
+docker compose up --build --detach --wait
+```
 
 - **New lines in phase 7:** `DESK_AGENT_TOKENS_KEY` and `DESK_WEB_TOKENS_KEY`. `DESK_DEV_USER` and `DESK_SIGN_IN_FOLDER` do nothing any more. In phase 6: `DESK_AGENT_CLIENT_SECRET`, `DESK_WEB_CLIENT_SECRET` and `DESK_DEMO_PASSWORD`. In phase 4: `DESK_API_DB_PASSWORD` and `DESK_WORKER_DB_PASSWORD`. In phase 3: `DESK_FILINGS_DB_PASSWORD`.
 - **Your approved terms stay.** The terms say which approvers had only typed their name.

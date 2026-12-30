@@ -18,7 +18,7 @@ from loan_desk.auth.verifier import KeycloakRefuses, KeycloakUnreachable
 from loan_desk.jobs.events import add_event, events_after
 from loan_desk.jobs.faults import Faults
 from loan_desk.jobs.filing_loop import MAX_ATTEMPTS, FilingLoop
-from loan_desk.jobs.sign_ins import has_signed_in_since
+from loan_desk.jobs.sign_ins import has_signed_in_since, has_signed_out
 from loan_desk.jobs.spend import SpendLimitReached, SpendLimits
 from loan_desk.jobs.states import (
     CUT_SHORT_BY,
@@ -114,15 +114,23 @@ class JobWorker:
                 withdrawn.insert(0, document_id)  # in filing order
         except (*_NO_TOKEN, SignInNeeded, ToolCallFailed) as error:
             problem = str(error)
+            await self._note_withdrawn(job_id, withdrawn)
+            # Last, because this is how the next sign-in of the person knows that there is more.
             await write(self._engine, lambda conn: _add_still_open(conn, job_id, problem))
             raise  # so that the queue tries again
         except asyncio.CancelledError:  # the worker has to stop, so the next one does the rest
             await self._withdraw_later(job_id)
             raise
         finally:  # also when the rest has to wait for another try
-            if withdrawn:
-                await write(self._engine, lambda conn: _add_withdrawn(conn, job_id, withdrawn))
-                logger.info("proposals_withdrawn", job_id=str(job_id), document_ids=withdrawn)
+            await self._note_withdrawn(job_id, withdrawn)
+
+    async def _note_withdrawn(self, job_id: UUID, document_ids: list[str]) -> None:
+        if not document_ids:
+            return
+        withdrawn = list(document_ids)
+        document_ids.clear()  # so that nothing is noted twice
+        await write(self._engine, lambda conn: _add_withdrawn(conn, job_id, withdrawn))
+        logger.info("proposals_withdrawn", job_id=str(job_id), document_ids=withdrawn)
 
     async def _claim(self, job_id: UUID, claim_id: UUID) -> Job | None:
         async def claim(conn: AsyncConnection) -> Job:
@@ -205,7 +213,7 @@ class JobWorker:
         return await write(self._engine, leave)
 
     async def _run_while_ours(self, job: Job) -> Sequence[ChangeSet]:
-        """Run the agent, and stop it as soon as the job isn't this worker's any more."""
+        """Run the agent, and stop it as soon as it mustn't go on."""
         agent = asyncio.create_task(self._run_agent(job))
         lost = asyncio.create_task(self._until_lost(job))
         try:
@@ -232,17 +240,20 @@ class JobWorker:
         return await loop.run(run)
 
     async def _until_lost(self, job: Job) -> Sequence[ChangeSet]:
-        """Only ever ends by raising LeaseLost."""
+        """Only ever ends by raising LeaseLost, or SignInNeeded if the job's person signs out."""
         while True:
             await asyncio.sleep(LOOK_EVERY_SECONDS)
             try:
                 async with self._engine.connect() as conn:
                     now = await find_job(conn, job.job_id)
+                    is_out = await has_signed_out(conn, job.started_by)
             except DBAPIError:  # the next look may work, and if not, the agent's own writes fail
                 logger.warning("cannot_look_at_job", job_id=str(job.job_id), exc_info=True)
                 continue
             if now.state != "running" or now.lease_epoch != job.lease_epoch:
                 raise LeaseLost(f"The job is {now.state} now.")
+            if is_out:  # its tokens would still be good for up to half an hour
+                raise SignInNeeded(f"{job.started_by_name} has signed out.")
 
 
 async def _add_withdrawn(conn: AsyncConnection, job_id: UUID, document_ids: list[str]) -> None:
@@ -251,10 +262,10 @@ async def _add_withdrawn(conn: AsyncConnection, job_id: UUID, document_ids: list
 
 
 async def _add_still_open(conn: AsyncConnection, job_id: UUID, problem: str) -> None:
-    """Once for each problem, however often the queue tries."""
+    """Once for each problem in a row, however often the queue tries."""
     await lock_job(conn, job_id)
-    details = [event.details for event in await events_after(conn, job_id)]
-    if {"problem": problem} not in details:
+    *_, last = await events_after(conn, job_id)
+    if (last.kind, last.details) != ("proposals_still_open", {"problem": problem}):
         await add_event(conn, job_id, "proposals_still_open", problem=problem)
 
 

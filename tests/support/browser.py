@@ -29,7 +29,13 @@ class BlockedByTheBrowser(Exception):
 class Browser:
     def __init__(self, reach: Mapping[str, str]) -> None:
         self._reach = reach
-        self._http = httpx2.AsyncClient(trust_env=False, timeout=30)
+        self._http = httpx2.AsyncClient(
+            trust_env=False,
+            timeout=30,
+            # The server closes a connection that was idle for five seconds, which could be just
+            # when a test goes on.
+            limits=httpx2.Limits(max_keepalive_connections=0),
+        )
         self.cookies: dict[tuple[str, str, str], str] = {}  # by host, path and name
         self.address = ""
         self.page = httpx2.Response(204)

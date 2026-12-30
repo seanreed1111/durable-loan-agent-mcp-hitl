@@ -380,8 +380,8 @@ async def test_the_scripts_that_sign_the_demo_people_in(
     code, _, err = await run(at_the_desk)
     assert code == 0
     first, second = err.splitlines()[-2:]
-    assert first.startswith("as alice until ")
-    assert second.startswith("as bob until ")
+    assert first.startswith("alice is signed in until ")
+    assert second.startswith("bob is signed in until ")
 
     code, out, _ = await run(at_the_desk, "--headers", "alice")
     assert code == 0
