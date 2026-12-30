@@ -1,6 +1,7 @@
 """What the agent may propose, and what happens when it says it twice."""
 
 import datetime as dt
+from decimal import Decimal
 from uuid import UUID, uuid4
 
 import pytest
@@ -13,7 +14,14 @@ from loan_desk.loanbook.models import (
     RefusalCode,
     Refused,
 )
-from loan_desk.loanbook.values import AmountValue, AmountWithTestValue, MaturityValue, RemovedValue
+from loan_desk.loanbook.values import (
+    AmountValue,
+    AmountWithTestValue,
+    MaturityValue,
+    RateStep,
+    RateStepsValue,
+    RemovedValue,
+)
 from tests.integration.conftest import Desk, decision_on
 from tests.support import ALICE, BOB, DANA, LOAN
 
@@ -426,13 +434,16 @@ async def test_the_facility_name_that_was_shown_is_the_one_that_is_written(desk:
     other_job = uuid4()
     await _facility_in_the_agreement(desk, other_job, "Other Name")
     section_six = "The Borrower will not permit Liquidity"
-    sneaky = incremental_maturity("6.1", section_six)
+    margin = RateStep(starts=dt.date(2026, 6, 1), rate_type="SOFR", percent=Decimal(6))
+    another_term = incremental_maturity("6.1", section_six).model_copy(
+        update={"term_key": "applicable_margin", "new_value": RateStepsValue(steps=(margin,))}
+    )
     third_job = uuid4()
     facility = ProposedFacility(
         facility_id="incremental", name="Other Name", source_quote="Initial Term Loan"
     )
     await desk.loan_book.propose_changes(
-        ALICE, third_job, LOAN, "credit-agreement", [sneaky], [facility]
+        ALICE, third_job, LOAN, "credit-agreement", [another_term], [facility]
     )
     await desk.decide(
         await desk.loan_book.submit_change_set(ALICE, third_job, LOAN, "credit-agreement")
