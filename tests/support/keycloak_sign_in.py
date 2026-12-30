@@ -1,42 +1,29 @@
-"""Signs the two demo people in, by filling in Keycloak's own login page as a browser would.
+"""Gets tokens straight from Keycloak, by filling in its login page as a browser would.
 
-    uv run python -m tests.support.keycloak_sign_in
+    uv run python -m tests.support.keycloak_sign_in alice:desk-agent filings
 
-It needs the Keycloak of the Compose stack: `docker compose up --detach --wait keycloak`. It signs
-alice in for the agent, and bob to decide on proposals. Both sign-ins last 8 hours. Name others as
-`USER:CLIENT`, such as `alice:desk-web`. With `--token SERVER` it keeps nothing and writes out a
-token for one server, which lasts half an hour, to try the server with another MCP client.
+This writes out a token for one server, which lasts half an hour, to try the server with another
+MCP client. The desk isn't part of it and keeps nothing of it. To sign in at the desk, open its
+page, or use ``tests/support/desk_sign_in.py`` in a script.
 
-Phase 7 brings a page to sign in on. Until then the programs read the sign-ins from a folder, one
-file each, and this is the only thing that writes there. It knows the made-up password of the demo
-people and is no use for anybody else's Keycloak.
+It knows the made-up password of the demo people and is no use for anybody else's Keycloak.
 """
 
 import argparse
 import base64
-import datetime as dt
 import hashlib
 import html
-import json
 import re
 import secrets
 import sys
-from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
-from uuid import uuid4
 
 import httpx2
 from pydantic import SecretStr
 
-from loan_desk.auth.file_token_source import sign_in_file
 from loan_desk.auth.scopes import CLIENT_SCOPES, RESOURCES, ClientId, scopes_at
-from loan_desk.clock import show_time
 from loan_desk.settings import MissingSecret, Settings
-
-# Keycloak sends the browser back here with a code. Nothing listens there yet: the address of the
-# redirect is all that this needs, so it never follows it.
-REDIRECT_URI = "http://desk.localhost:8000/oauth/callback"
 
 
 class SignInFailed(Exception):
@@ -56,6 +43,9 @@ def sign_in(
     if password is None:
         raise MissingSecret("DESK_DEMO_PASSWORD is not set. Copy the line from .env.example.")
     verifier, state = secrets.token_urlsafe(48), secrets.token_urlsafe(16)
+    # Keycloak sends the browser back to the desk with a code. The address of that redirect is all
+    # that this needs, so it never follows it.
+    redirect_uri = f"{settings.desk_url}/oauth/callback"
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest())
     endpoint = f"{settings.keycloak_url}/protocol/openid-connect"
     with _Browser(settings) as browser:
@@ -65,7 +55,7 @@ def sign_in(
             params={
                 "response_type": "code",
                 "client_id": client_id,
-                "redirect_uri": REDIRECT_URI,
+                "redirect_uri": redirect_uri,
                 "scope": " ".join(sorted(scopes or CLIENT_SCOPES[client_id])),
                 "state": state,
                 "code_challenge": challenge.rstrip(b"=").decode(),
@@ -81,14 +71,14 @@ def sign_in(
                 html.unescape(form[1]),
                 data={"username": person, "password": password.get_secret_value()},
             )
-        code = _code_in(page, state, settings.sign_in_issuer)
+        code = _code_in(page, state, settings)
         answer = browser.http.post(
             f"{endpoint}/token",
             auth=(client_id, settings.client_secret(client_id).get_secret_value()),
             data={
                 "grant_type": "authorization_code",
                 "code": code,
-                "redirect_uri": REDIRECT_URI,
+                "redirect_uri": redirect_uri,
                 "code_verifier": verifier,
             },
         ).json()
@@ -125,77 +115,42 @@ class _Browser:
         return answer
 
 
-def _code_in(page: httpx2.Response, state: str, issuer: str) -> str:
+def _code_in(page: httpx2.Response, state: str, settings: Settings) -> str:
     location = page.headers.get("location")
     if location is None:
         raise SignInFailed("Keycloak doesn't take this name and password.")
     said = {name: values[0] for name, values in parse_qs(urlsplit(location).query).items()}
-    if not location.startswith(f"{REDIRECT_URI}?") or said.get("state") != state:
+    if (
+        not location.startswith(f"{settings.desk_url}/oauth/callback?")
+        or said.get("state") != state
+    ):
         raise SignInFailed("This isn't the answer to our question.")
-    if said.get("iss") != issuer:
-        raise SignInFailed(f"The answer is from {said.get('iss')}, and not from {issuer}.")
+    if said.get("iss") != settings.sign_in_issuer:
+        raise SignInFailed(f"The answer is from {said.get('iss')}, not from our Keycloak.")
     if "code" not in said:
         raise SignInFailed(f"{said.get('error')}: {said.get('error_description')}")
     return said["code"]
 
 
-def save(folder: Path, person: str, client_id: ClientId, refresh_token: str) -> Path:
-    """Only this computer's user can open the folder. In Compose, the workers run as another user,
-    and are given the inner folder of the agent. So what is in there has to be readable for them."""
-    file = sign_in_file(folder, client_id, person)
-    file.parent.mkdir(parents=True, exist_ok=True)
-    folder.chmod(0o700)
-    is_for_workers = client_id == "desk-agent"
-    file.parent.chmod(0o755 if is_for_workers else 0o700)
-    new = file.with_name(f".{uuid4().hex}")
-    new.touch(mode=0o600)
-    new.write_text(json.dumps({"refresh_token": refresh_token}))
-    new.chmod(0o644 if is_for_workers else 0o600)
-    new.replace(file)
-    return file
-
-
 def main(arguments: list[str]) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m tests.support.keycloak_sign_in",
-        description="Sign the demo people in at the local Keycloak.",
+        description="Write out a token of a demo person, for one server.",
     )
     parser.add_argument(
-        "sign_ins",
-        nargs="*",
-        default=["alice:desk-agent", "bob:desk-web"],
-        metavar="USER:CLIENT",
-        help="who, and for which program: desk-agent or desk-web "
-        "(default: alice:desk-agent bob:desk-web)",
+        "who", metavar="USER:CLIENT", help="such as alice:desk-agent or bob:desk-web"
     )
-    parser.add_argument(
-        "--token",
-        choices=RESOURCES,
-        metavar="SERVER",
-        help="keep nothing, and write out a token for this server: filings or loanbook",
-    )
+    parser.add_argument("server", choices=RESOURCES, metavar="SERVER", help="filings or loanbook")
     parsed = parser.parse_args(arguments)
-    chosen = [tuple(item.rpartition(":")) for item in parsed.sign_ins]
-    if parsed.token and len(chosen) != 1:
-        parser.error("--token needs one USER:CLIENT")
+    person, _, client_id = parsed.who.rpartition(":")
+    if client_id not in CLIENT_SCOPES or not person:
+        parser.error("write who as USER:desk-agent or USER:desk-web")
     settings = Settings()
     try:
-        for person, _, client_id in chosen:
-            if client_id not in CLIENT_SCOPES:
-                parser.error("write each one as USER:desk-agent or USER:desk-web")
-            if parsed.token:
-                only = scopes_at(client_id, parsed.token)
-                print(sign_in(settings, person, client_id, scopes=only)["access_token"])
-                continue
-            answer = sign_in(settings, person, client_id)
-            save(settings.sign_in_folder, person, client_id, answer["refresh_token"])
-            ends = dt.datetime.now(dt.UTC) + dt.timedelta(seconds=answer["refresh_expires_in"])
-            print(f"{person} is signed in for {client_id} until {show_time(ends)}.")
-            missing = CLIENT_SCOPES[client_id] - set(answer["scope"].split())
-            if missing:
-                print(f"  Not allowed for {person}: {', '.join(sorted(missing))}")
+        only = scopes_at(client_id, parsed.server)
+        print(sign_in(settings, person, client_id, scopes=only)["access_token"])
     except (MissingSecret, SignInFailed) as error:
-        print(f"Not signed in: {error}", file=sys.stderr)
+        print(f"No token: {error}", file=sys.stderr)
         return 1
     except httpx2.TransportError:
         print(

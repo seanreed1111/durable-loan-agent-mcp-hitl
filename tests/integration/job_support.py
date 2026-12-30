@@ -1,6 +1,7 @@
 """For the tests of the job service: the API and a worker on a test's own database."""
 
 import asyncio
+import datetime as dt
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from dataclasses import replace
@@ -11,15 +12,14 @@ from uuid import UUID, uuid4
 import httpx2
 from sqlalchemy.ext.asyncio import AsyncEngine
 
-from loan_desk.api import desk as api
-from loan_desk.api.app import create_app
+from loan_desk.api.app import create_app, open_desk
+from loan_desk.api.session import CSRF_HEADER, SESSION_COOKIE
 from loan_desk.clock import SystemClock
 from loan_desk.db import database_url, open_engine
 from loan_desk.filings.load import load_filings, read_filings
 from loan_desk.jobs.queue import ProcrastinateQueue, work
 from loan_desk.jobs.reconciler import Reconciler
 from loan_desk.jobs.spend import SpendLimits
-from loan_desk.jobs.states import Job
 from loan_desk.jobs.worker import JobWorker
 from loan_desk.loanbook.models import Actor
 from loan_desk.loanbook.seed import seed_loan
@@ -33,10 +33,6 @@ NEVER_REACHED = SpendLimits(
 )
 
 
-async def who_started(job: Job) -> Actor:
-    return (await sign_ins(job.started_by_name).token("loanbook")).actor
-
-
 class JobDesk:
     """The API as one person uses it, and a worker that runs when a test says so."""
 
@@ -46,10 +42,10 @@ class JobDesk:
         self.limits = NEVER_REACHED
         self.max_attempts = 5
         self.agent: AgentRunner = desk.agent
-        self.people = who_started
         self.book: JobBook = desk.loan_book
         self.api_engine = api_engine
         self.worker_engine = worker_engine
+        self._cookies: dict[str, str] = {}
 
     def counting_every_model(self, **changes: Any) -> None:
         """Have the scripted model count towards the limits, as only Claude does otherwise."""
@@ -58,15 +54,26 @@ class JobDesk:
     async def request(
         self, method: str, path: str, *, person: str = "Alice", **options: Any
     ) -> httpx2.Response:
-        app = create_app(
-            api.Desk(
-                engine=self.api_engine,
-                queue=self.queue,
-                limits=self.limits,
-                filings=self.desk.filings,
-                person=api.typed_person(person),
-            )
+        """In a browser session of this person, who counts as an analyst."""
+        desk = replace(
+            open_desk(self.desk.settings, self.api_engine),
+            queue=self.queue,
+            limits=self.limits,
+            filings=lambda _: self.desk.filings,
+            agent_sign_ins=sign_ins,
         )
+        if person not in self._cookies:
+            subject = f"id-of-{person.casefold()}"
+            actor = Actor(subject=subject, name=person, client_id="desk-web")
+            ends = dt.datetime.now(dt.UTC) + dt.timedelta(hours=8)
+            self._cookies[person], _ = await desk.sessions.begin(actor, ends)
+        cookie = self._cookies[person]
+        options["headers"] = {
+            "Cookie": f"{SESSION_COOKIE}={cookie}",
+            CSRF_HEADER: desk.sessions.csrf_token(cookie),
+            **options.get("headers", {}),
+        }
+        app = create_app(desk, issuer=self.desk.settings.sign_in_issuer)
         transport = httpx2.ASGITransport(app=app)
         async with httpx2.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
             return await client.request(method, path, **options)
@@ -101,7 +108,6 @@ class JobDesk:
             self.worker_engine,
             self.queue,
             self.agent,
-            self.people,
             lambda _: self.book,
             lambda _: self.desk.filings,
             self.limits,

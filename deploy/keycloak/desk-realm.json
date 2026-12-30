@@ -157,7 +157,7 @@
       "serviceAccountsEnabled": false,
       "fullScopeAllowed": false,
       "redirectUris": [
-        "http://desk.localhost:8000/oauth/*"
+        "http://desk.localhost:${DESK_API_PORT}/oauth/*"
       ],
       "attributes": {
         "pkce.code.challenge.method": "S256"
@@ -182,7 +182,7 @@
       "serviceAccountsEnabled": false,
       "fullScopeAllowed": false,
       "redirectUris": [
-        "http://desk.localhost:8000/oauth/*"
+        "http://desk.localhost:${DESK_API_PORT}/oauth/*"
       ],
       "attributes": {
         "pkce.code.challenge.method": "S256"

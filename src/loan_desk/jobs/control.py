@@ -74,7 +74,7 @@ async def resume_job(
         # The loan first and then the job, in the same order as everywhere else.
         await _check_loan_is_free(conn, (await find_job(conn, job_id)).loan_id, besides=job_id)
         job = await lock_job(conn, job_id)
-        _check_is_theirs(job, person)
+        check_is_theirs(job, person)
         if job.state not in ("failed", "waiting_for_person"):
             # A stopping worker may also queue a running job. For a person, that would start a
             # second agent beside the first.
@@ -96,14 +96,14 @@ async def cancel_job(engine: AsyncEngine, queue: JobQueue, person: Actor, job_id
     """
     async with engine.begin() as conn:
         job = await lock_job(conn, job_id)
-        _check_is_theirs(job, person)
+        check_is_theirs(job, person)
         if job.state != "cancelled":
             job = await change_state(conn, job_id, "cancelled", cancelled_by=person.name)
         await queue.put_withdrawal(conn, job_id)
         return job
 
 
-def _check_is_theirs(job: Job, person: Actor) -> None:
+def check_is_theirs(job: Job, person: Actor) -> None:
     if job.started_by != person.subject:
         raise NotYours(f"{job.started_by_name} started this job, so only they can do that.")
 

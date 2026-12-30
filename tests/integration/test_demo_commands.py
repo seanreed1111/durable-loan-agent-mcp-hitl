@@ -1,5 +1,6 @@
 """The whole demo through the real `desk` command, answers typed on standard input."""
 
+import asyncio
 import io
 import re
 import signal
@@ -14,6 +15,7 @@ from loan_desk.cli import main
 from loan_desk.settings import Settings
 from tests.support import ROOT
 from tests.support.fake_keycloak import FakeKeycloak
+from tests.support.sign_ins import let_agent_work_for, let_in
 
 pytestmark = pytest.mark.integration
 
@@ -45,8 +47,8 @@ def shell(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> Shell:
-    keycloak.save_sign_in(tmp_path / ".sign-in", "alice", "desk-agent")
-    keycloak.save_sign_in(tmp_path / ".sign-in", "dana", "desk-web")
+    asyncio.run(let_agent_work_for(settings, "alice"))
+    asyncio.run(let_in(settings, "dana"))
     (tmp_path / "loans").symlink_to(ROOT / "loans")
     (tmp_path / ".env").write_text(
         f"DESK_DB_HOST={settings.db_host}\n"
@@ -60,6 +62,8 @@ def shell(
         f"DESK_KEYCLOAK_PORT={keycloak.port}\n"
         "DESK_AGENT_CLIENT_SECRET=agent-FAKEFAKEFAKE\n"
         "DESK_WEB_CLIENT_SECRET=web-FAKEFAKEFAKE\n"
+        "DESK_AGENT_TOKENS_KEY=agent-tokens-key-FAKEFAKEFAKE-for-tests\n"
+        "DESK_WEB_TOKENS_KEY=web-tokens-key-FAKEFAKEFAKE-for-tests\n"
         f"DESK_AGENT_FOLDER={tmp_path}/agent\n"
     )
     monkeypatch.chdir(tmp_path)
@@ -115,19 +119,21 @@ def test_running_everything_twice_changes_nothing(seeded: Shell) -> None:
 
 
 def test_the_person_who_started_the_job_cant_review_it(
-    seeded: Shell, keycloak: FakeKeycloak
+    seeded: Shell, settings: Settings, keycloak: FakeKeycloak
 ) -> None:
     seeded("demo run")
     code, shown = seeded("demo review --as alice", APPROVE_ALL)
     assert code == 1
-    assert "alice isn't signed in for desk-web." in shown
-    keycloak.save_sign_in(seeded.folder / ".sign-in", "alice", "desk-web")
+    # The agent may work for her, but she isn't signed in to decide.
+    assert "alice isn't signed in. Sign in as alice at http://desk.localhost:8000" in shown
+    asyncio.run(let_in(settings, "alice"))
     code, shown = seeded("demo review --as alice", APPROVE_ALL)
     assert code == 1
-    assert "alice can't have loanbook:approve: that needs the role approver" in shown
+    assert "Alice can't have loanbook:approve: that needs the role approver" in shown
 
     subject, name, roles = keycloak.people["alice"]
     keycloak.people["alice"] = (subject, name, roles | {"approver"})
+    asyncio.run(let_in(settings, "alice"))
     code, shown = seeded("demo review --as ALICE", APPROVE_ALL)
     assert code == 1
     assert "refused (self_approval)" in shown
@@ -180,8 +186,11 @@ def test_what_is_missing_is_explained(shell: Shell) -> None:
     for change, command, expected in (
         (("DESK_AGENT_CLIENT_SECRET", "UNUSED"), "demo run", "DESK_AGENT_CLIENT_SECRET is not set"),
         (("DESK_WEB_CLIENT_SECRET", "UNUSED"), "demo review --as Dana", "DESK_WEB_CLIENT_SECRET"),
-        (("agent-FAKE", "wrong-FAKE"), "demo run", "Is its secret in .env the one"),
-        (("DESK_KEYCLOAK_PORT=", "DESK_KEYCLOAK_PORT=9 #"), "demo run", "Keycloak doesn't answer"),
+        (("DESK_AGENT_TOKENS_KEY", "UNUSED"), "demo run", "DESK_AGENT_TOKENS_KEY is not set"),
+        (("DESK_WEB_TOKENS_KEY", "UNUSED"), "demo review --as Dana", "DESK_WEB_TOKENS_KEY"),
+        (("agent-tokens", "other-tokens"), "demo run", "Alice isn't signed in for desk-agent."),
+        (("web-tokens", "other-tokens"), "demo review --as Dana", "Dana isn't signed in for"),
+        (("DESK_KEYCLOAK_PORT=", "DESK_KEYCLOAK_PORT=9 #"), "demo run", "Alice has ended"),
     ):
         (shell.folder / ".env").write_text(env.replace(*change))
         code, shown = shell(command)

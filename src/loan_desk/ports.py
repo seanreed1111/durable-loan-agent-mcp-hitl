@@ -76,7 +76,11 @@ class Clock(Protocol):
 
 
 class SignInNeeded(Exception):
-    """There is no token to be had until a person signs in, or gets a role that is missing."""
+    """There is no token to be had until a person signs in."""
+
+
+class RoleMissing(Exception):
+    """Keycloak doesn't let this person do that. Signing in again wouldn't change it."""
 
 
 @dataclass(frozen=True)

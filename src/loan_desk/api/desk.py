@@ -1,20 +1,18 @@
 """What the endpoints work with, put together once at start-up."""
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
 from sqlalchemy.ext.asyncio import AsyncEngine
 
+from loan_desk.api.reception import Reception
+from loan_desk.api.session import Session, Sessions
+from loan_desk.auth.oauth_apps import AGENT_TOKENS_LAST
+from loan_desk.auth.scopes import RESOURCES
 from loan_desk.jobs.spend import SpendLimits
 from loan_desk.loanbook.models import Actor
-from loan_desk.ports import Filing, JobQueue
-
-
-def typed_person(name: str) -> Actor:
-    """Somebody whose name is only typed. The job API goes by this until phase 7 brings a page to
-    sign in on. The MCP servers don't: there, the same person needs a real sign-in."""
-    return Actor(subject=f"typed:{name.casefold()}", name=name, client_id="desk-api")
+from loan_desk.ports import Filing, JobQueue, RoleMissing, TokenSource
 
 
 class LoanFinder(Protocol):
@@ -25,8 +23,23 @@ class LoanFinder(Protocol):
 
 @dataclass(frozen=True)
 class Desk:
+    url: str  # the one address at which people sign in
     engine: AsyncEngine  # signed in as desk_api
     queue: JobQueue
     limits: SpendLimits
-    filings: LoanFinder
-    person: Actor  # who every request is from, until phase 7
+    sessions: Sessions
+    reception: Reception
+    filings: Callable[[Actor], LoanFinder]
+    agent_sign_ins: Callable[[Actor], TokenSource]  # what each person has let the agent do
+
+    async def check_agent_can_work(self, session: Session) -> None:
+        """For this person, and for long enough to go through a filing. Raises RoleMissing or
+        SignInNeeded. A job would otherwise start only to wait for a sign-in."""
+        if session.is_analyst is False:
+            raise RoleMissing(
+                f"{session.name} can't have the agent work: that needs the role analyst in "
+                "Keycloak."
+            )
+        source = self.agent_sign_ins(session.person)
+        for server in RESOURCES:
+            await source.token(server, good_for=AGENT_TOKENS_LAST)

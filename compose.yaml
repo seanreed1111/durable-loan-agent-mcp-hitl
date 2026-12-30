@@ -24,19 +24,13 @@ x-keycloak: &keycloak
   DESK_KEYCLOAK_HOST: keycloak
   DESK_KEYCLOAK_PORT: ${DESK_KEYCLOAK_PORT:-8080}
 
-# The API and the workers act for the person who started a job, as the program desk-agent. They get
-# that program's secret and its sign-ins, and nothing of desk-web's. So they can't approve.
+# The workers act for the person who started a job, as the program desk-agent. They get that
+# program's secret and the key to its sign-ins, and nothing of desk-web's. So they can't approve.
+# The API has both, because it is where people sign in.
 x-agent-sign-in: &agent-sign-in
   DESK_AGENT_CLIENT_SECRET: ${DESK_AGENT_CLIENT_SECRET:?add this line from .env.example to .env}
-  DESK_SIGN_IN_FOLDER: /run/desk-sign-in
-
-x-agent-sign-ins: &agent-sign-ins
-  type: bind
-  source: ${DESK_SIGN_IN_FOLDER:-./.sign-in}/desk-agent
-  target: /run/desk-sign-in/desk-agent
-  read_only: true
-  bind:
-    create_host_path: false # or Docker would make it, and it would belong to root
+  DESK_AGENT_TOKENS_KEY: ${DESK_AGENT_TOKENS_KEY:?add this line from .env.example to .env}
+  DESK_API_PORT: ${DESK_API_PORT:-8000} # part of the address at which people sign in
 
 services:
   postgres:
@@ -67,10 +61,11 @@ services:
       KC_HOSTNAME: http://keycloak.localhost:${DESK_KEYCLOAK_PORT:-8080}
       KC_HTTP_PORT: ${DESK_KEYCLOAK_PORT:-8080}
       KC_HEALTH_ENABLED: "true"
-      # desk-realm.json refers to these three. There is no admin account, because nothing needs one.
+      # desk-realm.json refers to these four. There is no admin account, because nothing needs one.
       DESK_AGENT_CLIENT_SECRET: ${DESK_AGENT_CLIENT_SECRET:?add this line from .env.example to .env}
       DESK_WEB_CLIENT_SECRET: ${DESK_WEB_CLIENT_SECRET:?add this line from .env.example to .env}
       DESK_DEMO_PASSWORD: ${DESK_DEMO_PASSWORD:?add this line from .env.example to .env}
+      DESK_API_PORT: ${DESK_API_PORT:-8000} # where a browser may be sent back to
     volumes:
       - ./deploy/keycloak/desk-realm.json:/opt/keycloak/data/import/desk-realm.json:ro
     ports:
@@ -132,18 +127,18 @@ services:
 
   api:
     <<: *desk
-    command: ["desk", "serve", "api", "--container-name", "api"]
+    command: ["desk", "serve", "api", "--container-name", "api", "--port", "8000"]
     environment:
       <<: [*database, *keycloak, *agent-sign-in]
       DESK_API_DB_PASSWORD: ${DESK_API_DB_PASSWORD}
-      DESK_DEV_USER: ${DESK_DEV_USER:?add this line from .env.example to .env}
+      DESK_WEB_CLIENT_SECRET: ${DESK_WEB_CLIENT_SECRET}
+      DESK_WEB_TOKENS_KEY: ${DESK_WEB_TOKENS_KEY:?add this line from .env.example to .env}
       DESK_FILINGS_URL: http://filings-mcp:8101/mcp
       DESK_MODEL_SOURCE: ${DESK_MODEL_SOURCE:-scripted}
       DESK_MAX_USD_PER_FILING: ${DESK_MAX_USD_PER_FILING:-5}
       DESK_MAX_USD_PER_JOB: ${DESK_MAX_USD_PER_JOB:-20}
       DESK_MAX_USD_PER_CREDIT_PERIOD: ${DESK_MAX_USD_PER_CREDIT_PERIOD:-60}
       DESK_CREDIT_PERIOD_START_DAY: ${DESK_CREDIT_PERIOD_START_DAY:-1}
-    volumes: [*agent-sign-ins]
     ports:
       - "127.0.0.1:${DESK_API_PORT:-8000}:8000" # only this computer can connect
     depends_on:
@@ -176,7 +171,6 @@ services:
       DESK_ALLOWS_FAULT_INJECTION: ${DESK_ALLOWS_FAULT_INJECTION:-false}
       DESK_FAULT_POINT: ${DESK_FAULT_POINT:-}
       DESK_FAULT_DOCUMENT_ID: ${DESK_FAULT_DOCUMENT_ID:-}
-    volumes: [*agent-sign-ins]
     # If one is killed, the other takes over its job. Docker doesn't restart it: there is no
     # restart policy, on purpose, so that nothing here depends on one.
     deploy:

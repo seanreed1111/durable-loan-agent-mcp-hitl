@@ -2,12 +2,12 @@
 
 What the servers make of a token is tested in ``test_access.py``, with tokens from a stand-in. This
 checks that Keycloak gives the tokens that the stand-in says it does, and that the servers take
-them. It also checks the login page, which the stand-in doesn't have.
+them. It also goes through the desk's own pages, with Keycloak's login page in between.
 """
 
-import socket
+import asyncio
 import time
-from collections.abc import Generator
+from collections.abc import AsyncGenerator, Generator
 from pathlib import Path
 from typing import Any
 
@@ -18,13 +18,18 @@ from pydantic import SecretStr
 from testcontainers.core.container import DockerContainer
 
 from loan_desk.agent.options import ServerUrls
-from loan_desk.auth.file_token_source import saved_sign_ins
+from loan_desk.api.app import serve_api
+from loan_desk.api.session import CSRF_HEADER
+from loan_desk.auth.login import Login
+from loan_desk.auth.oauth_apps import sign_ins_of
 from loan_desk.auth.scopes import CLIENT_SCOPES, RESOURCES, ClientId, Scope, ServerName
 from loan_desk.auth.verifier import KeycloakVerifier, SigningKeys
 from loan_desk.clock import SystemClock
+from loan_desk.db import open_engine
+from loan_desk.loanbook.models import Actor
 from loan_desk.mcp_servers.serving import serve_filings, serve_loan_book
 from loan_desk.ports import SignInNeeded
-from loan_desk.settings import Settings
+from loan_desk.settings import DESK_NAME, Settings
 from tests.contracts import check_token_source
 from tests.integration.conftest import Desk
 from tests.integration.test_access import (
@@ -33,8 +38,12 @@ from tests.integration.test_access import (
     question,
     tools_with,
 )
-from tests.support import ROOT
-from tests.support.keycloak_sign_in import SignInFailed, main, save, sign_in
+from tests.support import ROOT, free_port
+from tests.support.browser import Browser
+from tests.support.desk_sign_in import main as at_the_desk
+from tests.support.desk_sign_in import sign_in_at_the_desk
+from tests.support.keycloak_sign_in import SignInFailed, sign_in
+from tests.support.keycloak_sign_in import main as at_keycloak
 
 pytestmark = pytest.mark.integration
 
@@ -52,12 +61,13 @@ EVERYBODY = pytest.mark.parametrize(("person", "client_id"), CAN_HAVE)
 
 @pytest.fixture(scope="module")
 def running() -> Generator[Settings]:
-    """Keycloak, on a free port. The port is part of its name, so it has to be known before."""
-    with socket.create_server(("127.0.0.1", 0)) as free:
-        port = free.getsockname()[1]
+    """Keycloak, on a free port. The port is part of its name, so it has to be known before. So is
+    the port of the desk, because Keycloak only sends people back to there."""
+    port = free_port()
     settings = Settings.model_validate(
         {
             "keycloak_port": port,
+            "api_port": free_port(),
             "agent_client_secret": "agent-FAKEFAKEFAKE",
             "web_client_secret": "web-FAKEFAKEFAKE",
             "demo_password": PASSWORD,
@@ -73,6 +83,7 @@ def running() -> Generator[Settings]:
         .with_env("DESK_AGENT_CLIENT_SECRET", "agent-FAKEFAKEFAKE")
         .with_env("DESK_WEB_CLIENT_SECRET", "web-FAKEFAKEFAKE")
         .with_env("DESK_DEMO_PASSWORD", PASSWORD)
+        .with_env("DESK_API_PORT", str(settings.api_port))
         .with_bind_ports(8080, port)
     )
     with container:
@@ -91,13 +102,16 @@ def _is_up(settings: Settings) -> bool:
 
 
 @pytest.fixture
-def signed_in(running: Settings, tmp_path: Path) -> Settings:
-    """Everybody through every program, in a folder of this test."""
-    settings = running.model_copy(update={"sign_in_folder": tmp_path / "sign-in"})
-    for person, client_id in CAN_HAVE:
-        answer = sign_in(settings, person, client_id)
-        save(settings.sign_in_folder, person, client_id, answer["refresh_token"])
-    return settings
+async def site(desk: Desk, running: Settings) -> AsyncGenerator[Settings]:
+    """The desk with this Keycloak. The servers know no other either."""
+    changes = running.model_dump(
+        include={"keycloak_port", "api_port", "demo_password"}  # the secrets are the same
+    )
+    settings = desk.settings.model_copy(update=changes)
+    async with serve_filings(settings) as filings:
+        settings = settings.model_copy(update={"filings_url": filings})
+        async with serve_api(settings, settings.api_port):
+            yield settings
 
 
 def claims_of(token: str) -> dict[str, Any]:
@@ -147,17 +161,17 @@ def test_each_person_gets_only_what_their_role_and_the_program_allow(
 
 @EVERYBODY
 async def test_the_servers_let_each_token_do_what_the_plan_says(
-    desk: Desk, signed_in: Settings, person: str, client_id: ClientId
+    desk: Desk, running: Settings, person: str, client_id: ClientId
 ) -> None:
-    settings = desk.settings.model_copy(update={"keycloak_port": signed_in.keycloak_port})
-    whole = sign_in(signed_in, person, client_id)
+    settings = desk.settings.model_copy(update={"keycloak_port": running.keycloak_port})
+    whole = sign_in(running, person, client_id)
     async with serve_filings(settings) as filings, serve_loan_book(settings) as loan_book:
         servers = ServerUrls(filings=filings, loan_book=loan_book)
         names: tuple[ServerName, ...] = ("filings", "loanbook")
         for server in names:
             may = CAN_HAVE[person, client_id]
             here = {scope for scope in may if scope.startswith(f"{server}:")}
-            token = refresh(signed_in, client_id, whole["refresh_token"], " ".join(here))
+            token = refresh(running, client_id, whole["refresh_token"], " ".join(here))
             value = token["access_token"]
             await check_what_a_token_reaches(servers, value, server, tools_with(server, may))
             for wrong, why in (
@@ -190,13 +204,19 @@ def test_there_is_no_way_round_the_login_page(running: Settings) -> None:
                 refused = http.post(f"{endpoint}/token", auth=(client_id, secret), data=body)
                 assert refused.json()["error"] == "unauthorized_client"
             ask = {"response_type": "code", "client_id": client_id, "scope": "loanbook:read"}
-            own = {**ask, "redirect_uri": "http://desk.localhost:8000/oauth/callback"}
+            own = {**ask, "redirect_uri": f"{running.desk_url}/oauth/callback"}
             without_pkce = http.get(f"{endpoint}/auth", params=own)
             assert "error=invalid_request" in without_pkce.headers["location"]
-            elsewhere = http.get(
-                f"{endpoint}/auth", params={**ask, "redirect_uri": "http://evil.example/oauth/x"}
-            )
-            assert elsewhere.status_code == 400
+            for elsewhere in (
+                "http://evil.example/oauth/callback",
+                "http://desk.localhost:9/oauth/callback",
+                f"{running.desk_url}/",
+                f"{running.desk_url}/jobs",
+                f"{running.desk_url}/oauth/../jobs",
+                f"{running.desk_url}@evil.example/oauth/callback",
+            ):
+                refused = http.get(f"{endpoint}/auth", params={**ask, "redirect_uri": elsewhere})
+                assert refused.status_code == 400, elsewhere
         # Keycloak brings a program of its own that takes a password. It gets none of our scopes.
         for scope in EVERY_SCOPE:
             body = {
@@ -225,42 +245,109 @@ def test_a_wrong_password_or_secret_doesnt_get_in(running: Settings) -> None:
 # --- What our programs make of it -------------------------------------------------------
 
 
-async def test_a_kept_sign_in_gives_a_token_for_each_server(signed_in: Settings) -> None:
-    agent, web = (saved_sign_ins(signed_in, c) for c in ("desk-agent", "desk-web"))
-    alice = (await agent("Alice").token("loanbook")).actor
-    # This id is in the loan book, so it has to be the same in every new container.
-    assert alice.subject == "a11ce000-0000-4000-8000-000000000001"
-    assert (alice.name, alice.client_id) == ("alice", "desk-agent")
-    await check_token_source(agent("alice"), alice)
-    await check_token_source(web("bob"), (await web("bob").token("filings")).actor)
-    # Two workers with the same file don't get in each other's way.
-    others = [saved_sign_ins(signed_in, "desk-agent")("alice") for _ in range(3)]
-    for source in (*others, *others):
-        assert (await source.token("filings")).actor == alice
-    with pytest.raises(SignInNeeded, match="bob can't have loanbook:propose"):
-        await agent("bob").token("loanbook")
-    with pytest.raises(SignInNeeded, match="alice can't have loanbook:approve"):
-        await web("alice").token("loanbook")
+async def test_alice_signs_in_at_the_desk_and_out_again(site: Settings, desk: Desk) -> None:
+    async with Browser.for_desk(site) as browser:
+        await sign_in_at_the_desk(browser, site, "alice")
+        assert "Signed in as alice until" in browser.shows()
+        assert "Start" in browser.buttons()
+        # Keycloak asked for her password once, and she saw nothing of the two steps after that.
+        assert len([address for address in browser.went if "/callback?" in address]) == 3
+        assert len([a for a in browser.went if "/protocol/openid-connect/auth?" in a]) == 2
+
+        # This id is in the loan book, so it has to be the same in every new container.
+        alice = Actor(
+            subject="a11ce000-0000-4000-8000-000000000001", name="alice", client_id="desk-agent"
+        )
+        async with (
+            open_engine(site, "desk_worker") as one,
+            open_engine(site, "desk_worker") as other,
+        ):
+            sources = [sign_ins_of(site, "desk-agent", engine).of(alice) for engine in (one, other)]
+            await check_token_source(sources[0], alice)
+            # Two workers that both need a new token end up with the same one.
+            old = await sources[0].token("filings")
+            for source in sources:
+                source.drop("filings", old)
+            new = await asyncio.gather(*(source.token("filings") for source in sources))
+            assert new[0].value == new[1].value != old.value
+
+            await browser.press("Start")
+            assert "tiny-loan : waits for a worker" in browser.shows()
+            await browser.press("Sign out")
+            assert "You are signed out." in browser.shows()
+            for source in sources:
+                with pytest.raises(SignInNeeded, match="alice isn't signed in for desk-agent"):
+                    await source.token("filings")
+        await browser.follow("Sign in")
+        assert browser.address.startswith(site.sign_in_issuer)
+        assert "Sign In" in str(browser.page.text)  # it asks for the password again
 
 
 async def test_a_sign_in_that_was_ended_at_keycloak_gives_no_more_tokens(
-    signed_in: Settings,
+    site: Settings, desk: Desk
 ) -> None:
-    answer = sign_in(signed_in, "alice", "desk-agent")
-    file = save(signed_in.sign_in_folder, "alice", "desk-agent", answer["refresh_token"])
-    source = saved_sign_ins(signed_in, "desk-agent")("alice")
-    await source.token("filings")
-    secret = signed_in.client_secret("desk-agent").get_secret_value()
-    ended = httpx2.post(
-        f"{signed_in.keycloak_url}/protocol/openid-connect/logout",
-        auth=("desk-agent", secret),
-        data={"refresh_token": answer["refresh_token"]},
-        trust_env=False,
-    )
-    assert ended.status_code == 204
-    with pytest.raises(SignInNeeded, match="has ended"):
-        await source.token("loanbook")
-    assert file.exists()
+    async with Browser.for_desk(site) as browser, open_engine(site, "desk_api") as engine:
+        await sign_in_at_the_desk(browser, site, "alice")
+        (session,) = await desk.rows("SELECT session_key, subject FROM desk.web_sessions")
+        web = sign_ins_of(site, "desk-web", engine).app.auth(
+            RESOURCES["loanbook"], user_id=session["subject"], account=session["session_key"]
+        )
+        tokens = await web.get_tokens()
+        assert tokens is not None
+        assert tokens.refresh_token is not None
+        await Login(site, SigningKeys(site.keycloak_url, SystemClock()), SystemClock()).end(
+            tokens.refresh_token
+        )
+        # That was desk-web's token, and it ends what came of the same password for desk-agent too.
+        alice = Actor(subject=session["subject"], name="alice", client_id="desk-agent")
+        source = sign_ins_of(site, "desk-agent", engine).of(alice)
+        source.drop("filings", await source.token("filings"))
+        with pytest.raises(SignInNeeded, match="The sign-in of alice has ended"):
+            await source.token("filings")
+
+
+async def test_bob_signs_in_to_decide_and_gets_nothing_for_the_agent(
+    site: Settings, desk: Desk
+) -> None:
+    async with Browser.for_desk(site) as browser, open_engine(site, "desk_api") as engine:
+        await sign_in_at_the_desk(browser, site, "bob")
+        assert "bob can't have the agent work: that needs the role analyst" in browser.shows()
+        assert browser.buttons() == ["Sign out"]
+        tokens = await desk.count("desk.agent_oauth_values WHERE store_key ~ 'tokens'")
+        assert tokens == 0
+        (session,) = await desk.rows("SELECT session_key, subject FROM desk.web_sessions")
+        bob = Actor(subject=session["subject"], name="bob", client_id="desk-web")
+        web = sign_ins_of(site, "desk-web", engine, account=session["session_key"])
+        token = await web.of(bob).token("loanbook")
+        assert set(claims_of(token.value.get_secret_value())["scope"].split()) == {
+            "loanbook:approve",
+            "loanbook:read",
+            "openid",
+        }
+
+
+async def test_somebody_else_at_keycloak_doesnt_become_the_agents_person(
+    site: Settings, desk: Desk
+) -> None:
+    """Alice's desk session with Bob's sign-in at Keycloak, both in one browser."""
+    async with Browser.for_desk(site) as bobs, Browser.for_desk(site) as browser:
+        await sign_in_at_the_desk(bobs, site, "bob")
+        await sign_in_at_the_desk(browser, site, "alice")
+        kept = {name: value for name, value in browser.cookies.items() if name[0] == DESK_NAME}
+        keycloaks = {n: value for n, value in bobs.cookies.items() if n[0] != DESK_NAME}
+        async with open_engine(site, "desk_api") as engine:
+            (session,) = await desk.rows("SELECT * FROM desk.web_sessions WHERE name = 'alice'")
+            app = sign_ins_of(site, "desk-agent", engine).app
+            before = await app.auth(RESOURCES["filings"], user_id=session["subject"]).get_tokens()
+            begun = await app.auth(
+                RESOURCES["filings"], user_id=session["subject"]
+            ).start_authorization(session_id=session["session_key"])
+            browser.cookies = kept | keycloaks
+            await browser.open(begun.url)
+            assert browser.page.status_code == 400
+            assert "at Keycloak as somebody else" in browser.shows()
+            after = await app.auth(RESOURCES["filings"], user_id=session["subject"]).get_tokens()
+            assert after == before
 
 
 async def test_the_verifier_takes_nothing_but_an_access_token(running: Settings) -> None:
@@ -272,38 +359,58 @@ async def test_the_verifier_takes_nothing_but_an_access_token(running: Settings)
     assert await verifier.verify_token(answer["refresh_token"]) is None
 
 
-def test_the_command_that_signs_the_demo_people_in(
-    running: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+async def test_the_scripts_that_sign_the_demo_people_in(
+    site: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
 ) -> None:
     env = tmp_path / ".env"
     env.write_text(
-        f"DESK_KEYCLOAK_PORT={running.keycloak_port}\n"
+        f"DESK_KEYCLOAK_PORT={site.keycloak_port}\n"
+        f"DESK_API_PORT={site.api_port}\n"
         "DESK_AGENT_CLIENT_SECRET=agent-FAKEFAKEFAKE\n"
         "DESK_WEB_CLIENT_SECRET=web-FAKEFAKEFAKE\n"
         f"DESK_DEMO_PASSWORD={PASSWORD}\n"
     )
     monkeypatch.chdir(tmp_path)
-    assert main([]) == 0
-    first, second = capsys.readouterr().out.splitlines()
-    assert first.startswith("alice is signed in for desk-agent until ")
-    assert second.startswith("bob is signed in for desk-web until ")
-    assert first.endswith(" EST.")
-    kept = sorted(p.relative_to(tmp_path) for p in tmp_path.glob(".sign-in/*/*"))
-    assert [str(path) for path in kept] == [
-        ".sign-in/desk-agent/alice.json",
-        ".sign-in/desk-web/bob.json",
-    ]
-    assert main(["alice:desk-web"]) == 0
-    assert "Not allowed for alice: loanbook:approve" in capsys.readouterr().out
-    assert main(["--token", "loanbook", "bob:desk-web"]) == 0
-    claims = claims_of(capsys.readouterr().out.strip())
+
+    async def run(program: Any, *arguments: str) -> tuple[int, str, str]:
+        """In a thread, because the desk that it needs runs in this one."""
+        code = await asyncio.to_thread(program, list(arguments))
+        return code, *capsys.readouterr()
+
+    code, _, err = await run(at_the_desk)
+    assert code == 0
+    first, second = err.splitlines()[-2:]
+    assert first.startswith("as alice until ")
+    assert second.startswith("as bob until ")
+
+    code, out, _ = await run(at_the_desk, "--headers", "alice")
+    assert code == 0
+    # The desk runs in this test, so what it logs is there too.
+    headers = dict(line.split(": ", 1) for line in out.splitlines()[-2:])
+    assert headers.keys() == {"Cookie", CSRF_HEADER}
+    async with httpx2.AsyncClient(trust_env=False, headers=headers) as http:
+        jobs = f"http://127.0.0.1:{site.api_port}/jobs"
+        assert (await http.get(jobs)).json() == []
+        started = await http.post(
+            jobs, json={"loan_id": "tiny-loan"}, headers={"Idempotency-Key": "a key"}
+        )
+        assert started.json()["started_by"] == "alice"
+
+    code, out, _ = await run(at_keycloak, "bob:desk-web", "loanbook")
+    claims = claims_of(out.strip())
     assert claims["aud"] == RESOURCES["loanbook"]
     assert set(claims["scope"].split()) == {"loanbook:approve", "loanbook:read"}
+
     env.write_text(env.read_text().replace(PASSWORD, "wrong-FAKEFAKEFAKE"))
-    assert main(["bob:desk-web"]) == 1
-    env.write_text("DESK_KEYCLOAK_PORT=9\nDESK_DEMO_PASSWORD=x-FAKEFAKEFAKE\n")
-    assert main(["bob:desk-web"]) == 1
-    said = capsys.readouterr().err
-    assert "Not signed in: Keycloak doesn't take" in said
-    assert "docker compose up --detach --wait keycloak" in said
-    assert "FAKEFAKEFAKE" not in said
+    assert (await run(at_keycloak, "bob:desk-web", "loanbook"))[0] == 1
+    code, _, err = await run(at_the_desk, "bob")
+    assert code == 1
+    assert "Not signed in: bob didn't get past Keycloak" in err
+    env.write_text("DESK_KEYCLOAK_PORT=9\nDESK_API_PORT=9\nDESK_DEMO_PASSWORD=x-FAKEFAKEFAKE\n")
+    code, _, err = await run(at_keycloak, "bob:desk-web", "loanbook")
+    assert code == 1
+    assert "docker compose up --detach --wait keycloak" in err
+    code, _, err = await run(at_the_desk, "bob")
+    assert code == 1
+    assert "docker compose up --detach --wait" in err
+    assert "FAKEFAKEFAKE" not in err

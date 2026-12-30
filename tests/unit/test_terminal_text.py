@@ -3,7 +3,6 @@ from uuid import UUID
 
 import pytest
 
-from loan_desk.api.desk import typed_person
 from loan_desk.clock import SystemClock, show_time
 from loan_desk.demo import _ask_about, _field, demo_job_id, printable
 from loan_desk.loanbook.models import ChangeLine
@@ -39,11 +38,6 @@ def test_times_are_shown_in_us_eastern(utc: tuple[int, ...], shown: str) -> None
 def test_text_from_a_filing_cant_control_the_terminal(raw: str, shown: str) -> None:
     assert printable(raw) == shown
     assert _field("Quote", raw) == f"    {'Quote':<14}{shown}"
-
-
-def test_the_same_name_in_another_case_is_the_same_person() -> None:
-    assert typed_person("DANA").subject == typed_person("Dana").subject
-    assert typed_person("Dana").subject != typed_person("Alice").subject
 
 
 @pytest.mark.parametrize("is_deleted", [True, False])

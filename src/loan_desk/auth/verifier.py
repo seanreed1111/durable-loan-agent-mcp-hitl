@@ -23,11 +23,15 @@ logger = structlog.get_logger()
 
 _KEYS_LAST = dt.timedelta(hours=1)
 _LOOKS_AGAIN_AFTER = dt.timedelta(seconds=5)  # or anybody could have us ask Keycloak all day
-_CLOCKS_DIFFER_BY = dt.timedelta(seconds=5)
+CLOCKS_DIFFER_BY = dt.timedelta(seconds=5)
 
 
 class KeycloakUnreachable(Exception):
     """Nobody can be let in or turned away until Keycloak answers."""
+
+
+class KeycloakRefuses(Exception):
+    """Keycloak doesn't take the program itself, whoever is signed in. That is a wrong setting."""
 
 
 class _Claims(BaseModel):
@@ -106,7 +110,7 @@ class KeycloakVerifier:
                     algorithms=["RS256"],
                     audience=resource,
                     issuer=self._issuer,
-                    leeway=_CLOCKS_DIFFER_BY,
+                    leeway=CLOCKS_DIFFER_BY,
                     # strict_aud: made out to this server alone. One that is good at both could be
                     # taken from one and used at the other.
                     options={"require": ["exp", "iat", "iss", "aud", "sub"], "strict_aud": True},

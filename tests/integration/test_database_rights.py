@@ -33,6 +33,10 @@ DESK_TABLES = (
     "session_entries",
     "model_usage",
     "procrastinate_jobs",
+    "agent_oauth_values",
+    "web_oauth_values",
+    "web_sessions",
+    "agent_sign_ins",
 )
 
 
@@ -203,6 +207,36 @@ async def test_what_the_job_roles_cant_do(with_job: Desk) -> None:
         for table in DESK_TABLES:
             statement = f"SELECT * FROM desk.{table}"
             assert "permission denied for schema desk" in await _error(with_job, role, statement)
+
+
+async def test_the_worker_can_renew_the_agents_sign_ins_and_nothing_else(desk: Desk) -> None:
+    """An approver's tokens are out of its reach, whatever is in its settings."""
+    async with desk.owner.connect() as conn:
+        await conn.execute(text("SET ROLE desk_worker"))
+        await conn.execute(text("SELECT * FROM desk.agent_oauth_values FOR UPDATE"))
+        await conn.execute(text("SELECT * FROM desk.agent_sign_ins"))
+        await conn.execute(
+            text("UPDATE desk.agent_oauth_values SET value = '', expires_at = now()")
+        )
+    for statement in (
+        *(
+            f"{verb} desk.{table}{rest}"
+            for table in ("web_oauth_values", "web_sessions")
+            for verb, rest in (
+                ("SELECT * FROM", ""),
+                ("INSERT INTO", " DEFAULT VALUES"),
+                ("UPDATE", " SET expires_at = now()"),
+                ("DELETE FROM", ""),
+                ("TRUNCATE", ""),
+            )
+        ),
+        "INSERT INTO desk.agent_oauth_values (store_key, value) VALUES ('x', '')",
+        "UPDATE desk.agent_oauth_values SET store_key = 'x'",
+        "DELETE FROM desk.agent_oauth_values",
+        "UPDATE desk.agent_sign_ins SET signed_in_at = now()",
+        "DELETE FROM desk.agent_sign_ins",
+    ):
+        assert "permission denied" in await _error(desk, "desk_worker", statement), statement
 
 
 async def test_the_database_keeps_one_active_job_for_a_loan(with_job: Desk) -> None:

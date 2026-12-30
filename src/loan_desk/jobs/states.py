@@ -20,6 +20,8 @@ from loan_desk.loanbook.models import Actor
 JobState = Literal["queued", "running", "waiting_for_person", "succeeded", "failed", "cancelled"]
 WaitingFor = Literal["approval", "question", "sign_in", "spend_limit"]
 
+# What stops a run through no fault of the agent's. It uses up neither an attempt nor a try.
+CUT_SHORT_BY: frozenset[WaitingFor] = frozenset({"sign_in", "spend_limit"})
 ACTIVE: tuple[JobState, ...] = ("queued", "running", "waiting_for_person")
 MOVES: frozenset[tuple[JobState, JobState]] = frozenset(
     {
@@ -72,6 +74,11 @@ class Job(BaseModel):
     created_at: dt.datetime
     updated_at: dt.datetime
 
+    @property
+    def person(self) -> Actor:
+        """Whoever started it. The agent does all its work for them."""
+        return Actor(subject=self.started_by, name=self.started_by_name, client_id="desk-agent")
+
 
 async def find_job(conn: AsyncConnection, job_id: UUID) -> Job:
     return await _load(conn, job_id, "")
@@ -118,7 +125,7 @@ async def change_state(
         problem = storable(problem)
     # A run that was cut short may still succeed, so it uses up no attempt.
     ended = job.state == "running" and to != "cancelled"
-    is_cut_short = to == "queued" or "spend_limit" in waiting_for
+    is_cut_short = to == "queued" or not CUT_SHORT_BY.isdisjoint(waiting_for)
     await conn.execute(
         text(
             """
