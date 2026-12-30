@@ -298,7 +298,7 @@ def test_the_command_that_signs_the_demo_people_in(
     assert main(["--token", "loanbook", "bob:desk-web"]) == 0
     claims = claims_of(capsys.readouterr().out.strip())
     assert claims["aud"] == RESOURCES["loanbook"]
-    assert claims["scope"] == "loanbook:approve loanbook:read"
+    assert set(claims["scope"].split()) == {"loanbook:approve", "loanbook:read"}
     env.write_text(env.read_text().replace(PASSWORD, "wrong-FAKEFAKEFAKE"))
     assert main(["bob:desk-web"]) == 1
     env.write_text("DESK_KEYCLOAK_PORT=9\nDESK_DEMO_PASSWORD=x-FAKEFAKEFAKE\n")
