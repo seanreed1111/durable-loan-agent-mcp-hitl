@@ -41,10 +41,13 @@ for name in $(env | LC_ALL=C sed -n 's/^\\([A-Za-z_][A-Za-z0-9_]*\\)=.*/\\1/p');
     *) unset "$name" ;;
   esac
 done
+set -- {cli} "$@"
+# If the program is killed, it can't stop this. So the system does, where it can.
+if setpriv --pdeathsig KILL true 2>/dev/null; then set -- setpriv --pdeathsig KILL "$@"; fi
 # In a session of its own, or a Ctrl-C in the terminal would stop it before the program can.
 # Closing the terminal doesn't reach it either, so the program has to stop it then.
-if command -v setsid >/dev/null; then exec setsid {cli} "$@"; fi
-exec {cli} "$@"
+if command -v setsid >/dev/null; then set -- setsid "$@"; fi
+exec "$@"
 """
 
 

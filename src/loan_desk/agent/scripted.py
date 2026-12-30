@@ -5,7 +5,8 @@ tool call. It doesn't understand the text. The loan book treats its proposals li
 a quote that isn't in the filing is refused.
 
 It keeps no state. What comes next follows from the conversation in the request, so a conversation
-that is carried on somewhere else goes on in the same place.
+that is carried on by another worker goes on there too. A filing that comes again is gone through
+again.
 """
 
 import re
@@ -85,6 +86,7 @@ class ScriptedModel:
         steps.append(
             call("mcp__loanbook__submit_change_set", **names, has_no_changes=not filing.lines)
         )
+        steps.append(call("mcp__job__finish_filing", document_id=names["document_id"]))
         return steps
 
 

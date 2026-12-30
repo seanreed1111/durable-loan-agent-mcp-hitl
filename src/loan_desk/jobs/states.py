@@ -25,7 +25,7 @@ MOVES: frozenset[tuple[JobState, JobState]] = frozenset(
     {
         ("queued", "running"),  # a worker claims it
         ("queued", "cancelled"),
-        ("running", "queued"),  # its worker is stopping
+        ("running", "queued"),  # its worker is stopping, or is gone
         ("running", "waiting_for_person"),
         ("running", "succeeded"),
         ("running", "failed"),
@@ -67,6 +67,8 @@ class Job(BaseModel):
     problem: str | None
     attempts: int
     lease_epoch: int
+    claim_id: UUID | None
+    session_id: UUID | None
     created_at: dt.datetime
     updated_at: dt.datetime
 
@@ -104,16 +106,17 @@ async def change_state(
     epoch: int | None = None,
     waiting_for: Collection[WaitingFor] = (),
     problem: str | None = None,
+    claim_id: UUID | None = None,
     **details: Any,
 ) -> Job:
-    """Make one move, with its event. ``details`` go into the event."""
+    """Make one move, with its event. ``details`` go into the event. A worker that claims the job
+    gives a ``claim_id`` of its own."""
     job = await lock_job(conn, job_id, epoch=epoch)
     if (job.state, to) not in MOVES:
         raise MoveRefused(job.state, to)
     if problem is not None:
-        # It can be the agent's words, and Postgres refuses half an emoji and a NUL.
-        problem = problem.encode("utf-8", "replace").decode().replace("\0", "")
-    # A run that a limit or a stopping worker cut short may still succeed, so it uses up no attempt.
+        problem = storable(problem)
+    # A run that was cut short may still succeed, so it uses up no attempt.
     ended = job.state == "running" and to != "cancelled"
     is_cut_short = to == "queued" or "spend_limit" in waiting_for
     await conn.execute(
@@ -136,12 +139,22 @@ async def change_state(
             "epochs": int(to in ("running", "cancelled")),
         },
     )
+    if claim_id is not None:  # on its own, because the API's role may not write it
+        await conn.execute(
+            text("UPDATE desk.jobs SET claim_id = :claim_id WHERE job_id = :job_id"),
+            {"job_id": job_id, "claim_id": claim_id},
+        )
     if waiting_for:
         details["waiting_for"] = sorted(waiting_for)
     if problem is not None:
         details["problem"] = problem
     await add_event(conn, job_id, to, **details)
     return await find_job(conn, job_id)
+
+
+def storable(words: str) -> str:
+    """Words that can be the agent's. Postgres refuses half an emoji and a NUL."""
+    return words.encode("utf-8", "replace").decode().replace("\0", "")
 
 
 async def create_job(

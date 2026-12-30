@@ -1,24 +1,23 @@
 """Runs a job: claims it, has the agent go through the filings, and says how it ended.
 
-For now a job is one attempt over all filings, so one that is resumed starts at the first filing
-again. A worker that is told to stop puts its job back in the queue. A worker that is killed can't,
-nor can one that finds no Postgres for over a minute, and then the job stays as it is until somebody
-cancels it. Phase 5 changes both.
+Progress is saved after each filing, so a job that comes back starts at the first filing that isn't
+done. A worker that is told to stop puts its job back in the queue. One that is killed can't, and
+nor can one that finds no Postgres for over a minute. Then the reconciler of another worker does.
 """
 
 import asyncio
-import time
-from collections.abc import AsyncIterator, Awaitable, Callable
-from typing import Any
-from uuid import UUID
+from collections.abc import AsyncIterator, Callable, Sequence
+from uuid import UUID, uuid4
 
 import structlog
-from sqlalchemy.exc import DBAPIError, InterfaceError, OperationalError
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from loan_desk.agent.runner import AgentStopped, OutOfCredit
-from loan_desk.jobs.events import EventKind, add_event
-from loan_desk.jobs.spend import SpendLimitReached, SpendLimits, record_use
+from loan_desk.jobs.events import add_event
+from loan_desk.jobs.faults import Faults
+from loan_desk.jobs.filing_loop import MAX_ATTEMPTS, FilingLoop
+from loan_desk.jobs.spend import SpendLimitReached, SpendLimits
 from loan_desk.jobs.states import (
     Job,
     JobState,
@@ -29,19 +28,21 @@ from loan_desk.jobs.states import (
     find_job,
     lock_job,
 )
-from loan_desk.loanbook.models import ChangeSet, Refused
+from loan_desk.jobs.steps import PostgresJobRecord, leave_step
+from loan_desk.jobs.transactions import write
+from loan_desk.loanbook.models import Actor, ChangeSet, Refused
 from loan_desk.mcp_client import ToolCallFailed
 from loan_desk.mcp_servers.identity import typed_actor
-from loan_desk.ports import AgentReport, AgentRunner, JobBook, JobQueue, ModelUse
+from loan_desk.ports import AgentRunner, FilingList, JobBook, JobQueue, JobRun
 
 logger = structlog.get_logger()
 
 LOOK_EVERY_SECONDS = 1.0  # how soon the worker notices that its job was cancelled
-WRITE_AGAIN_FOR_SECONDS = 60
 
 
 class JobWorker:
-    """It has no rights on the loan book. The agent and ``books`` go through the servers."""
+    """It has no rights on the loan book. The agent, ``books`` and ``filings`` go through the
+    servers."""
 
     def __init__(
         self,
@@ -49,19 +50,26 @@ class JobWorker:
         queue: JobQueue,
         agent: AgentRunner,
         books: Callable[[Job], JobBook],
+        filings: Callable[[Job], FilingList],
         limits: SpendLimits,
+        *,
+        max_attempts: int = MAX_ATTEMPTS,
+        faults: Faults | None = None,
     ) -> None:
         self._engine = engine
         self._queue = queue
         self._agent = agent
         self._books = books
+        self._filings = filings
         self._limits = limits
+        self._max_attempts = max_attempts
+        self._faults = faults
 
     async def run(self, job_id: UUID) -> None:
         log = logger.bind(job_id=str(job_id))
-        job: Job | None = None
+        claim_id = uuid4()
         try:
-            job = await self._claim(job_id)
+            job = await self._claim(job_id, claim_id)
             if job is None:
                 return
             log = log.bind(loan_id=job.loan_id)
@@ -71,11 +79,9 @@ class JobWorker:
             await self._withdraw_later(job_id)
             log.info("agent_stopped", reason=str(lost))
         except asyncio.CancelledError:
-            epoch = job.lease_epoch if job else None
-            try:
-                await _write(self._engine, lambda conn: self._put_back(conn, job_id, epoch))
+            if await write(self._engine, lambda conn: self._put_back(conn, job_id, claim_id)):
                 log.info("job_put_back", reason="the worker stopped")
-            except LeaseLost:
+            else:
                 await self._withdraw_later(job_id)
             raise
         else:
@@ -89,57 +95,55 @@ class JobWorker:
                 job = await find_job(conn, job_id)
             if job.state != "cancelled":
                 return
-            async for document_id in _withdraw_undecided(self._books(job), job):
+            book = self._books(job)
+            # From then on, an agent that is still at it can't propose anything more.
+            await book.start_run(_actor(job), job_id, job.loan_id, job.lease_epoch)
+            async for document_id in _withdraw_undecided(book, job):
                 withdrawn.insert(0, document_id)  # in filing order
         except asyncio.CancelledError:  # the worker has to stop, so the next one does the rest
             await self._withdraw_later(job_id)
             raise
         finally:  # also when the rest has to wait for another try
             if withdrawn:
-                await _write(self._engine, lambda conn: _add_withdrawn(conn, job_id, withdrawn))
+                await write(self._engine, lambda conn: _add_withdrawn(conn, job_id, withdrawn))
                 logger.info("proposals_withdrawn", job_id=str(job_id), document_ids=withdrawn)
 
-    async def _claim(self, job_id: UUID) -> Job | None:
-        has_tried = False
-
+    async def _claim(self, job_id: UUID, claim_id: UUID) -> Job | None:
         async def claim(conn: AsyncConnection) -> Job:
-            nonlocal has_tried
-            is_first_try, has_tried = not has_tried, True
-            try:
-                return await change_state(conn, job_id, "running")
-            except MoveRefused as refused:
-                if refused.was == "running" and not is_first_try:
-                    # The first try did work, and only its answer got lost. A queued job has one
-                    # queue entry, so nobody else can have claimed it.
-                    return await find_job(conn, job_id)
-                raise
+            now = await lock_job(conn, job_id)
+            if now.state == "running" and now.claim_id == claim_id:
+                return now  # an earlier try did work, and only its answer got lost
+            return await change_state(conn, job_id, "running", claim_id=claim_id)
 
         try:
-            return await _write(self._engine, claim)
-        except MoveRefused as refused:  # cancelled while it was in the queue
+            return await write(self._engine, claim)
+        except MoveRefused as refused:  # cancelled, or another worker has it
             logger.info("job_not_run", job_id=str(job_id), state=refused.was)
             return None
 
-    async def _put_back(self, conn: AsyncConnection, job_id: UUID, epoch: int | None) -> None:
-        """Without an ``epoch``, the worker had to stop before it knew whether its claim worked."""
-        now = await lock_job(conn, job_id, epoch=epoch)
-        if now.state == "running":
-            await change_state(conn, job_id, "queued", epoch=epoch, reason="the worker stopped")
-        elif now.state != "queued":  # cancelled while it was in the queue
-            return
+    async def _put_back(self, conn: AsyncConnection, job_id: UUID, claim_id: UUID) -> bool:
+        """Not if the job isn't this worker's any more. The worker may also have to stop before it
+        knows whether its claim worked, and then the job can still be in the queue."""
+        now = await lock_job(conn, job_id)
+        if now.state == "running" and now.claim_id == claim_id:
+            await leave_step(conn, job_id, uses_up_try=False)
+            await change_state(conn, job_id, "queued", reason="the worker stopped")
+        elif now.state != "queued":
+            return False
         await self._queue.put_run(conn, job_id)
+        return True
 
     async def _withdraw_later(self, job_id: UUID) -> None:
         """The agent may have proposed something between the cancel and its own end."""
-        await _write(self._engine, lambda conn: self._queue.put_withdrawal(conn, job_id))
+        await write(self._engine, lambda conn: self._queue.put_withdrawal(conn, job_id))
 
     async def _run_and_finish(self, job: Job) -> Job:
         to: JobState = "waiting_for_person"
         waiting_for: tuple[WaitingFor, ...] = ()
         problem: str | None = None
         try:
-            report = await self._run_while_ours(job)
-            if any(change_set.status == "pending" for change_set in report.change_sets):
+            submitted = await self._run_while_ours(job)
+            if any(change_set.status == "pending" for change_set in submitted):
                 waiting_for = ("approval",)
             else:
                 to = "succeeded"
@@ -154,19 +158,24 @@ class JobWorker:
             what = error.orig if isinstance(error, DBAPIError) else error  # without the SQL
             to, problem = "failed", f"{type(error).__name__}: {what}"
             logger.exception("job_failed", job_id=str(job.job_id))
-        return await _write(
-            self._engine,
-            lambda conn: change_state(
+
+        async def leave(conn: AsyncConnection) -> Job:
+            now = await lock_job(conn, job.job_id)
+            if now.lease_epoch == job.lease_epoch and now.state == to:
+                return now  # an earlier try did work, and only its answer got lost
+            await leave_step(conn, job.job_id, uses_up_try="spend_limit" not in waiting_for)
+            return await change_state(
                 conn,
                 job.job_id,
                 to,
                 epoch=job.lease_epoch,
                 waiting_for=waiting_for,
                 problem=problem,
-            ),
-        )
+            )
 
-    async def _run_while_ours(self, job: Job) -> AgentReport:
+        return await write(self._engine, leave)
+
+    async def _run_while_ours(self, job: Job) -> Sequence[ChangeSet]:
         """Run the agent, and stop it as soon as the job isn't this worker's any more."""
         agent = asyncio.create_task(self._run_agent(job))
         lost = asyncio.create_task(self._until_lost(job))
@@ -179,17 +188,26 @@ class JobWorker:
             # Closes Claude Code, and kills it if it is still there after a few seconds.
             await asyncio.gather(agent, lost, return_exceptions=True)
 
-    async def _run_agent(self, job: Job) -> AgentReport:
-        left = await _write(self._engine, lambda conn: self._limits.check(conn, job.job_id))
-        return await self._agent.run(
-            typed_actor(job.started_by_name),
-            job.job_id,
-            job.loan_id,
-            log=_JobLog(self._engine, job, self._limits),
-            max_usd=left,
+    async def _run_agent(self, job: Job) -> Sequence[ChangeSet]:
+        run = JobRun(_actor(job), job.job_id, job.loan_id, job.lease_epoch)
+        book = self._books(job)
+        try:
+            await book.start_run(run.actor, run.job_id, run.loan_id, run.epoch)
+        except Refused as refused:
+            if refused.code == "superseded":
+                raise LeaseLost(str(refused)) from refused
+            raise
+        loop = FilingLoop(
+            self._agent,
+            book,
+            self._filings(job),
+            PostgresJobRecord(self._engine, job, self._limits),
+            max_attempts=self._max_attempts,
+            faults=self._faults,
         )
+        return await loop.run(run)
 
-    async def _until_lost(self, job: Job) -> AgentReport:
+    async def _until_lost(self, job: Job) -> Sequence[ChangeSet]:
         """Only ever ends by raising LeaseLost."""
         while True:
             await asyncio.sleep(LOOK_EVERY_SECONDS)
@@ -203,55 +221,8 @@ class JobWorker:
                 raise LeaseLost(f"The job is {now.state} now.")
 
 
-class _JobLog:
-    """A RunLog that writes to the job, and stops the run at a limit or once the job is lost."""
-
-    def __init__(self, engine: AsyncEngine, job: Job, limits: SpendLimits) -> None:
-        self._engine = engine
-        self._job = job
-        self._limits = limits
-
-    async def filing_started(self, document_id: str) -> None:
-        await self._add("filing_started", document_id=document_id)
-
-    async def filing_submitted(self, change_set: ChangeSet) -> None:
-        await self._add(
-            "filing_submitted",
-            document_id=change_set.document_id,
-            change_set_id=str(change_set.change_set_id),
-            changes=len(change_set.lines),
-        )
-
-    async def model_used(self, use: ModelUse) -> None:
-        job_id, attempt = self._job.job_id, self._job.attempts + 1
-        # Written down first, and also for a job that was cancelled: it has been used.
-        await _write(
-            self._engine,
-            lambda conn: record_use(conn, job_id, attempt, self._limits.model_source, use),
-        )
-        await _write(self._engine, lambda conn: self._limits.check(conn, job_id))
-
-    async def _add(self, kind: EventKind, **details: Any) -> None:
-        async def add(conn: AsyncConnection) -> None:
-            await lock_job(conn, self._job.job_id, epoch=self._job.lease_epoch)
-            await add_event(conn, self._job.job_id, kind, **details)
-
-        await _write(self._engine, add)
-
-
-async def _write[T](engine: AsyncEngine, change: Callable[[AsyncConnection], Awaitable[T]]) -> T:
-    """One transaction, tried again for a while if Postgres is away. Nobody else knows how the job
-    has to go on."""
-    deadline = time.monotonic() + WRITE_AGAIN_FOR_SECONDS
-    while True:
-        try:
-            async with engine.begin() as conn:
-                return await change(conn)
-        except (OperationalError, InterfaceError):
-            if time.monotonic() > deadline:
-                raise
-            logger.warning("write_failed", tries_again=True, exc_info=True)
-            await asyncio.sleep(1)
+def _actor(job: Job) -> Actor:
+    return typed_actor(job.started_by_name)
 
 
 async def _add_withdrawn(conn: AsyncConnection, job_id: UUID, document_ids: list[str]) -> None:
@@ -262,7 +233,6 @@ async def _add_withdrawn(conn: AsyncConnection, job_id: UUID, document_ids: list
 async def _withdraw_undecided(book: JobBook, job: Job) -> AsyncIterator[str]:
     """Gives each filing whose proposal it took back. The latest filing goes first, because a
     proposal can't be taken back while a later one builds on it."""
-    actor = typed_actor(job.started_by_name)
     undecided = [
         change_set
         for change_set in await book.get_change_sets(job.loan_id)
@@ -270,7 +240,13 @@ async def _withdraw_undecided(book: JobBook, job: Job) -> AsyncIterator[str]:
     ]
     for change_set in sorted(undecided, key=lambda s: s.document_order, reverse=True):
         try:
-            await book.withdraw_change_set(actor, job.job_id, job.loan_id, change_set.document_id)
+            await book.withdraw_change_set(
+                _actor(job),
+                job.job_id,
+                job.loan_id,
+                change_set.document_id,
+                epoch=job.lease_epoch,
+            )
         except Refused as refused:
             if refused.code != "not_pending":  # a person decided on it in the meantime
                 raise

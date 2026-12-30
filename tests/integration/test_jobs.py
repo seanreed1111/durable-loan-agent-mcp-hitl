@@ -8,7 +8,6 @@ import asyncio
 import datetime as dt
 from collections.abc import AsyncGenerator, Collection
 from contextlib import asynccontextmanager
-from decimal import Decimal
 from typing import Any, Literal
 from uuid import UUID, uuid4
 
@@ -21,7 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 from loan_desk.agent.runner import AgentStopped
 from loan_desk.db import database_url
 from loan_desk.jobs.events import events_after
-from loan_desk.jobs.queue import work
+from loan_desk.jobs.queue import ProcrastinateQueue, work
 from loan_desk.jobs.states import (
     ACTIVE,
     MOVES,
@@ -31,9 +30,9 @@ from loan_desk.jobs.states import (
     WaitingFor,
     change_state,
 )
-from loan_desk.jobs.worker import _JobLog
-from loan_desk.loanbook.models import Actor, ChangeSet, LineDecision, Refused
-from loan_desk.ports import AgentReport, RunLog
+from loan_desk.jobs.steps import PostgresJobRecord
+from loan_desk.loanbook.models import ChangeSet, LineDecision, Refused
+from loan_desk.ports import Filing, FilingTask
 from tests.contracts import check_job_queue
 from tests.integration.conftest import Desk
 from tests.integration.job_support import JobDesk, open_job_desk
@@ -117,7 +116,7 @@ async def test_many_requests_at_once_start_one_job(jobs: JobDesk) -> None:
 
 
 async def test_a_job_and_its_queue_entry_are_written_together(jobs: JobDesk) -> None:
-    class Broken:
+    class Broken(ProcrastinateQueue):
         async def put_run(self, conn: AsyncConnection, job_id: UUID) -> None:
             raise RuntimeError("no queue")
 
@@ -204,16 +203,23 @@ async def test_an_older_claim_cant_change_the_job(jobs: JobDesk) -> None:
         await change_state(conn, job_id, "succeeded", epoch=new.lease_epoch)
 
 
+def _filing(document_id: str) -> Filing:
+    return Filing(
+        document_id=document_id, document_order=1, title="A filing", dated=dt.date(2026, 1, 1)
+    )
+
+
 async def test_polling_misses_nothing_while_events_are_added(jobs: JobDesk) -> None:
     """Four writers add events at once, and a client that asks for what is new sees each once."""
     job = await jobs.started()
     async with jobs.worker_engine.begin() as conn:
         claimed = await change_state(conn, id_of(job), "running")
-    log = _JobLog(jobs.worker_engine, claimed, jobs.limits)
+    record = PostgresJobRecord(jobs.worker_engine, claimed, jobs.limits)
+    await record.plan([_filing(f"{writer}-{n}") for writer in range(4) for n in range(15)])
 
     async def add(writer: int) -> None:
         for number in range(15):
-            await log.filing_started(f"{writer}-{number}")
+            await record.begin(f"{writer}-{number}", 1)
 
     writers = [asyncio.create_task(add(writer)) for writer in range(4)]
     seen: list[dict] = []
@@ -304,18 +310,10 @@ class StubbornAgent:
         self._real = jobs.desk.agent
         self._problems = list(problems)
 
-    async def run(
-        self,
-        actor: Actor,
-        job_id: UUID,
-        loan_id: str,
-        *,
-        log: RunLog | None = None,
-        max_usd: Decimal | None = None,
-    ) -> AgentReport:
+    async def work_on(self, task: FilingTask, *args: Any, **options: Any) -> str:
         if self._problems:
             raise self._problems.pop(0)
-        return await self._real.run(actor, job_id, loan_id, log=log)
+        return await self._real.work_on(task, *args, **options)
 
 
 async def test_a_failed_job_says_why_and_can_be_resumed(jobs: JobDesk) -> None:
@@ -374,6 +372,9 @@ async def test_a_job_that_is_under_way_cant_be_resumed(jobs: JobDesk) -> None:
 # --- Cancelling -------------------------------------------------------------------------
 
 
+LAST = "amendment-2"
+
+
 class WaitingAgent(StubbornAgent):
     """Submits everything, and then doesn't come back."""
 
@@ -382,8 +383,10 @@ class WaitingAgent(StubbornAgent):
         self.has_submitted = asyncio.Event()
         self.was_stopped = False
 
-    async def run(self, *args, **options) -> AgentReport:
-        await super().run(*args, **options)
+    async def work_on(self, task: FilingTask, *args: Any, **options: Any) -> str:
+        said = await super().work_on(task, *args, **options)
+        if task.filing.document_id != LAST:
+            return said
         self.has_submitted.set()
         try:
             await asyncio.sleep(3600)
@@ -432,13 +435,14 @@ async def test_cancelling_a_running_job_stops_the_agent(jobs: JobDesk) -> None:
 
 
 class LateAgent(WaitingAgent):
-    """Submits everything, but only when it is stopped."""
+    """Proposes something, but only when it is stopped."""
 
     def __init__(self, jobs: JobDesk) -> None:
         super().__init__(jobs)
         self._jobs = jobs
+        self.refusals: list[str] = []
 
-    async def run(self, *args, **options) -> AgentReport:
+    async def work_on(self, *args: Any, **options: Any) -> str:
         self.has_submitted.set()
         try:
             await asyncio.sleep(3600)
@@ -446,12 +450,15 @@ class LateAgent(WaitingAgent):
             async with asyncio.timeout(5):  # the first withdrawal finds nothing yet
                 while await self._jobs.queued():  # noqa: ASYNC110
                     await asyncio.sleep(0.05)
-            await self._jobs.desk.agent.run(*args)
+            try:
+                await self._real.work_on(*args, **options)
+            except Refused as refused:
+                self.refusals.append(refused.code)
         raise AssertionError
 
 
 @pytest.mark.parametrize("worker_stops_too", [False, True])
-async def test_what_the_agent_proposes_after_the_cancel_is_taken_back_too(
+async def test_after_the_cancel_the_agent_cant_propose_anything_more(
     jobs: JobDesk, monkeypatch: pytest.MonkeyPatch, worker_stops_too: bool
 ) -> None:
     monkeypatch.setattr("loan_desk.jobs.queue.STOP_AFTER_SECONDS", 0)
@@ -462,12 +469,13 @@ async def test_what_the_agent_proposes_after_the_cancel_is_taken_back_too(
         await jobs.post(f"{job}/cancel")
         if not worker_stops_too:
             async with asyncio.timeout(10):
-                while await jobs.proposals() != ["withdrawn"] * 3:  # noqa: ASYNC110
+                while not agent.refusals:  # noqa: ASYNC110
                     await asyncio.sleep(0.05)
         else:
             await asyncio.sleep(0.3)
     await jobs.work()
-    assert await jobs.proposals() == ["withdrawn"] * 3
+    assert agent.refusals == ["superseded"]
+    assert await jobs.proposals() == []
 
 
 async def test_cancelling_again_tries_the_withdrawal_again(jobs: JobDesk) -> None:
@@ -498,12 +506,12 @@ async def test_a_withdrawal_that_a_stopping_worker_cut_off_is_done_by_the_next_o
             await asyncio.sleep(3600)
             raise AssertionError
 
-        withdraw_change_set = get_change_sets
+        start_run = withdraw_change_set = get_change_sets
 
     jobs.book = Slow()  # ty: ignore[invalid-assignment]
     async with jobs.working():
         await jobs.post(f"{job}/cancel")
-        await has_begun.wait()
+        await asyncio.wait_for(has_begun.wait(), 10)
     assert await jobs.proposals() == ["pending"] * 3
     jobs.book = real
     await jobs.work()
@@ -519,7 +527,7 @@ async def test_the_loan_book_being_down_only_delays_the_withdrawal(jobs: JobDesk
         async def get_change_sets(self, *_: object, **__: object) -> list[ChangeSet]:
             raise ConnectionError("down")
 
-        withdraw_change_set = get_change_sets
+        start_run = withdraw_change_set = get_change_sets
 
     jobs.book = Down()  # ty: ignore[invalid-assignment]
     await jobs.post(f"{job}/cancel")
@@ -538,7 +546,7 @@ async def test_a_job_has_one_loan(jobs: JobDesk) -> None:
     await jobs.add_loan("other-loan")
     with pytest.raises(Refused, match="This job is for tiny-loan") as refused:
         await jobs.desk.loan_book.submit_change_set(
-            ALICE, job_id, "other-loan", "credit-agreement", has_no_changes=True
+            ALICE, job_id, "other-loan", "credit-agreement", has_no_changes=True, epoch=1
         )
     assert refused.value.code == "wrong_loan"
 
@@ -605,10 +613,11 @@ async def test_the_end_of_a_run_is_written_even_if_postgres_was_away(
     real = jobs.worker_engine
 
     class Agent(StubbornAgent):
-        async def run(self, *args, **options) -> AgentReport:
-            report = await super().run(*args, **options)
-            worker._engine = Flaky(real, failure)  # ty: ignore[invalid-assignment]
-            return report
+        async def work_on(self, task: FilingTask, *args: Any, **options: Any) -> str:
+            said = await super().work_on(task, *args, **options)
+            if task.filing.document_id == LAST:
+                worker._engine = Flaky(real, failure)  # ty: ignore[invalid-assignment]
+            return said
 
     jobs.agent = Agent(jobs)
     job = await jobs.started()
@@ -648,10 +657,13 @@ async def test_postgres_going_away_in_the_middle_of_a_run_starts_the_job_again(
 async def test_progress_is_written_even_if_postgres_was_away(jobs: JobDesk) -> None:
     async with jobs.worker_engine.begin() as conn:
         claimed = await change_state(conn, id_of(job := await jobs.started()), "running")
-    flaky = Flaky(jobs.worker_engine, "before")
-    log = _JobLog(flaky, claimed, jobs.limits)  # ty: ignore[invalid-argument-type]
-    await log.filing_started("credit-agreement")
-    assert (await jobs.kinds(job))[-1] == "filing_started"
+    flaky = Flaky(jobs.worker_engine, "before", "before", "after")
+    record = PostgresJobRecord(flaky, claimed, jobs.limits)  # ty: ignore[invalid-argument-type]
+    await record.plan([_filing("credit-agreement")])
+    session = await record.begin("credit-agreement", 1)
+    assert not session.is_resumed
+    assert (await jobs.kinds(job))[-2:] == ["running", "filing_started"]  # and only once
+    assert [step.attempts for step in await record.steps()] == [1]
 
 
 @pytest.mark.parametrize("moment", ["before", "after"])

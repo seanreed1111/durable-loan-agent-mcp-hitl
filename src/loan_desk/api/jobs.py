@@ -19,7 +19,9 @@ from loan_desk.api.desk import Desk
 from loan_desk.jobs.control import cancel_job, resume_job, start_job
 from loan_desk.jobs.events import JobEvent, events_after
 from loan_desk.jobs.states import Job, JobState, NoSuchJob, WaitingFor, find_job
+from loan_desk.jobs.steps import load_steps
 from loan_desk.loanbook.models import Id
+from loan_desk.ports import Step
 
 router = APIRouter(prefix="/jobs", tags=["jobs"])
 
@@ -32,8 +34,10 @@ class NewJob(BaseModel):
 
 class FilingProgress(BaseModel):
     document_id: str
-    state: Literal["started", "submitted"]
+    state: Literal["not_started", "started", "submitted"]
     changes: int | None = Field(description="How many changes the agent proposed.")
+    attempts: int = Field(description="Tries so far. A worker that was killed used one up.")
+    problem: str | None = Field(description="Why the last try didn't finish it.")
 
 
 class Spend(BaseModel):
@@ -58,7 +62,10 @@ class JobView(BaseModel):
     created_at: dt.datetime
     updated_at: dt.datetime
     attempts: int = Field(description="Runs that came to an end. A run cut short isn't one.")
-    filings: list[FilingProgress] = Field(description="The filings of the latest run, in order.")
+    filings: list[FilingProgress] = Field(
+        description="The filings that weren't settled before this job, in order. Empty until a "
+        "worker has looked at the loan."
+    )
     last_event_no: int
     spend: Spend
 
@@ -165,7 +172,7 @@ async def _view_on(conn: AsyncConnection, desk: Desk, job_id: UUID) -> JobView:
     return JobView(
         **job.model_dump(include=_SHOWN),
         started_by=job.started_by_name,
-        filings=progress(events),
+        filings=[progress(step) for step in await load_steps(conn, job_id)],
         last_event_no=events[-1].event_no,
         spend=await _spend(conn, desk, job),
     )
@@ -183,23 +190,11 @@ _SHOWN = {
 }
 
 
-def progress(events: Sequence[JobEvent]) -> list[FilingProgress]:
-    """The filings that the latest run which got to any has worked on."""
-    filings: dict[str, FilingProgress] = {}
-    is_new_run = False
-    for event in events:
-        if event.kind == "running":
-            is_new_run = True
-        elif event.kind in ("filing_started", "filing_submitted"):
-            if is_new_run:
-                filings, is_new_run = {}, False
-            document_id = event.details["document_id"]
-            filings[document_id] = FilingProgress(
-                document_id=document_id,
-                state="started" if event.kind == "filing_started" else "submitted",
-                changes=event.details.get("changes"),
-            )
-    return list(filings.values())
+def progress(step: Step) -> FilingProgress:
+    begun = "started" if step.attempts else "not_started"
+    return FilingProgress(
+        state="submitted" if step.state == "done" else begun, **step.model_dump(exclude={"state"})
+    )
 
 
 async def _spend(conn: AsyncConnection, desk: Desk, job: Job) -> Spend:

@@ -10,7 +10,7 @@ pytestmark = pytest.mark.integration
 
 
 async def test_postgres_loan_book(desk: Desk) -> None:
-    await check_loan_book(desk.loan_book, desk.agent, ALICE, DANA)
+    await check_loan_book(desk.loan_book, desk.agent, desk.filings, ALICE, DANA)
 
 
 async def test_postgres_filing_store(desk: Desk) -> None:
@@ -18,4 +18,4 @@ async def test_postgres_filing_store(desk: Desk) -> None:
 
 
 async def test_scripted_agent(desk: Desk) -> None:
-    await check_agent_runner(desk.agent, desk.filings, ALICE)
+    await check_agent_runner(desk.agent, desk.loan_book, desk.filings, ALICE)

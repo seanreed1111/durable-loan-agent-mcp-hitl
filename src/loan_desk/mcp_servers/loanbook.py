@@ -2,7 +2,7 @@
 
 The rules are in ``loanbook/service.py``. The person and the job come from the request's headers
 and are never arguments, so nothing the model writes can change them. The agent isn't given
-``decide_change_set``: see ``agent/options.py``.
+``decide_change_set`` or ``start_run``: see ``agent/options.py``.
 """
 
 import datetime as dt
@@ -29,7 +29,7 @@ from loan_desk.loanbook.models import (
 )
 from loan_desk.loanbook.values import TermValue
 from loan_desk.mcp_servers.filing_text import as_written, harmless, in_every_text
-from loan_desk.mcp_servers.identity import caller, job_on
+from loan_desk.mcp_servers.identity import EPOCH_HEADER, caller, epoch_on, job_on
 from loan_desk.ports import LoanBook
 
 LoanId = Annotated[str, Field(description="The loan, as given in the task.")]
@@ -58,6 +58,12 @@ class Terms(BaseModel):
 
     approved: tuple[LoanTerm, ...]
     pending: tuple[PendingTerm, ...]  # in filing order
+
+
+class RunStarted(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    epoch: int
 
 
 def shown[M: BaseModel](answer: M) -> M:
@@ -185,6 +191,7 @@ def loan_book_server(loan_book: LoanBook) -> MCPServer:
             document_id,
             _as_written(lines),
             _as_written(facilities),
+            epoch=epoch_on(ctx),
         )
         return shown(saved)
 
@@ -203,7 +210,12 @@ def loan_book_server(loan_book: LoanBook) -> MCPServer:
         The draft can't be changed after this.
         """
         submitted = await loan_book.submit_change_set(
-            caller(ctx), job_on(ctx, loan_id), loan_id, document_id, has_no_changes=has_no_changes
+            caller(ctx),
+            job_on(ctx, loan_id),
+            loan_id,
+            document_id,
+            has_no_changes=has_no_changes,
+            epoch=epoch_on(ctx),
         )
         return shown(submitted)
 
@@ -218,9 +230,22 @@ def loan_book_server(loan_book: LoanBook) -> MCPServer:
         """
         return shown(
             await loan_book.withdraw_change_set(
-                caller(ctx), job_on(ctx, loan_id), loan_id, document_id
+                caller(ctx), job_on(ctx, loan_id), loan_id, document_id, epoch=epoch_on(ctx)
             )
         )
+
+    @server.tool(annotations=_SAFE_TO_REPEAT)
+    @_explains_refusals
+    async def start_run(loan_id: LoanId, ctx: Context) -> RunStarted:
+        """Say that a new run of a job begins. Calls from its earlier runs are refused from then on.
+
+        For the worker, never for the agent. The job and the run are in the request's headers.
+        """
+        epoch = epoch_on(ctx)
+        if not epoch:
+            raise ToolError(f"This call doesn't say which run it is: {EPOCH_HEADER} is missing.")
+        await loan_book.start_run(caller(ctx), job_on(ctx, loan_id), loan_id, epoch)
+        return RunStarted(epoch=epoch)
 
     @server.tool(annotations=_SAFE_TO_REPEAT)
     @_explains_refusals

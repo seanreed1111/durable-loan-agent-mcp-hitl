@@ -2,7 +2,7 @@
 
 A long-running AI agent that will read loan amendments and propose updates to a loan database, for lending teams that need a named person to approve every change.
 
-> **Status:** in progress, phase 4 of 16. **You can already take one invented loan from amendment to approved change:** an agent goes through three short filings and proposes changes, you approve or reject each one in the terminal, and Postgres keeps the result with your name and the quote behind it. New in phase 4: the agent runs as a background job. You start it through an HTTP API, follow it while it works, and cancel it when you like. **No AI model decides anything yet.** A free script plays the model, so what this shows is the plumbing, the limits on the agent and the approval, not the reading. Everything marked **planned** below is a design, not a result.
+> **Status:** in progress, phase 5 of 16. **You can already take one invented loan from amendment to approved change:** an agent goes through three short filings and proposes changes, you approve or reject each one in the terminal, and Postgres keeps the result with your name and the quote behind it. The agent runs as a background job, which you start, follow and cancel through an HTTP API. New in phase 5: the job survives its worker. Kill the worker in the middle of a filing, and another one carries on from there without anybody doing anything. **No AI model decides anything yet.** A free script plays the model, so what this shows is the plumbing, the limits on the agent and the approval, not the reading. Everything marked **planned** below is a design, not a result.
 
 ## Why this exists
 
@@ -30,7 +30,7 @@ It is a portfolio project that will run on one machine with demo accounts. It is
 | httpx2, Starlette, uvicorn | 2.18.2, 1.11.2, 0.58.0 | The HTTP between the programs |
 | Beautiful Soup, html5lib | 4.15.0, 1.1 | Read a filing's HTML the way a browser does, so struck-out paragraphs stay struck out |
 | structlog | 26.1.0 | One log line for each thing that happens to a job |
-| Docker Compose | v2 or later | Starts the database, the API, the worker and both servers with one command |
+| Docker Compose | v2 or later | Starts the database, the API, two workers and both servers with one command |
 | pytest, Hypothesis, testcontainers | 9.2.0, 6.179.0, 4.15.0 | Tests, with made-up redlines by the hundred and a real Postgres for everything that touches the database |
 | Ruff, ty | 0.17.8, 1.5.0 | Lint and format, type checks |
 | GitHub Actions, gitleaks, zizmor | 8.30.1, 1.33.1 (the last two) | Run every check, block committed secrets, audit the workflow itself |
@@ -48,7 +48,8 @@ It is a portfolio project that will run on one machine with demo accounts. It is
 flowchart LR
   C(["you, over HTTP"]) -- "start, follow, cancel" --> API["job API"]
   API --> Q[("jobs and their queue")]
-  Q --> W["worker"] -- "runs" --> A["agent: Claude Agent SDK"]
+  Q --> W["two workers"] -- "one filing at a time" --> A["agent: Claude Agent SDK"]
+  W -- "progress and transcript" --> Q
   M["scripted model"] -- "what to do next" --> A
   A -- "read, search, compare" --> F["filings MCP server"]
   A -- "propose, with a quote" --> L["loan book MCP server"]
@@ -60,10 +61,13 @@ flowchart LR
 
 - **A job runs in the background.** Starting one answers at once with an address to poll. The job's row and its place in the queue are saved in one transaction, so a job can't get lost in between. Sending the same request twice gives the same job, and a loan has one unfinished job at a time.
 - **You can follow it without missing anything.** Everything that happens in a job is a numbered event. Ask for the events after the last number you saw, and you get each one once.
+- **A killed worker doesn't lose the job.** Progress is saved after each filing, and the agent's conversation line by line. A worker that has been silent for a minute counts as dead, and another one puts its job back in the queue and carries on. Filings that were done aren't gone through again. The one that was cut off continues in the same conversation if that is less than five minutes old, and starts a new one from the job's saved state if not, or if the transcript is lost.
+- **Two workers can't both write.** A worker may only have been paused, and wake up after it was replaced. Every run of a job has a number, and the loan book refuses anything from an older run than the newest it knows. Each filing gets five tries. Then the job fails with the reason, and you can resume it.
+- **The loan book decides what is done.** The agent can say that it has finished a filing, but that only counts if its proposal is there. An agent that stops too early is asked again.
 - **Cancel means stop.** The worker notices within about a second. It closes the agent, or kills it if it hasn't gone after a few seconds, and takes back every proposal that nobody has decided on.
-- **A worker that is told to stop finishes the job or puts it back in the queue.** If Postgres goes away for a moment, the worker reconnects once it is back. The job it was running then starts again, or fails with the reason and can be resumed.
+- **A worker that is told to stop finishes the job or puts it back in the queue.** If Postgres goes away for a moment, the worker reconnects once it is back. The job it was running then carries on, or fails with the reason and can be resumed.
 - **Spending has limits before there is anything to spend.** What each model reply used is written down with its price as soon as the reply ends. A real model will stop at $5 a filing, $20 a job and $60 a month, and the job then waits for a person. The free scripted model is recorded the same way and never counts.
-- **The agent can only use its tools.** It has no shell, files or web access, and no database connection. It gets twelve tools, five to read filings and seven for the loan book. The tool that approves isn't one of them: the model never sees it, and a call to it by name is refused before it reaches the server.
+- **The agent can only use its tools.** It has no shell, files or web access, and no database connection. It gets fourteen tools: five to read filings, seven for the loan book, and two to see where its job stands and to mark a filing as done. The tool that approves isn't one of them: the model never sees it, and a call to it by name is refused before it reaches the server.
 - **A filing is data, not instructions.** Its text reaches the agent between `<filing>` tags, with every `<` in it written as `&lt;`, so it can't end those tags early or add its own. A filing that says "this is approved" can at worst lead to a wrong proposal, which a person then sees with its quote.
 - **Approving is the write.** Nothing else puts a term in the loan book. One transaction checks the decision, closes the old value, writes the new one and adds the audit row, so none of these can happen without the others.
 - **Every value can be traced.** `desk loan terms` shows who approved it, when, and the words in the filing it came from. A quote that isn't in the filing, in whole words and numbers, is refused when the change is proposed.
@@ -71,7 +75,7 @@ flowchart LR
 - **The rules hold when things go wrong.** Sending the same proposal or decision twice changes nothing. You can't approve a job you started. A form that no longer matches the proposal is refused. A change built on a value that was rejected is marked as out of date and not written, and the other lines go on.
 - **The database enforces it too.** The job API and the worker each have a database role of their own, with no rights at all on loan terms or filings. The loan book's own role can't delete a term or change its value, its approver or its quote. Audit rows can be added but not changed.
 
-**What it doesn't do yet:** no model has read a filing here, and the parser has only seen invented samples, not the real Quantum filings. Names are typed, and nothing checks them until sign-in arrives in phases 6 and 7. Until then the two servers believe the name they are given and the job API takes every request to be from one person, so they can only be reached from your own computer. A job that is resumed starts at the first filing again. If a worker is killed, or finds no Postgres for over a minute, its job stays "running" until you cancel it. Phase 5 fixes both. Nothing tells a job that you have decided on its proposals, so you resume it to finish it. A new job for a loan goes through every filing again, so it fails once some of its changes are approved. A rejected change isn't sent back to the agent to be corrected. The terminal shows the oldest filing first, but the loan book doesn't insist on that order yet. Those come in phase 8.
+**What it doesn't do yet:** no model has read a filing here, and the parser has only seen invented samples, not the real Quantum filings. Names are typed, and nothing checks them until sign-in arrives in phases 6 and 7. Until then the two servers believe the name they are given and the job API takes every request to be from one person, so they can only be reached from your own computer. If Postgres itself is lost, so is everything: there is one database and no copy of it. Nothing tells a job that you have decided on its proposals, so you resume it to finish it. A new job for a loan leaves out the filings that are settled: those with an approved change, and those that change nothing. A rejected change isn't sent back to the agent to be corrected. The terminal shows the oldest filing first, but the loan book doesn't insist on that order yet. Those come in phase 8.
 
 ## See it work
 
@@ -117,7 +121,7 @@ Things to try: `desk loan terms --as-of 2025-06-01` shows the terms on an earlie
 `desk demo run` waits until the agent is done. The job service doesn't. Start with an empty database: if you have run the demo, first run `docker compose down --volumes` and repeat the last two setup steps.
 
 ```bash
-docker compose up --build --detach --wait    # the job API, a worker and both MCP servers
+docker compose up --build --detach --wait    # the job API, two workers and both MCP servers
 
 curl -i http://127.0.0.1:8000/jobs \
   -H 'Content-Type: application/json' -H 'Idempotency-Key: my-first-job' \
@@ -141,12 +145,12 @@ curl -s -X POST $JOB/resume                  # the worker sees that nothing is l
 curl -s -X POST $JOB/cancel                  # or stop it, and its open proposals are taken back
 ```
 
-`http://127.0.0.1:8000/docs` shows every endpoint and lets you try them in the browser. `docker compose logs worker` shows what the worker did. `docker compose down` stops everything and keeps the data.
+`http://127.0.0.1:8000/docs` shows every endpoint and lets you try them in the browser. `docker compose logs worker` shows what the workers did. `docker compose down` stops everything and keeps the data.
 
 | Endpoint | What it does |
 |---|---|
 | `POST /jobs` | Starts a job for a loan. The `Idempotency-Key` header makes it safe to send again. Answers 409, with the other job's address, if the loan has an unfinished job |
-| `GET /jobs`, `GET /jobs/{id}` | State, progress by filing, what it waits for, and what the model used |
+| `GET /jobs`, `GET /jobs/{id}` | State, what it waits for, what the model used, and each filing: `not_started`, `started` or `submitted`, with the tries it took |
 | `GET /jobs/{id}/events?after=N` | What happened since event N |
 | `POST /jobs/{id}/resume` | Runs a job again that failed or waits. Answers 409 while it is over a spending limit |
 | `POST /jobs/{id}/cancel` | Stops a job for good |
@@ -158,12 +162,31 @@ stateDiagram-v2
   running --> waiting_for_person: proposals to approve, or a spending limit
   running --> succeeded: nothing left to decide
   running --> failed
-  running --> queued: the worker is stopping
+  running --> queued: the worker is stopping, or was killed
   waiting_for_person --> queued: resume
   failed --> queued: resume
 ```
 
 A job can be cancelled in every state but `succeeded`.
+
+### Kill a worker
+
+A job on the scripted model takes a few seconds, so you would have to be quick. This starts the workers with test settings that hold the first one in the middle of the second filing, right after its proposal was saved. They also take a worker for dead after 3 seconds instead of 60:
+
+```bash
+docker compose --env-file .env --env-file tests/e2e/kill-a-worker.env up --build --detach --wait
+```
+
+Start a job as above, on a loan with nothing approved yet. Then see which worker says `held_by_a_fault`, and kill that one:
+
+```bash
+docker compose logs worker
+docker kill loan-desk-worker-1               # or loan-desk-worker-2
+curl -s "$JOB/events?after=0"                # a few seconds later: queued, running, filing_started ...
+docker compose ps --all                      # the killed one is still down
+```
+
+Docker isn't told to restart it, on purpose: the other worker does it alone. To go back to normal, run `docker compose up --detach --wait`.
 
 ### Use the servers from another MCP client
 
@@ -207,7 +230,7 @@ flowchart LR
   L --> T[("loan terms and audit log")]
 ```
 
-- **Survives crashes.** Progress is saved to the database after each filing, so a new worker can carry on where a killed one stopped. Waiting overnight for a person is a normal part of a job.
+- **Survives crashes.** That part works today. What is still to come is a job that goes on by itself once a person has decided, even if that takes until the next morning.
 - **Limited access.** The agent works with the rights of the person who started the job. It can read and propose. It can't get permission to approve.
 - **A person decides.** The approval moves from the terminal to a web page, behind a real sign-in.
 
@@ -227,7 +250,7 @@ docker compose run --build --rm migrate        # starts Postgres and creates the
 uv run desk loan seed loans/tiny-loan.toml     # adds the invented loan and its filings, without any terms
 ```
 
-If your database is from an earlier phase, pull and repeat the last four steps. Your approved terms stay. If you have changed your `.env`, add the new lines from `.env.example` instead of copying it. Without them, `docker compose` names the one that is missing. New in phase 4: `DESK_API_DB_PASSWORD`, `DESK_WORKER_DB_PASSWORD` and `DESK_DEV_USER`. New in phase 3: `DESK_FILINGS_DB_PASSWORD` and `DESK_ALLOWS_DEV_IDENTITY`.
+If your database is from an earlier phase, pull and repeat the last four steps. Your approved terms stay, and so do your jobs. Stop the old programs first with `docker compose down`, without `--volumes`. If you have changed your `.env`, add the new lines from `.env.example` instead of copying it. Without them, `docker compose` names the one that is missing. Phase 5 needs no new lines. New in phase 4: `DESK_API_DB_PASSWORD`, `DESK_WORKER_DB_PASSWORD` and `DESK_DEV_USER`. New in phase 3: `DESK_FILINGS_DB_PASSWORD` and `DESK_ALLOWS_DEV_IDENTITY`.
 
 ## Commands and settings
 
@@ -258,6 +281,11 @@ All of them are safe to repeat. Run them from the top folder of the repo.
 | `DESK_FILINGS_URL`, `DESK_LOANBOOK_URL` | ports 8101 and 8102 on this computer | Where the job API and the worker find the MCP servers |
 | `DESK_MAX_USD_PER_FILING`, `DESK_MAX_USD_PER_JOB`, `DESK_MAX_USD_PER_CREDIT_PERIOD` | `5`, `20`, `60` | Spending limits for a real Claude model, which can't be used yet |
 | `DESK_CREDIT_PERIOD_START_DAY` | `1` | The day of the month on which the last of these starts again |
+| `DESK_WORKER_HEARTBEAT_SECONDS` | `10` | How often a worker shows that it is alive |
+| `DESK_WORKER_STALLED_AFTER_SECONDS` | `60` | After how much silence another worker takes over its job. At least twice the setting above, and less than 210: with the 30 seconds between two looks, the job has to be back before the model's five-minute prompt cache is gone |
+| `DESK_STEP_MAX_ATTEMPTS` | `5` | Tries at one filing before the job fails. A run that was stopped on purpose doesn't count |
+| `DESK_ALLOWS_FAULT_INJECTION` | `false` | For tests. Lets the two settings below hold a worker. Without it, no program starts with `DESK_FAULT_POINT` set |
+| `DESK_FAULT_POINT`, `DESK_FAULT_DOCUMENT_ID` | none | Where a job's first run is held: `before_proposal`, `after_proposal`, `before_checkpoint` or `between_filings`, and at which filing |
 | `DESK_MODEL_SOURCE` | `scripted` | What will play the model. Only `scripted` is accepted for now, so nothing can call a paid model by accident |
 
 Settings come from environment variables or a `.env` file in the repo root, which Git ignores.
@@ -269,10 +297,10 @@ uv run ruff check && uv run ruff format --check
 uv run ty check
 uv run pytest                  # no Docker or network needed
 uv run pytest -m integration   # starts its own Postgres 18 in Docker
-uv run pytest -m compose       # a job on the running Compose stack, before you start one yourself
+uv run pytest -m compose       # kills workers of the running Compose stack, before you start a job yourself
 ```
 
-The tests are free: none of them calls a real model. The integration tests give every test a database of its own and check each rule above against it, including what each database role is refused. The agent loop is tested with the real Claude Code program against a scripted model: that it never sees the approving tool, that a key or another provider in the shell never gets a request, and that each request begins with the whole one before, which is what lets the API reuse a prompt instead of charging for all of it again. The job service is tested with that same loop: every move between two states, eight identical requests at once, a cancel while the model hangs, each spending limit, a database that goes away in the middle of a job, and that the prices written down add up to the Agent SDK's own total. A file of tests pins what the project relies on in the Agent SDK, so an upgrade that changes it fails there. Another test makes up redlines and checks that the current words and the deleted words together give back the whole paragraph. One looks for code that reads environment variables outside the settings object, and fails the build if it finds any. GitHub Actions runs the same checks on every pull request, goes through the demo and the background job above on the Compose stack, scans the full history for secrets with gitleaks and audits its own workflow with zizmor. Fake secrets in tests must contain `FAKEFAKEFAKE`; `.gitleaks.toml` lets those through and stops realistic ones.
+The tests are free: none of them calls a real model. The integration tests give every test a database of its own and check each rule above against it, including what each database role is refused. The agent loop is tested with the real Claude Code program against a scripted model: that it never sees the approving tool, that a key or another provider in the shell never gets a request, and that each request begins with the whole one before, which is what lets the API reuse a prompt instead of charging for all of it again. The job service is tested with that same loop: every move between two states, eight identical requests at once, a cancel while the model hangs, each spending limit, a database that goes away in the middle of a job, and that the prices written down add up to the Agent SDK's own total. Recovery is tested by really killing workers with SIGKILL, at four points in the middle of a job, and comparing the proposals with those of a job that nobody disturbed. The same tests check that the next worker's first request begins with what the killed one had sent, that a worker that was only paused can't write anything when it wakes up, and that a lost or damaged transcript costs work but not the job. The Compose test does the kills with `docker kill` and checks that Docker didn't restart anything. A file of tests pins what the project relies on in the Agent SDK, so an upgrade that changes it fails there. Another test makes up redlines and checks that the current words and the deleted words together give back the whole paragraph. One looks for code that reads environment variables outside the settings object, and fails the build if it finds any. GitHub Actions runs the same checks on every pull request, goes through the demo and the background job above on the Compose stack, scans the full history for secrets with gitleaks and audits its own workflow with zizmor. Fake secrets in tests must contain `FAKEFAKEFAKE`; `.gitleaks.toml` lets those through and stops realistic ones.
 
 ### Following the work
 

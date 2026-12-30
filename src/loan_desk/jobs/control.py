@@ -18,6 +18,7 @@ from loan_desk.jobs.states import (
     find_job,
     lock_job,
 )
+from loan_desk.jobs.steps import give_new_tries
 from loan_desk.loanbook.models import Actor
 from loan_desk.ports import JobQueue
 
@@ -79,6 +80,8 @@ async def resume_job(
             # second agent beside the first.
             raise MoveRefused(job.state, "queued")
         await limits.check(conn, job_id)
+        if job.state == "failed":
+            await give_new_tries(conn, job_id)
         job = await change_state(conn, job_id, "queued", resumed_by=person.name)
         await queue.put_run(conn, job_id)
         return job

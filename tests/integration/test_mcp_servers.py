@@ -74,7 +74,8 @@ def alice(desk: Desk, servers: ServerUrls) -> Caller:
 
 async def test_every_tool_is_either_allowed_or_hidden(servers: ServerUrls) -> None:
     """A tool that is on neither list would reach the model without anyone having decided so."""
-    offered = set()
+    # The third server is inside the worker: test_every_request_offers_exactly_the_listed_tools
+    offered = {"mcp__job__get_job_state", "mcp__job__finish_filing"}
     for name, url in (("filings", servers.filings), ("loanbook", servers.loan_book)):
         async with connect(url, identity_headers(ALICE)) as client:
             tools = (await client.list_tools()).tools

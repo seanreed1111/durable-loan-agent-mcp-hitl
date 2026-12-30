@@ -1,22 +1,27 @@
 from typing import Any
+from uuid import UUID
 
 from loan_desk.agent.prompts import filing_prompt
 from loan_desk.agent.scripted import ScriptedModel, read_script
 from loan_desk.agent.scripted_api import Block
-from loan_desk.ports import Filing
-from tests.support import LOAN, TINY_LOAN_SCRIPT, tiny_loan
+from loan_desk.ports import Filing, FilingTask, JobRun, Session
+from tests.support import ALICE, LOAN, TINY_LOAN_SCRIPT, tiny_loan
 
 
 def _prompt(number: int) -> dict[str, Any]:
     filing = tiny_loan().filings[number]
     text = filing_prompt(
-        LOAN,
-        Filing(
-            document_id=filing.document_id,
-            document_order=number,
-            title=filing.title,
-            dated=filing.dated,
-        ),
+        FilingTask(
+            JobRun(ALICE, UUID(int=1), LOAN),
+            Filing(
+                document_id=filing.document_id,
+                document_order=number,
+                title=filing.title,
+                dated=filing.dated,
+            ),
+            Session(UUID(int=2), is_resumed=False),
+            job_state="Where the job stands: nothing is done yet.",
+        )
     )
     return {"role": "user", "content": text}
 
@@ -49,6 +54,7 @@ def test_it_reads_before_it_proposes() -> None:
         "get_terms",
         "propose_changes",
         "submit_change_set",
+        "finish_filing",
     ]
     messages.append(_prompt(1))
     assert _names(_talk(messages))[0] == "get_outline"  # it knows the terms by now

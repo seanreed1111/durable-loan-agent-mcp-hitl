@@ -4,14 +4,29 @@ A new implementation calls the same check from its own test.
 """
 
 import datetime as dt
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy.ext.asyncio import AsyncEngine
 
-from loan_desk.loanbook.models import Actor, Decision, LineDecision, Refused
-from loan_desk.ports import AgentRunner, ApprovalBook, Clock, FilingStore, JobQueue, LoanBook
+from loan_desk.jobs.steps import MemoryJobRecord
+from loan_desk.loanbook.models import Actor, ChangeSet, Decision, LineDecision, Refused
+from loan_desk.ports import (
+    AgentRunner,
+    ApprovalBook,
+    Clock,
+    Filing,
+    FilingList,
+    FilingStore,
+    FilingTask,
+    JobBook,
+    JobQueue,
+    JobRecord,
+    JobRun,
+    LoanBook,
+)
+from tests.direct_agent import go_through
 
 
 def check_clock(clock: Clock) -> None:
@@ -53,18 +68,91 @@ async def check_filing_store(store: FilingStore, loan_id: str) -> None:
     assert len(await store.search(loan_id, "maturity or agreement", limit=2)) == 2
 
 
-async def check_agent_runner(agent: AgentRunner, store: FilingStore, actor: Actor) -> None:
-    """One submitted set for each filing, and running the same job again changes nothing."""
+async def check_agent_runner(
+    agent: AgentRunner, book: JobBook, store: FilingStore, actor: Actor
+) -> None:
+    """It submits one set for the filing that it is given, and marks the filing as done. Working on
+    the same filing again changes nothing."""
     loan_id, job_id = "tiny-loan", uuid4()
-    first = await agent.run(actor, job_id, loan_id)
     filings = await store.list_filings(loan_id)
-    assert [s.document_id for s in first.change_sets] == [f.document_id for f in filings]
-    assert {s.status for s in first.change_sets} <= {"pending", "no_changes"}
-    assert await agent.run(actor, job_id, loan_id) == first
+    run, record = JobRun(actor, job_id, loan_id), MemoryJobRecord()
+    await record.plan(filings)
+    finished: list[str] = []
+
+    class Noting:
+        async def job_state(self) -> str:
+            return "Nothing is done yet."
+
+        async def finish_filing(self, document_id: str) -> str:
+            finished.append(document_id)
+            return "done"
+
+    for filing in (*filings, *filings):
+        before = await book.get_change_sets(loan_id)
+        name = filing.document_id
+        task = FilingTask(run, filing, await record.begin(name, 1), "Nothing is done yet.")
+        await agent.work_on(task, Noting(), record)
+        after = await book.get_change_sets(loan_id)
+        if finished.count(name) == 1:
+            (new,) = [s for s in after if s not in before]
+            assert (new.document_id, new.job_id, new.proposed_by) == (name, job_id, actor.subject)
+            assert new.status in ("pending", "no_changes")
+        else:
+            assert after == before
+    assert finished == [filing.document_id for filing in (*filings, *filings)]
+
+
+async def check_job_record(record: JobRecord, filings: Sequence[Filing]) -> None:
+    """A step for each filing, in order, that remembers how it went."""
+    first, second, *_ = [filing.document_id for filing in filings]
+
+    async def states() -> list[tuple[str, str, int]]:
+        return [(s.document_id, s.state, s.attempts) for s in await record.steps()]
+
+    await record.plan(filings)
+    assert await states() == [(f.document_id, "pending", 0) for f in filings]
+    session = await record.begin(first, 1)
+    assert not session.is_resumed
+    assert (await states())[0] == (first, "running", 1)
+    await record.note_problem(first, "It lost its way.")
+    await record.plan(filings)  # changes nothing
+    assert (await record.steps())[0].problem == "It lost its way."
+    assert (await states())[0] == (first, "pending", 1)
+    await record.forget_session()
+    again = await record.begin(first, 2)
+    assert again.session_id != session.session_id
+
+    done = ChangeSet(
+        change_set_id=uuid4(),
+        loan_id="tiny-loan",
+        document_id=first,
+        document_order=1,
+        job_id=uuid4(),
+        revision=1,
+        proposed_by="x",
+        proposed_by_name="x",
+        status="no_changes",
+        payload_sha256=None,
+        facilities=(),
+        lines=(),
+    )
+    for _ in range(2):
+        await record.finish(done)
+        step = (await record.steps())[0]
+        assert (step.state, step.problem, step.changes) == ("done", None, 0)
+    await record.drop(second)
+    assert second not in [step.document_id for step in await record.steps()]
+    await record.note_problem(first, "It was withdrawn.")
+    assert (await states())[0] == (first, "pending", 2)
+    assert await record.usd_left(first) is None  # nothing here costs money
 
 
 async def check_loan_book(
-    loan_book: LoanBook, agent: AgentRunner, analyst: Actor, approver: Actor
+    loan_book: LoanBook,
+    agent: AgentRunner,
+    filings: FilingList,
+    analyst: Actor,
+    approver: Actor,
 ) -> None:
     """A proposal writes nothing, its approval does, and the record names the approver."""
     loan_id, today = "tiny-loan", dt.date(2026, 12, 28)
@@ -73,7 +161,7 @@ async def check_loan_book(
     tracked = await loan_book.get_tracked_terms(loan_id)
     assert {"all", "initial"} == {facility.facility_id for facility in tracked.facilities}
 
-    first = (await agent.run(analyst, uuid4(), loan_id)).change_sets[0]
+    first = (await go_through(agent, loan_book, filings, analyst, uuid4(), loan_id))[0]
     assert first in await loan_book.get_change_sets(loan_id, status="pending")
     assert {line.term_key for line in first.lines} <= {term.term_key for term in tracked.terms}
     assert await loan_book.get_terms(loan_id, today) == []

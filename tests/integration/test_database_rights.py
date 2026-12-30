@@ -22,10 +22,18 @@ LOANBOOK_TABLES = (
     "proposed_facilities",
     "proposed_changes",
     "term_versions",
+    "job_epochs",
 )
 
 FILINGS_TABLES = ("documents", "sections", "blocks")
-DESK_TABLES = ("jobs", "job_events", "model_usage", "procrastinate_jobs")
+DESK_TABLES = (
+    "jobs",
+    "job_events",
+    "job_steps",
+    "session_entries",
+    "model_usage",
+    "procrastinate_jobs",
+)
 
 
 async def _error(desk: Desk, role: str, *statements: str) -> str:
@@ -59,6 +67,14 @@ async def test_the_desk_roles_cant_touch_the_audit_log(desk: Desk, role: str) ->
         "SELECT audit.append('x','x','x','x','x','ok',NULL,NULL,'{}','x')",
     ):
         assert "permission denied for schema audit" in await _error(desk, role, statement)
+
+
+async def test_the_loan_book_role_cant_hand_a_run_to_somebody_else(desk: Desk) -> None:
+    for statement in (
+        "UPDATE loanbook.job_epochs SET started_by = 'typed:bob'",
+        "DELETE FROM loanbook.job_epochs",
+    ):
+        assert "permission denied" in await _error(desk, "loanbook_app", statement)
 
 
 async def test_the_loan_book_role_cant_rewrite_a_term(desk: Desk) -> None:
@@ -166,9 +182,18 @@ async def test_what_the_job_roles_cant_do(with_job: Desk) -> None:
             "UPDATE desk.model_usage SET usd = 0",
             "DELETE FROM desk.model_usage",
             "DELETE FROM desk.procrastinate_jobs",
+            "UPDATE desk.session_entries SET entry = '{}'",
+            "DELETE FROM desk.session_entries",
         ):
             assert "permission denied" in await _error(with_job, role, statement), statement
     assert "permission denied" in await _error(with_job, "desk_api", usage)
+    for statement in (
+        "SELECT * FROM desk.session_entries",
+        "UPDATE desk.jobs SET claim_id = NULL",
+        "UPDATE desk.job_steps SET state = 'done'",
+        "DELETE FROM desk.job_steps",
+    ):
+        assert "permission denied" in await _error(with_job, "desk_api", statement), statement
     for statement in (
         "INSERT INTO desk.jobs DEFAULT VALUES",
         "SELECT * FROM desk.procrastinate_periodic_defers",

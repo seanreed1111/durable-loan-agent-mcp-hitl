@@ -18,7 +18,7 @@ from loan_desk.jobs.spend import record_use
 from loan_desk.jobs.states import create_job
 from loan_desk.mcp_client import McpJobBook
 from loan_desk.mcp_servers.identity import typed_actor
-from loan_desk.ports import AgentReport, ModelUse
+from loan_desk.ports import Checkpoint, FilingTask, ModelUse, RunLog
 from tests.integration.agent_support import FAKE_KEY
 from tests.integration.conftest import Desk
 from tests.integration.job_support import JobDesk, open_job_desk
@@ -162,19 +162,26 @@ async def test_claude_code_is_told_how_much_is_left(jobs: JobDesk) -> None:
     real = jobs.agent
 
     class Agent:
-        async def run(self, *args, max_usd: Decimal | None = None, **options) -> AgentReport:
+        async def work_on(
+            self,
+            task: FilingTask,
+            checkpoint: Checkpoint,
+            log: RunLog,
+            *,
+            max_usd: Decimal | None = None,
+        ) -> str:
             seen.append(max_usd)
-            return await real.run(*args, max_usd=max_usd, **options)
+            return await real.work_on(task, checkpoint, log, max_usd=max_usd)
 
     jobs.agent = Agent()
-    jobs.counting_every_model(usd_per_job=Decimal(3))
-    job = await jobs.started()
+    jobs.counting_every_model(usd_per_filing=Decimal("2.9"), usd_per_job=Decimal(3))
+    await jobs.started()
     await jobs.work()
-    jobs.counting_every_model(usd_per_job=Decimal(30), usd_per_credit_period=Decimal(2))
-    await jobs.post(f"{job}/resume")
-    await jobs.work()
-    spent = Decimal((await jobs.get(job))["spend"]["usd_counted"])
-    assert seen == [Decimal(3), Decimal(2) - spent]
+    rows = await jobs.desk.rows(
+        "SELECT sum(usd) AS usd FROM desk.model_usage GROUP BY document_id ORDER BY min(usage_id)"
+    )
+    first, second, _ = [row["usd"] for row in rows]
+    assert seen == [Decimal("2.9"), 3 - first, 3 - first - second]
 
 
 @pytest.mark.parametrize(

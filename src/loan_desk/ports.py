@@ -4,11 +4,13 @@ Every implementation of one passes the same contract tests, in ``tests/contracts
 """
 
 import datetime as dt
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
+from dataclasses import dataclass
 from decimal import Decimal
-from typing import Protocol
+from typing import Literal, NamedTuple, Protocol
 from uuid import UUID
 
+from claude_agent_sdk import SessionStore
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy.ext.asyncio import AsyncConnection
 
@@ -72,11 +74,13 @@ class Clock(Protocol):
         ...
 
 
-class FilingStore(Protocol):
+class FilingList(Protocol):
     async def list_filings(self, loan_id: str) -> Sequence[Filing]:
         """The loan's filings in filing order. An unknown loan has none."""
         ...
 
+
+class FilingStore(FilingList, Protocol):
     async def get_outline(self, loan_id: str, document_id: str) -> Sequence[SectionSummary]:
         """The sections of one filing, in order, without their text. An unknown filing has none."""
         ...
@@ -97,7 +101,12 @@ class FilingStore(Protocol):
 
 
 class ProposalBook(Protocol):
-    """All of the loan book that the agent is given. Approving isn't in it."""
+    """All of the loan book that the agent is given. Approving isn't in it.
+
+    ``epoch`` is the number of the run that a call belongs to. Once a job has a newer run, calls
+    with an older number are refused as superseded. A caller that isn't a job's worker has no
+    number, which counts as 0.
+    """
 
     async def propose_changes(
         self,
@@ -107,6 +116,8 @@ class ProposalBook(Protocol):
         document_id: str,
         lines: Sequence[ProposedLine],
         facilities: Sequence[ProposedFacility] = (),
+        *,
+        epoch: int = 0,
     ) -> ChangeSet:
         """Save lines in the draft for one filing. Safe to repeat."""
         ...
@@ -119,12 +130,13 @@ class ProposalBook(Protocol):
         document_id: str,
         *,
         has_no_changes: bool = False,
+        epoch: int = 0,
     ) -> ChangeSet:
         """Freeze the draft so a person can decide on it. Safe to repeat."""
         ...
 
     async def withdraw_change_set(
-        self, actor: Actor, job_id: UUID, loan_id: str, document_id: str
+        self, actor: Actor, job_id: UUID, loan_id: str, document_id: str, *, epoch: int = 0
     ) -> ChangeSet:
         """Take back what this job proposed for one filing, before a decision and before anything
         else builds on it. Safe to repeat."""
@@ -148,16 +160,25 @@ class ApprovalBook(Protocol):
 class JobBook(Protocol):
     """What the worker itself does in the loan book: see what a job proposed, and take it back."""
 
+    async def start_run(self, actor: Actor, job_id: UUID, loan_id: str, epoch: int) -> None:
+        """Say that a run of the job begins. From then on, every older one is refused. Safe to
+        repeat."""
+        ...
+
     async def get_change_sets(
         self, loan_id: str, *, status: SetStatus | None = None
     ) -> Sequence[ChangeSet]: ...
 
     async def withdraw_change_set(
-        self, actor: Actor, job_id: UUID, loan_id: str, document_id: str
+        self, actor: Actor, job_id: UUID, loan_id: str, document_id: str, *, epoch: int = 0
     ) -> ChangeSet: ...
 
 
 class LoanBook(ProposalBook, ApprovalBook, Protocol):
+    async def start_run(self, actor: Actor, job_id: UUID, loan_id: str, epoch: int) -> None:
+        """See JobBook."""
+        ...
+
     async def list_loans(self) -> Sequence[Loan]: ...
 
     async def get_tracked_terms(self, loan_id: str) -> TrackedTerms:
@@ -192,37 +213,134 @@ class ModelUse(BaseModel):
     usd: Decimal
 
 
-class AgentReport(BaseModel):
+@dataclass(frozen=True)
+class JobRun:
+    """One run of a job, by one worker, for the person who started the job."""
+
+    actor: Actor
+    job_id: UUID
+    loan_id: str
+    epoch: int = 0  # 0 for a run that no worker has claimed, as in the demo
+
+
+class Session(NamedTuple):
+    """A conversation of the agent."""
+
+    session_id: UUID
+    is_resumed: bool
+
+
+class Step(BaseModel):
+    """How far a job is with one filing."""
+
     model_config = ConfigDict(frozen=True)
 
-    change_sets: tuple[ChangeSet, ...]
+    document_id: str
+    state: Literal["pending", "running", "done"]
+    attempts: int = 0  # tries that have begun
+    problem: str | None = None  # how the last try ended, if it didn't finish
+    changes: int | None = None
+
+
+@dataclass(frozen=True)
+class FilingTask:
+    """What the agent has to do in one go."""
+
+    run: JobRun
+    filing: Filing
+    session: Session
+    job_state: str  # where the job stands, in words
+    problem: str | None = None  # why the last try at this filing didn't finish
+    is_first_try: bool = True
+
+
+class NotFinished(Exception):
+    """The filing can't be marked as done yet. The message tells the agent what is missing."""
+
+
+class Checkpoint(Protocol):
+    """What the agent can ask of the job itself."""
+
+    async def job_state(self) -> str: ...
+
+    async def finish_filing(self, document_id: str) -> str:
+        """Mark a filing as done, if the loan book has a proposal for it. Safe to repeat.
+
+        Raises NotFinished.
+        """
+        ...
 
 
 class RunLog(Protocol):
     """Hears what happens in a run while it happens. If it raises, the run stops there."""
 
-    async def filing_started(self, document_id: str) -> None: ...
-
-    async def filing_submitted(self, change_set: ChangeSet) -> None: ...
+    @property
+    def transcripts(self) -> SessionStore:
+        """Where the conversation is kept, for a run that resumes it."""
+        ...
 
     async def model_used(self, use: ModelUse) -> None: ...
 
+    async def forget_session(self) -> None:
+        """The conversation can't be resumed, so the next try starts a new one."""
+        ...
+
+
+class JobRecord(RunLog, Protocol):
+    """A job's progress, kept so that another run can go on with it."""
+
+    async def plan(self, filings: Sequence[Filing]) -> None:
+        """Have a step for each of these. The steps that are there stay as they are."""
+        ...
+
+    async def steps(self) -> Sequence[Step]:
+        """In filing order."""
+        ...
+
+    async def usd_left(self, document_id: str) -> Decimal | None:
+        """What the next try may cost, or None if the model is free. Raises SpendLimitReached."""
+        ...
+
+    async def begin(self, document_id: str, attempt: int) -> Session:
+        """Begin a try, and say which conversation to hold it in."""
+        ...
+
+    async def note_problem(self, document_id: str, problem: str) -> None:
+        """This filing still has to be done, and why. It may have been done before."""
+        ...
+
+    async def finish(self, change_set: ChangeSet) -> None:
+        """The checkpoint: this filing is done. Safe to repeat."""
+        ...
+
+    async def drop(self, document_id: str) -> None:
+        """Another job has settled this filing, so there is nothing to do for it."""
+        ...
+
 
 class AgentRunner(Protocol):
-    async def run(
+    async def work_on(
         self,
-        actor: Actor,
-        job_id: UUID,
-        loan_id: str,
+        task: FilingTask,
+        checkpoint: Checkpoint,
+        log: RunLog,
         *,
-        log: RunLog | None = None,
         max_usd: Decimal | None = None,
-    ) -> AgentReport:
-        """Read every filing of the loan and submit one change set for each. Safe to repeat.
+    ) -> str:
+        """Have the agent read one filing, propose what it changes and finish it.
 
-        ``max_usd`` stops the run once the model has cost that much.
+        Gives the last thing that the agent said, also if it stopped too early. Safe to repeat.
+        ``max_usd`` stops it once the model has cost that much.
         """
         ...
+
+
+class Deliveries(NamedTuple):
+    """The jobs that have an entry in the queue."""
+
+    waiting: Collection[UUID]  # a worker will take it
+    in_hand: Collection[UUID]  # a worker that shows signs of life has it
+    lost: Collection[UUID]  # the worker that had it is gone
 
 
 class JobQueue(Protocol):
@@ -235,4 +353,17 @@ class JobQueue(Protocol):
 
     async def put_withdrawal(self, conn: AsyncConnection, job_id: UUID) -> None:
         """Have a worker take back what a cancelled job proposed."""
+        ...
+
+    async def runs(self, conn: AsyncConnection, *, silent_after: float) -> Deliveries:
+        """The entries for running a job. A worker is gone when it has shown no sign of life for
+        ``silent_after`` seconds."""
+        ...
+
+    async def withdrawals(self, conn: AsyncConnection, *, silent_after: float) -> Deliveries:
+        """The entries for taking proposals back."""
+        ...
+
+    async def close_lost(self, conn: AsyncConnection, job_id: UUID, *, silent_after: float) -> None:
+        """Close the entries that a worker which is gone has left open for a job."""
         ...

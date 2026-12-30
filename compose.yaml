@@ -1,4 +1,4 @@
-# The whole desk: Postgres, the job API, a worker and the two MCP servers.
+# The whole desk: Postgres, the job API, two workers and the two MCP servers.
 #   docker compose run --build --rm migrate    creates the tables
 #   docker compose up --build --detach --wait  starts everything
 #   docker compose down                        stops it and keeps the data
@@ -114,6 +114,19 @@ services:
       DESK_MAX_USD_PER_JOB: ${DESK_MAX_USD_PER_JOB:-20}
       DESK_MAX_USD_PER_CREDIT_PERIOD: ${DESK_MAX_USD_PER_CREDIT_PERIOD:-60}
       DESK_CREDIT_PERIOD_START_DAY: ${DESK_CREDIT_PERIOD_START_DAY:-1}
+      DESK_WORKER_HEARTBEAT_SECONDS: ${DESK_WORKER_HEARTBEAT_SECONDS:-10}
+      DESK_WORKER_STALLED_AFTER_SECONDS: ${DESK_WORKER_STALLED_AFTER_SECONDS:-60}
+      DESK_STEP_MAX_ATTEMPTS: ${DESK_STEP_MAX_ATTEMPTS:-5}
+      # Only for the test that kills a worker. See tests/e2e/kill-a-worker.env.
+      DESK_ALLOWS_FAULT_INJECTION: ${DESK_ALLOWS_FAULT_INJECTION:-false}
+      DESK_FAULT_POINT: ${DESK_FAULT_POINT:-}
+      DESK_FAULT_DOCUMENT_ID: ${DESK_FAULT_DOCUMENT_ID:-}
+    # If one is killed, the other takes over its job. Docker doesn't restart it: there is no
+    # restart policy, on purpose, so that nothing here depends on one.
+    deploy:
+      replicas: 2
+    # Without an init, Linux ignores a SIGTERM that comes before the worker is ready for one.
+    init: true
     # On SIGTERM a running job gets 10 seconds to finish. Then the agent is stopped, which takes
     # a few more, and the job goes back into the queue.
     stop_grace_period: 40s

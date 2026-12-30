@@ -22,6 +22,7 @@ from loan_desk.loanbook.models import Actor, Refused
 USER_HEADER = "X-Desk-Dev-User"
 JOB_HEADER = "X-Desk-Job"
 LOAN_HEADER = "X-Desk-Loan"
+EPOCH_HEADER = "X-Desk-Epoch"
 CLIENT_ID = "dev-header"  # how the audit log shows that a name was only claimed
 
 
@@ -79,3 +80,11 @@ def job_on(ctx: Context[Any, Any], loan_id: str) -> UUID:
         return UUID(headers.get(JOB_HEADER, ""))
     except ValueError:
         raise ToolError(f"This call belongs to no job: {JOB_HEADER} has to be a UUID.") from None
+
+
+def epoch_on(ctx: Context[Any, Any]) -> int:
+    """Which run of the job this call belongs to. A caller that is no worker has none."""
+    raw = (ctx.headers or {}).get(EPOCH_HEADER, "0")
+    if not (raw.isascii() and raw.isdecimal() and len(raw) < 10):
+        raise ToolError(f"{EPOCH_HEADER} has to be a number.")
+    return int(raw)

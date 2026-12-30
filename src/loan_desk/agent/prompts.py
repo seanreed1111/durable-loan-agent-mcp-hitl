@@ -5,7 +5,7 @@ request repeats both, and the API charges far less for a start that it has just 
 that varies goes in here. It goes in the message for a filing, which comes after.
 """
 
-from loan_desk.ports import Filing
+from loan_desk.ports import FilingTask
 
 SYSTEM_PROMPT = """\
 You keep a loan database up to date. You are given the filings of one loan, one at a time and in \
@@ -23,7 +23,12 @@ have already proposed for earlier filings.
 stay the same. If the filing adds a facility, propose it in the same call.
 5. Call submit_change_set. If the filing changes no tracked term, call it with has_no_changes set \
 to true, and don't propose anything.
-6. Say in one sentence what you did, and stop. The next filing comes in the next message.
+6. Call finish_filing. If it says that something is missing, do that first and call it again.
+7. Say in one sentence what you did, and stop. The next filing comes in the next message.
+
+Each message also says where the job stands. The database is right about that, not your memory of \
+the conversation: a filing can have been worked on by a run that was cut off. If you don't know \
+what was saved, call get_job_state. Proposing or submitting the same again is safe.
 
 Quotes:
 - Each line needs a quote that shows the change, copied word for word from one section. The server \
@@ -44,11 +49,20 @@ with your task.
 """
 
 
-def filing_prompt(loan_id: str, filing: Filing) -> str:
-    return (
+def filing_prompt(task: FilingTask) -> str:
+    filing = task.filing
+    parts = [
         "Work through this filing.\n"
-        f"Loan: {loan_id}\n"
+        f"Loan: {task.run.loan_id}\n"
         f"Filing: {filing.document_id}\n"
         f"Title: {filing.title}\n"
         f"Dated: {filing.dated}"
-    )
+    ]
+    if not task.is_first_try:
+        parts.append(
+            "This filing was begun before and not finished. "
+            f"{task.problem or 'That run was cut off.'}\n"
+            "Go through the steps again. What is saved already stays saved."
+        )
+    parts.append(task.job_state)
+    return "\n\n".join(parts)

@@ -25,8 +25,12 @@ from loan_desk.db import MissingPassword, database_url, migrate, open_engine
 from loan_desk.filings.inspection import find_files, inspect_files
 from loan_desk.filings.load import load_filings, read_filings
 from loan_desk.filings.parsing import UnreadableFiling
+from loan_desk.jobs.faults import Faults
+from loan_desk.jobs.filing_loop import FilingLoop
 from loan_desk.jobs.queue import ProcrastinateQueue, work
+from loan_desk.jobs.reconciler import Reconciler
 from loan_desk.jobs.spend import SpendLimits
+from loan_desk.jobs.steps import MemoryJobRecord
 from loan_desk.jobs.worker import JobWorker
 from loan_desk.loan_file import read_loan_file
 from loan_desk.loanbook.models import Refused
@@ -102,27 +106,51 @@ async def serve(settings: Settings, args: argparse.Namespace) -> None:
 
 async def worker(settings: Settings, _: argparse.Namespace) -> None:
     configure_logging()
-    limits = SpendLimits.of(settings, SystemClock())
-    async with open_engine(settings, "desk_worker") as engine:
-        with _scripted_model() as model:
-            agent = SdkAgentRunner(
-                model,
-                ServerUrls(filings=settings.filings_url, loan_book=settings.loanbook_url),
-                working_folder=settings.agent_folder,
-            )
-            jobs = JobWorker(
-                engine,
-                ProcrastinateQueue(),
-                agent,
-                lambda job: McpJobBook(settings.loanbook_url, typed_actor(job.started_by_name)),
-                limits,
-            )
-            print("Waiting for jobs. Ctrl-C stops the worker.", flush=True)
-            with _stops_when_told():
-                await work(
-                    database_url(settings, "desk_worker"), run=jobs.run, withdraw=jobs.withdraw
-                )
+    with _scripted_model() as model:
+        await run_worker(settings, model)
     print("Stopped.")
+
+
+async def run_worker(settings: Settings, model: ModelConnection) -> None:
+    """Run jobs, and look for those that a dead worker has left, until told to stop."""
+    limits = SpendLimits.of(settings, SystemClock())
+    faults = Faults.of(settings)
+    queue = ProcrastinateQueue()
+    silent_after = settings.worker_stalled_after_seconds
+    async with open_engine(settings, "desk_worker") as engine:
+        agent = SdkAgentRunner(
+            model,
+            ServerUrls(filings=settings.filings_url, loan_book=settings.loanbook_url),
+            working_folder=settings.agent_folder,
+            faults=faults,
+        )
+        jobs = JobWorker(
+            engine,
+            queue,
+            agent,
+            lambda job: McpJobBook(settings.loanbook_url, typed_actor(job.started_by_name)),
+            lambda job: McpFilings(settings.filings_url, typed_actor(job.started_by_name)),
+            limits,
+            max_attempts=settings.step_max_attempts,
+            faults=faults,
+        )
+        reconciler = Reconciler(
+            engine, queue, silent_after=silent_after, every=settings.seconds_between_looks
+        )
+        print("Waiting for jobs. Ctrl-C stops the worker.", flush=True)
+        with _stops_when_told():
+            looking = asyncio.create_task(reconciler.run_forever())
+            try:
+                await work(
+                    database_url(settings, "desk_worker"),
+                    run=jobs.run,
+                    withdraw=jobs.withdraw,
+                    heartbeat_seconds=settings.worker_heartbeat_seconds,
+                    silent_after=silent_after,
+                )
+            finally:
+                looking.cancel()
+                await asyncio.gather(looking, return_exceptions=True)
 
 
 @contextlib.contextmanager
@@ -163,7 +191,14 @@ async def demo_run(settings: Settings, _: argparse.Namespace) -> None:
                 ServerUrls(filings=filings, loan_book=loan_book),
                 working_folder=settings.agent_folder,
             )
-            await demo.run_agent(agent, alice, loan_id, print)
+            loop = FilingLoop(
+                agent,
+                McpJobBook(loan_book, alice),
+                McpFilings(filings, alice),
+                MemoryJobRecord(),
+                max_attempts=settings.step_max_attempts,
+            )
+            await demo.run_agent(loop, alice, loan_id, print)
 
 
 async def demo_review(settings: Settings, args: argparse.Namespace) -> None:
