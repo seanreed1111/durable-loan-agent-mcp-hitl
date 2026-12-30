@@ -294,6 +294,10 @@ def format_settings_error(error: ValidationError) -> str:
 
 def _run(command: Command, settings: Settings, args: argparse.Namespace) -> int:
     """Run one command. Problems a person can fix are explained instead of raised."""
+    # Closing the terminal stops a program just as Ctrl-C does. Without this, Claude Code would go
+    # on alone, since it runs in a session of its own. ``nohup`` still works.
+    if signal.getsignal(signal.SIGHUP) == signal.SIG_DFL:
+        signal.signal(signal.SIGHUP, lambda *_: signal.raise_signal(signal.SIGINT))
     try:
         asyncio.run(command(settings, args))
         return 0

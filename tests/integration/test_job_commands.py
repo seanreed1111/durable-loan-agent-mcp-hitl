@@ -118,8 +118,11 @@ def test_a_job_through_the_programs(programs: Programs) -> None:
     assert "Traceback" not in log + errors
 
 
-def test_ctrl_c_in_a_terminal_doesnt_fail_the_running_job(programs: Programs) -> None:
-    """A terminal sends it to every program in the group, Claude Code included."""
+@pytest.mark.parametrize("sent", [signal.SIGINT, signal.SIGHUP])
+def test_ctrl_c_or_a_closed_terminal_stops_the_agent_and_keeps_the_job(
+    programs: Programs, sent: signal.Signals
+) -> None:
+    """A terminal sends these to every program in its group."""
     urls = {
         name: _address(programs.start(f"serve {name} --port 0")) for name in ("filings", "loanbook")
     }
@@ -137,9 +140,11 @@ def test_ctrl_c_in_a_terminal_doesnt_fail_the_running_job(programs: Programs) ->
         while not client.get(job).json()["filings"]:
             assert time.monotonic() < deadline
             time.sleep(0.02)
-        code, log, _ = programs.stop("worker", signal.SIGINT, whole_group=True)
+        code, log, _ = programs.stop("worker", sent, whole_group=True)
         assert (code, log.splitlines()[-1]) == (0, "Stopped.")
         assert client.get(job).json()["state"] in ("waiting_for_person", "queued")
+    # Claude Code has the program's folder in its arguments.
+    assert str(programs.folder) not in subprocess.check_output(["ps", "-eo", "args"], text=True)
 
 
 def test_the_api_needs_to_know_who_its_requests_are_from(

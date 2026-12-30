@@ -13,12 +13,15 @@ from typing import Any, Literal
 from uuid import UUID, uuid4
 
 import pytest
+from procrastinate.exceptions import ConnectorException
 from sqlalchemy import text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from loan_desk.agent.runner import AgentStopped
+from loan_desk.db import database_url
 from loan_desk.jobs.events import events_after
+from loan_desk.jobs.queue import work
 from loan_desk.jobs.states import (
     ACTIVE,
     MOVES,
@@ -481,6 +484,32 @@ async def test_cancelling_again_tries_the_withdrawal_again(jobs: JobDesk) -> Non
     assert await jobs.proposals() == ["withdrawn"] * 3
 
 
+async def test_a_withdrawal_that_a_stopping_worker_cut_off_is_done_by_the_next_one(
+    jobs: JobDesk, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("loan_desk.jobs.queue.STOP_AFTER_SECONDS", 0)
+    job = await jobs.started()
+    await jobs.work()
+    real, has_begun = jobs.book, asyncio.Event()
+
+    class Slow:
+        async def get_change_sets(self, *_: object) -> list[ChangeSet]:
+            has_begun.set()
+            await asyncio.sleep(3600)
+            raise AssertionError
+
+        withdraw_change_set = get_change_sets
+
+    jobs.book = Slow()  # ty: ignore[invalid-assignment]
+    async with jobs.working():
+        await jobs.post(f"{job}/cancel")
+        await has_begun.wait()
+    assert await jobs.proposals() == ["pending"] * 3
+    jobs.book = real
+    await jobs.work()
+    assert await jobs.proposals() == ["withdrawn"] * 3
+
+
 async def test_the_loan_book_being_down_only_delays_the_withdrawal(jobs: JobDesk) -> None:
     job = await jobs.started()
     await jobs.work()
@@ -591,20 +620,85 @@ async def test_the_end_of_a_run_is_written_even_if_postgres_was_away(
 async def test_the_worker_reconnects(jobs: JobDesk) -> None:
     async with jobs.working() as working:
         await asyncio.sleep(0.5)
-        # What a restart of Postgres does to it: no connection, and no new one for a while.
-        try:
-            await _as_owner(
-                jobs,
-                "ALTER ROLE desk_worker NOLOGIN",
-                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
-                "WHERE usename = 'desk_worker'",
-            )
+        async with postgres_away(jobs):
             await asyncio.sleep(3)
-        finally:
-            await _as_owner(jobs, "ALTER ROLE desk_worker LOGIN")
         job = await jobs.started()
         assert (await jobs.until(job, "waiting_for_person", seconds=20))["attempts"] == 1
         assert not working.done()
+
+
+async def test_postgres_going_away_in_the_middle_of_a_run_starts_the_job_again(
+    jobs: JobDesk, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("loan_desk.jobs.queue.STOP_AFTER_SECONDS", 0.5)
+    real, jobs.agent = jobs.agent, WaitingAgent(jobs)
+    worker = jobs.worker()
+    monkeypatch.setattr(jobs, "worker", lambda: worker)
+    async with jobs.working():
+        job = await jobs.started()
+        await jobs.agent.has_submitted.wait()
+        async with postgres_away(jobs):
+            await asyncio.sleep(3)
+            worker._agent = real
+        now = await jobs.until(job, "waiting_for_person", seconds=20)
+    assert (now["attempts"], now["problem"]) == (1, None)
+    assert (await jobs.kinds(job)).count("queued") == 2
+
+
+async def test_progress_is_written_even_if_postgres_was_away(jobs: JobDesk) -> None:
+    async with jobs.worker_engine.begin() as conn:
+        claimed = await change_state(conn, id_of(job := await jobs.started()), "running")
+    flaky = Flaky(jobs.worker_engine, "before")
+    log = _JobLog(flaky, claimed, jobs.limits)  # ty: ignore[invalid-argument-type]
+    await log.filing_started("credit-agreement")
+    assert (await jobs.kinds(job))[-1] == "filing_started"
+
+
+@pytest.mark.parametrize("moment", ["before", "after"])
+async def test_a_worker_that_stops_while_it_claims_leaves_the_job_in_the_queue(
+    jobs: JobDesk, monkeypatch: pytest.MonkeyPatch, moment: Literal["before", "after"]
+) -> None:
+    monkeypatch.setattr("loan_desk.jobs.queue.STOP_AFTER_SECONDS", 0)
+    real = jobs.worker_engine
+    jobs.worker_engine = flaky = Flaky(real, moment)  # ty: ignore[invalid-assignment]
+    async with jobs.working():
+        job = await jobs.started()
+        async with asyncio.timeout(10):
+            while flaky._failures:  # noqa: ASYNC110
+                await asyncio.sleep(0.01)
+        await asyncio.sleep(0.2)  # now it waits before it tries again
+    assert (await jobs.get(job))["state"] == "queued"
+    assert await jobs.queued() == [("run_job", id_of(job))]
+    jobs.worker_engine = real
+    await jobs.work()
+    assert (await jobs.get(job))["state"] == "waiting_for_person"
+
+
+async def test_a_mistake_in_the_database_ends_the_worker(jobs: JobDesk) -> None:
+    """Trying again wouldn't help, and would hide what is wrong."""
+
+    async def nothing(_: UUID) -> None: ...
+
+    without_tables = database_url(jobs.desk.settings, "desk_worker").set(database="postgres")
+    for waits in (True, False):
+        async with asyncio.timeout(10):
+            with pytest.raises(ConnectorException) as error:
+                await work(without_tables, run=nothing, withdraw=nothing, waits=waits)
+        assert "does not exist" in str(error.value.__cause__)
+
+
+@asynccontextmanager
+async def postgres_away(jobs: JobDesk) -> AsyncGenerator[None]:
+    """What a restart does to the worker: no connection, and no new one for a while."""
+    try:
+        await _as_owner(
+            jobs,
+            "ALTER ROLE desk_worker NOLOGIN",
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = 'desk_worker'",
+        )
+        yield
+    finally:
+        await _as_owner(jobs, "ALTER ROLE desk_worker LOGIN")
 
 
 async def _as_owner(jobs: JobDesk, *statements: str) -> None:
@@ -616,7 +710,7 @@ async def _as_owner(jobs: JobDesk, *statements: str) -> None:
 async def test_a_reason_that_postgres_cant_store_doesnt_keep_the_job_running(
     jobs: JobDesk,
 ) -> None:
-    jobs.agent = StubbornAgent(jobs, AgentStopped("It said: a\0b"))
+    jobs.agent = StubbornAgent(jobs, AgentStopped("It said: a\0b\ud83d"))
     job = await jobs.started()
     await jobs.work()
-    assert (await jobs.get(job))["problem"] == "It said: ab"
+    assert (await jobs.get(job))["problem"] == "It said: ab?"

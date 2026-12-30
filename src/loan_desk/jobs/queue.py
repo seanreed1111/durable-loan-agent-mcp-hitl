@@ -15,7 +15,7 @@ from uuid import UUID
 import structlog
 from procrastinate import App, PsycopgConnector, RetryStrategy
 from procrastinate.exceptions import ConnectorException
-from psycopg import OperationalError
+from psycopg import InterfaceError, OperationalError
 from psycopg_pool import PoolTimeout
 from sqlalchemy import URL
 from sqlalchemy.ext.asyncio import AsyncConnection
@@ -56,18 +56,21 @@ class ProcrastinateQueue:
 async def work(database: URL, *, run: OnJob, withdraw: OnJob, waits: bool = True) -> None:
     """Hand entries to these two functions until cancelled, or until none are left.
 
-    procrastinate stops when it loses its connection. So this starts it again, until Postgres is
-    back.
+    procrastinate stops when it loses its connection, and stops the job that is running. So this
+    starts it again, until Postgres is back.
     """
     while True:
+        reason = "the connection was closed"
         try:
             await _work_until_lost(database, run=run, withdraw=withdraw, waits=waits)
-        except (ConnectorException, PoolTimeout, OperationalError):
-            if not waits:
-                raise
+        except (ConnectorException, PoolTimeout, OperationalError) as error:
+            cause = error.__cause__ if isinstance(error, ConnectorException) else error
+            if not waits or not isinstance(cause, PoolTimeout | OperationalError | InterfaceError):
+                raise  # a missing table doesn't come back by itself
+            reason = str(cause)
         if not waits:
             return
-        logger.warning("queue_connection_lost", tries_again_in_seconds=RECONNECT_SECONDS)
+        logger.warning("queue_connection_lost", reason=reason, tries_again=True)
         await asyncio.sleep(RECONNECT_SECONDS)
 
 
@@ -87,8 +90,8 @@ async def _work_until_lost(database: URL, *, run: OnJob, withdraw: OnJob, waits:
         )
     )
 
-    # Only a job that couldn't even be claimed gets here with an error. CancelledError isn't an
-    # Exception: a worker that stops has already put its job back.
+    # A new try helps a job that couldn't be claimed. One that is already running isn't run again.
+    # CancelledError isn't an Exception: a worker that stops has already made a new entry.
     @app.task(name=RUN, queue=RUNS, retry=RETRY)
     async def run_job(*, job_id: str) -> None:
         await run(UUID(job_id))
@@ -120,4 +123,7 @@ async def _work_until_lost(database: URL, *, run: OnJob, withdraw: OnJob, waits:
         finally:
             for loop in loops:
                 loop.cancel()
-            await asyncio.gather(*loops, return_exceptions=True)
+            ends = await asyncio.gather(*loops, return_exceptions=True)
+        for end in ends:
+            if isinstance(end, Exception):
+                raise end
