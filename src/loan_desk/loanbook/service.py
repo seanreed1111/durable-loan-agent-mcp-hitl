@@ -229,6 +229,28 @@ class PostgresLoanBook:
 
     # --- Proposing ----------------------------------------------------------------------
 
+    async def start_run(self, actor: Actor, job_id: UUID, loan_id: str, epoch: int) -> None:
+        """A worker says that its run of the job begins, before it starts the agent."""
+        ids = {"loan_id": loan_id, "epoch": epoch}
+        call = _Call(actor, "start_run", ids, dict(ids), job_id)
+        async with self._transaction(call) as conn:
+            await _lock_loan(conn, loan_id)
+            await _check_is_newest_run(conn, actor, job_id, epoch)
+            is_new = await conn.scalar(
+                text(
+                    """
+                    INSERT INTO loanbook.job_epochs AS known (job_id, started_by, epoch)
+                    VALUES (:job_id, :subject, :epoch)
+                    ON CONFLICT (job_id, started_by) DO UPDATE SET epoch = excluded.epoch
+                      WHERE known.epoch < excluded.epoch
+                    RETURNING true
+                    """
+                ),
+                {"job_id": job_id, "subject": actor.subject, "epoch": epoch},
+            )
+            if is_new:
+                await _audit(conn, call, "ok")
+
     async def propose_changes(
         self,
         actor: Actor,
@@ -237,6 +259,8 @@ class PostgresLoanBook:
         document_id: str,
         lines: Sequence[ProposedLine],
         facilities: Sequence[ProposedFacility] = (),
+        *,
+        epoch: int = 0,
     ) -> ChangeSet:
         arguments = {
             "loan_id": loan_id,
@@ -256,6 +280,7 @@ class PostgresLoanBook:
                 raise Refused("no_lines", "Send at least one changed term.")
             filing = await self._find_filing(loan_id, document_id)
             await _lock_loan(conn, loan_id)
+            await _check_is_newest_run(conn, actor, job_id, epoch)
             await _check_job_has_one_loan(conn, job_id, loan_id)
 
             existing = await _find_change_set(conn, actor, job_id, loan_id, document_id)
@@ -299,6 +324,7 @@ class PostgresLoanBook:
         document_id: str,
         *,
         has_no_changes: bool = False,
+        epoch: int = 0,
     ) -> ChangeSet:
         arguments = {
             "loan_id": loan_id,
@@ -315,6 +341,7 @@ class PostgresLoanBook:
         async with self._transaction(call) as conn:
             filing = await self._find_filing(loan_id, document_id)
             await _lock_loan(conn, loan_id)
+            await _check_is_newest_run(conn, actor, job_id, epoch)
             await _check_job_has_one_loan(conn, job_id, loan_id)
             existing = await _find_change_set(conn, actor, job_id, loan_id, document_id)
 
@@ -357,13 +384,14 @@ class PostgresLoanBook:
             return await _load_change_set(conn, change_set_id)
 
     async def withdraw_change_set(
-        self, actor: Actor, job_id: UUID, loan_id: str, document_id: str
+        self, actor: Actor, job_id: UUID, loan_id: str, document_id: str, *, epoch: int = 0
     ) -> ChangeSet:
         ids = {"loan_id": loan_id, "document_id": document_id}
         call = _Call(actor, "withdraw_change_set", ids, dict(ids), job_id)
         async with self._transaction(call) as conn:
             await self._find_filing(loan_id, document_id)
             await _lock_loan(conn, loan_id)
+            await _check_is_newest_run(conn, actor, job_id, epoch)
             existing = await _find_change_set(
                 conn, actor, job_id, loan_id, document_id, includes_withdrawn=True
             )
@@ -527,6 +555,27 @@ async def _lock_loan(conn: AsyncConnection, loan_id: str) -> None:
     )
     if not found:
         raise Refused("not_found", f"The loan book has no {loan_id}. `desk loan seed` adds a loan.")
+
+
+async def _check_is_newest_run(
+    conn: AsyncConnection, actor: Actor, job_id: UUID, epoch: int
+) -> None:
+    """A worker that was only paused, or an agent that outlived its worker, could otherwise go on
+    beside the run that replaced it. The lock on the loan is held already."""
+    newest = await conn.scalar(
+        text(
+            """
+            SELECT epoch FROM loanbook.job_epochs
+            WHERE job_id = :job_id AND started_by = :subject
+            """
+        ),
+        {"job_id": job_id, "subject": actor.subject},
+    )
+    if newest is not None and epoch < newest:
+        raise Refused(
+            "superseded",
+            "This job was cancelled, or another worker has taken it over. Stop working on it.",
+        )
 
 
 async def _check_job_has_one_loan(conn: AsyncConnection, job_id: UUID, loan_id: str) -> None:

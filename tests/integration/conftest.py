@@ -29,7 +29,7 @@ from loan_desk.loanbook.seed import seed_loan
 from loan_desk.loanbook.service import PostgresLoanBook
 from loan_desk.mcp_servers.serving import serve_filings, serve_loan_book
 from loan_desk.settings import Settings
-from tests.direct_agent import DirectAgent
+from tests.direct_agent import DirectAgent, go_through
 from tests.support import ALICE, DANA, LOAN, TINY_LOAN_SCRIPT, tiny_loan
 
 IMAGE = "postgres:18.7"  # the same as compose.yaml
@@ -102,10 +102,12 @@ class Desk:
         self.job_id = uuid4()
         self.filings = PostgresFilingStore(app)
         self.loan_book = PostgresLoanBook(app, self.filings, SystemClock())
-        self.agent = DirectAgent(read_script(TINY_LOAN_SCRIPT), self.filings, self.loan_book)
+        self.agent = DirectAgent(read_script(TINY_LOAN_SCRIPT), self.loan_book)
 
     async def run_agent(self) -> list[ChangeSet]:
-        return list((await self.agent.run(ALICE, self.job_id, LOAN)).change_sets)
+        return list(
+            await go_through(self.agent, self.loan_book, self.filings, ALICE, self.job_id, LOAN)
+        )
 
     async def decide(self, change_set: ChangeSet, *lines: LineDecision) -> DecisionResult:
         """Dana decides. With no lines given, approves everything."""

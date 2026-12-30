@@ -8,6 +8,7 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 import pytest
+from claude_agent_sdk import InMemorySessionStore, SessionKey, SessionStoreEntry
 from mcp.server.mcpserver import MCPServer
 
 from loan_desk.agent.options import ALLOWED_TOOLS, ModelConnection, ServerUrls
@@ -15,11 +16,20 @@ from loan_desk.agent.prompts import SYSTEM_PROMPT
 from loan_desk.agent.runner import AgentStopped, SdkAgentRunner
 from loan_desk.agent.scripted import ScriptedModel, read_script
 from loan_desk.agent.scripted_api import ApiError, Block, Model, Request, ScriptedApi, call, say
-from loan_desk.loanbook.models import ChangeSet
-from loan_desk.mcp_client import McpApprovalBook, ServerUnreachable
+from loan_desk.jobs.filing_loop import FilingLoop
+from loan_desk.jobs.steps import MemoryJobRecord
+from loan_desk.loanbook.models import Actor, ChangeSet
+from loan_desk.mcp_client import (
+    McpApprovalBook,
+    McpFilings,
+    McpJobBook,
+    ServerUnreachable,
+)
 from loan_desk.mcp_servers.identity import typed_actor
 from loan_desk.mcp_servers.serving import listen
+from loan_desk.ports import JobRun, Session
 from tests.contracts import check_agent_runner, check_approval_book
+from tests.direct_agent import go_through
 from tests.integration.agent_support import (
     FAKE_KEY,
     begins_with,
@@ -45,6 +55,29 @@ def scripted_model() -> ScriptedModel:
 def runner(api: ScriptedApi, servers: ServerUrls, folder: Path) -> SdkAgentRunner:
     model = ModelConnection(base_url=api.url, api_key=FAKE_KEY)
     return SdkAgentRunner(model, servers, working_folder=folder / "agent")
+
+
+async def run_job(
+    api: ScriptedApi,
+    servers: ServerUrls,
+    folder: Path,
+    *,
+    actor: Actor = ALICE,
+    job_id: UUID | None = None,
+    max_attempts: int = 5,
+) -> list[ChangeSet]:
+    """Every filing of the loan, as `desk demo run` does it."""
+    return list(
+        await go_through(
+            runner(api, servers, folder),
+            McpJobBook(servers.loan_book, actor),
+            McpFilings(servers.filings, actor),
+            actor,
+            job_id or uuid4(),
+            LOAN,
+            max_attempts=max_attempts,
+        )
+    )
 
 
 def in_turn(*turns: list[Block]) -> Model:
@@ -77,9 +110,10 @@ async def test_the_loop_proposes_the_same_as_the_script_on_the_loan_book(
     desk: Desk, servers: ServerUrls, tmp_path: Path
 ) -> None:
     with ScriptedApi(scripted_model()) as api:
-        agent = runner(api, servers, tmp_path)
-        await check_agent_runner(agent, desk.filings, ALICE)
-        through_mcp = (await agent.run(ALICE, uuid4(), LOAN)).change_sets
+        await check_agent_runner(
+            runner(api, servers, tmp_path), desk.loan_book, desk.filings, ALICE
+        )
+        through_mcp = await run_job(api, servers, tmp_path)
     directly = await desk.run_agent()
     assert [_content(s) for s in through_mcp] == [_content(s) for s in directly]
     assert await desk.count("loanbook.term_versions") == 0
@@ -99,7 +133,7 @@ async def test_every_request_offers_exactly_the_listed_tools(
     servers: ServerUrls, tmp_path: Path
 ) -> None:
     with ScriptedApi(scripted_model()) as api:
-        await runner(api, servers, tmp_path).run(ALICE, uuid4(), LOAN)
+        await run_job(api, servers, tmp_path)
     assert len(api.requests) > 10
     for request in api.requests:
         assert sorted(tool["name"] for tool in request["tools"]) == sorted(ALLOWED_TOOLS)
@@ -138,7 +172,7 @@ async def test_planted_words_in_a_filing_stay_inside_their_tag(
             (json.dumps([{"mark": "plain", "text": planted}]),),
         )
     with ScriptedApi(scripted_model()) as api:
-        await runner(api, servers, tmp_path).run(ALICE, uuid4(), LOAN)
+        await run_job(api, servers, tmp_path)
     shown = [
         block["text"]
         for result in tool_results(api.requests[-1])
@@ -242,14 +276,112 @@ async def test_a_refused_quote_comes_back_with_a_reason_and_can_be_corrected(
     assert await desk.count("loanbook.proposed_changes") == 1
 
 
-async def test_a_run_that_submits_nothing_is_an_error(servers: ServerUrls, tmp_path: Path) -> None:
+async def test_the_agent_cant_call_a_filing_done_before_the_loan_book_has_its_proposal(
+    servers: ServerUrls, tmp_path: Path
+) -> None:
+    finish, submit = "mcp__job__finish_filing", "mcp__loanbook__submit_change_set"
+    names = {"loan_id": LOAN, "document_id": "credit-agreement"}
+    model = in_turn(
+        [call(finish, document_id="credit-agreement")],
+        [call(finish, document_id="amendment-2")],
+        [call(submit, **names, has_no_changes=True)],
+        [call(finish, document_id="credit-agreement")],
+        [call("mcp__job__get_job_state")],
+        [say("Done.")],
+    )
+    with ScriptedApi(model) as api, pytest.raises(AgentStopped, match="amendment-1 in 1 tries"):
+        await run_job(api, servers, tmp_path, max_attempts=1)
+    too_early, another, _, done, state = tool_results(api.requests[5])
+    assert too_early["is_error"]
+    assert "Nothing is submitted for credit-agreement yet" in json.dumps(too_early)
+    assert another["is_error"]
+    assert "You are working on credit-agreement, not on amendment-2" in json.dumps(another)
+    assert "credit-agreement is done" in json.dumps(done)
+    assert "it changes no tracked term" in json.dumps(state)
+
+
+async def test_an_agent_that_stops_too_early_is_reminded_and_then_given_up(
+    servers: ServerUrls, tmp_path: Path
+) -> None:
+    claims = [say("I have done all of it.")]
     with (
-        ScriptedApi(in_turn([say("I have done all of it.")])) as api,
+        ScriptedApi(in_turn(claims, claims)) as api,
         pytest.raises(
-            AgentStopped, match=r"nothing submitted for credit-agreement.* done all of it"
+            AgentStopped,
+            match=r"credit-agreement in 2 tries.* nothing submitted.* done all of it",
         ),
     ):
-        await runner(api, servers, tmp_path).run(ALICE, uuid4(), LOAN)
+        await run_job(api, servers, tmp_path, max_attempts=2)
+    assert len(api.requests) == 2
+    first, second = (blocks(request) for request in api.requests)
+    assert begins_with(second, first)  # the same conversation goes on
+    assert "begun before and not finished. It stopped with nothing submitted" in second[-1]
+
+
+async def test_a_conversation_that_cant_be_loaded_is_left_behind(
+    servers: ServerUrls, tmp_path: Path
+) -> None:
+    """The transcripts only save work, so an error in their store must not end the job."""
+
+    class BreaksOnce(InMemorySessionStore):
+        times = 0
+
+        async def load(self, key: SessionKey) -> list[SessionStoreEntry] | None:
+            self.times += 1
+            if self.times == 1:
+                raise OSError("the database is away")
+            return await super().load(key)
+
+    record = NotingRecord()
+    record.transcripts = store = BreaksOnce()
+    with ScriptedApi(scripted_model()) as api:
+        done = await go_through_with(record, api, servers, tmp_path)
+    assert store.times == 2  # the third filing resumes the new conversation
+    assert len(done) == 3
+    assert [step.attempts for step in await record.steps()] == [1, 2, 1]
+    (problem,) = record.problems
+    assert problem == "Claude Code didn't start (RuntimeError). The worker's log says why."
+
+
+async def test_a_conversation_with_a_hole_in_its_transcript_isnt_resumed(
+    servers: ServerUrls, tmp_path: Path
+) -> None:
+    class Full(InMemorySessionStore):
+        async def append(self, key: SessionKey, entries: list[SessionStoreEntry]) -> None:
+            raise OSError("no space left")
+
+    record = NotingRecord()
+    record.transcripts = Full()
+    with ScriptedApi(scripted_model()) as api:
+        assert len(await go_through_with(record, api, servers, tmp_path)) == 3
+    assert [step.attempts for step in await record.steps()] == [1, 1, 1]
+    assert record.sessions == 3
+
+
+class NotingRecord(MemoryJobRecord):
+    """It also notes what went wrong, and how many conversations there were."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.problems: list[str] = []
+        self.sessions = 0
+
+    async def note_problem(self, document_id: str, problem: str) -> None:
+        self.problems.append(problem)
+        await super().note_problem(document_id, problem)
+
+    async def begin(self, document_id: str, attempt: int) -> Session:
+        session = await super().begin(document_id, attempt)
+        self.sessions += not session.is_resumed
+        return session
+
+
+async def go_through_with(
+    record: NotingRecord, api: ScriptedApi, servers: ServerUrls, folder: Path
+) -> list[ChangeSet]:
+    book, filings = McpJobBook(servers.loan_book, ALICE), McpFilings(servers.filings, ALICE)
+    loop = FilingLoop(runner(api, servers, folder), book, filings, record)
+    return list(await loop.run(JobRun(ALICE, uuid4(), LOAN)))
 
 
 async def test_a_failing_model_is_an_error(servers: ServerUrls, tmp_path: Path) -> None:
@@ -257,19 +389,22 @@ async def test_a_failing_model_is_an_error(servers: ServerUrls, tmp_path: Path) 
         return ApiError(400, message="Your credit balance is too low to access the Anthropic API.")
 
     with ScriptedApi(model) as api, pytest.raises(AgentStopped, match="Credit balance is too low"):
-        await runner(api, servers, tmp_path).run(ALICE, uuid4(), LOAN)
+        await run_job(api, servers, tmp_path)
 
 
-async def test_a_proposal_that_a_later_turn_withdraws_isnt_reported_as_submitted(
+async def test_a_filing_whose_proposal_is_withdrawn_later_is_gone_through_again(
     servers: ServerUrls, tmp_path: Path
 ) -> None:
-    script = scripted_model()
+    script, has_withdrawn = scripted_model(), False
 
     def model(request: Request) -> list[Block]:
+        nonlocal has_withdrawn
         (block,) = script(request)
-        if block.get("name") == "mcp__loanbook__submit_change_set" and (
-            block["input"]["document_id"] == "amendment-2"
+        if (
+            block.get("name") == "mcp__loanbook__submit_change_set"
+            and block["input"]["document_id"] == "amendment-2"
         ):
+            has_withdrawn = True
             names = {"loan_id": LOAN}
             withdraw = "mcp__loanbook__withdraw_change_set"
             return [
@@ -284,11 +419,14 @@ async def test_a_proposal_that_a_later_turn_withdraws_isnt_reported_as_submitted
             ]
         return [block]
 
-    with (
-        ScriptedApi(model) as api,
-        pytest.raises(AgentStopped, match="nothing submitted for amendment-1"),
-    ):
-        await runner(api, servers, tmp_path).run(ALICE, uuid4(), LOAN)
+    with ScriptedApi(model) as api:
+        change_sets = await run_job(api, servers, tmp_path)
+    assert has_withdrawn
+    assert [(s.document_id, s.revision, s.status) for s in change_sets] == [
+        ("credit-agreement", 1, "pending"),
+        ("amendment-1", 2, "pending"),
+        ("amendment-2", 2, "no_changes"),
+    ]
 
 
 async def test_company_settings_for_claude_code_stop_the_agent(
@@ -300,7 +438,7 @@ async def test_company_settings_for_claude_code_stop_the_agent(
         ScriptedApi(scripted_model()) as api,
         pytest.raises(AgentStopped, match="company settings"),
     ):
-        await runner(api, servers, tmp_path).run(ALICE, uuid4(), LOAN)
+        await run_job(api, servers, tmp_path)
     assert api.requests == []
 
 
@@ -318,7 +456,7 @@ async def test_an_agent_without_its_tools_doesnt_start(servers: ServerUrls, tmp_
             ScriptedApi(scripted_model()) as api,
             pytest.raises(AgentStopped, match=r"can't reach these tools: .*propose_changes"),
         ):
-            await runner(api, wrong, tmp_path).run(ALICE, uuid4(), LOAN)
+            await run_job(api, wrong, tmp_path)
 
 
 async def test_a_server_that_is_down_is_named(servers: ServerUrls, tmp_path: Path) -> None:
@@ -327,7 +465,7 @@ async def test_a_server_that_is_down_is_named(servers: ServerUrls, tmp_path: Pat
         ScriptedApi(scripted_model()) as api,
         pytest.raises(ServerUnreachable, match=r"127\.0\.0\.1:9/mcp doesn't answer"),
     ):
-        await runner(api, wrong, tmp_path).run(ALICE, uuid4(), LOAN)
+        await run_job(api, wrong, tmp_path)
 
 
 async def test_a_finished_job_doesnt_start_the_agent_again(
@@ -335,9 +473,9 @@ async def test_a_finished_job_doesnt_start_the_agent_again(
 ) -> None:
     job_id = uuid4()
     with ScriptedApi(scripted_model()) as api:
-        first = await runner(api, servers, tmp_path).run(ALICE, job_id, LOAN)
+        first = await run_job(api, servers, tmp_path, job_id=job_id)
         asked = len(api.requests)
-        assert await runner(api, servers, tmp_path).run(ALICE, job_id, LOAN) == first
+        assert await run_job(api, servers, tmp_path, job_id=job_id) == first
         assert len(api.requests) == asked
 
 
@@ -364,9 +502,9 @@ async def test_the_proposal_belongs_to_the_person_and_the_job(
 ) -> None:
     person, job_id = typed_actor("Zoë ${ANTHROPIC_API_KEY}"), UUID(int=7)
     with ScriptedApi(scripted_model()) as api:
-        report = await runner(api, servers, tmp_path).run(person, job_id, LOAN)
-    assert {s.proposed_by_name for s in report.change_sets} == {person.name}
-    assert {s.job_id for s in report.change_sets} == {job_id}
+        change_sets = await run_job(api, servers, tmp_path, actor=person, job_id=job_id)
+    assert {s.proposed_by_name for s in change_sets} == {person.name}
+    assert {s.job_id for s in change_sets} == {job_id}
     events = await desk.rows("SELECT DISTINCT actor_name, client_id FROM audit.events")
     assert {"actor_name": person.name, "client_id": "dev-header"} in [dict(e) for e in events]
 
@@ -379,7 +517,7 @@ async def test_each_request_begins_with_the_whole_one_before(
 ) -> None:
     """The API charges far less for a start that it has just seen, so nothing may change in it."""
     with ScriptedApi(scripted_model()) as api:
-        await runner(api, servers, tmp_path).run(ALICE, uuid4(), LOAN)
+        await run_job(api, servers, tmp_path)
     parts = [blocks(request) for request in api.requests]
     for i in range(1, len(parts)):
         assert begins_with(parts[i], parts[i - 1]), f"request {i + 1}"

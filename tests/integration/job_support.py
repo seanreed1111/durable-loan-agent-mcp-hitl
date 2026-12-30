@@ -17,6 +17,7 @@ from loan_desk.clock import SystemClock
 from loan_desk.db import database_url, open_engine
 from loan_desk.filings.load import load_filings, read_filings
 from loan_desk.jobs.queue import ProcrastinateQueue, work
+from loan_desk.jobs.reconciler import Reconciler
 from loan_desk.jobs.spend import SpendLimits
 from loan_desk.jobs.worker import JobWorker
 from loan_desk.loanbook.seed import seed_loan
@@ -37,6 +38,7 @@ class JobDesk:
         self.desk = desk
         self.queue: JobQueue = ProcrastinateQueue()
         self.limits = NEVER_REACHED
+        self.max_attempts = 5
         self.agent: AgentRunner = desk.agent
         self.book: JobBook = desk.loan_book
         self.api_engine = api_engine
@@ -89,7 +91,13 @@ class JobDesk:
 
     def worker(self) -> JobWorker:
         return JobWorker(
-            self.worker_engine, self.queue, self.agent, lambda _: self.book, self.limits
+            self.worker_engine,
+            self.queue,
+            self.agent,
+            lambda _: self.book,
+            lambda _: self.desk.filings,
+            self.limits,
+            max_attempts=self.max_attempts,
         )
 
     async def work(self, *, waits: bool = False) -> None:
@@ -100,6 +108,7 @@ class JobDesk:
             run=worker.run,
             withdraw=worker.withdraw,
             waits=waits,
+            heartbeat_seconds=600,  # only when it starts, so a test can make it look silent
         )
 
     @asynccontextmanager
@@ -117,6 +126,17 @@ class JobDesk:
             while (now := await self.get(job))["state"] not in states:  # noqa: ASYNC110
                 await asyncio.sleep(0.05)
         return now
+
+    def reconciler(self) -> Reconciler:
+        return Reconciler(self.worker_engine, self.queue, silent_after=60, every=30)
+
+    async def silence(self) -> None:
+        """Every worker so far looks as if it had been killed ten minutes ago."""
+        async with self.desk.owner.begin() as conn:
+            await conn.exec_driver_sql(
+                "UPDATE desk.procrastinate_workers "
+                "SET last_heartbeat = now() - interval '10 minutes'"
+            )
 
     async def queued(self) -> list[tuple[str, UUID]]:
         rows = await self.desk.rows(

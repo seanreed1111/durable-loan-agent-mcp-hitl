@@ -4,12 +4,14 @@ from pathlib import Path
 from uuid import UUID
 
 import pytest
-from claude_agent_sdk import ClaudeAgentOptions
+from claude_agent_sdk import ClaudeAgentOptions, InMemorySessionStore
 
 from loan_desk.agent import launcher
 from loan_desk.agent.launcher import BUNDLED_CLI, write_launcher
 from loan_desk.agent.options import HIDDEN_TOOLS, ModelConnection, ServerUrls, agent_options
 from loan_desk.mcp_servers.identity import typed_actor
+from loan_desk.ports import JobRun, Session
+from tests.support import AnythingGoes
 
 SIGN_IN = (
     "ANTHROPIC_API_KEY",
@@ -23,9 +25,10 @@ def _options(name: str, folder: Path) -> ClaudeAgentOptions:
     return agent_options(
         ModelConnection(base_url="http://127.0.0.1:1", api_key="sk-ant-FAKEFAKEFAKE"),
         ServerUrls(filings="http://127.0.0.1:2/mcp", loan_book="http://127.0.0.1:3/mcp"),
-        typed_actor(name),
-        UUID(int=1),
-        "tiny-loan",
+        JobRun(typed_actor(name), UUID(int=1), "tiny-loan", epoch=3),
+        AnythingGoes(),
+        session=Session(UUID(int=2), is_resumed=False),
+        transcripts=InMemorySessionStore(),
         working_folder=Path("/work"),
         config_folder=folder,
     )
@@ -58,7 +61,8 @@ def test_a_name_cant_name_another_variable(tmp_path: Path) -> None:
     """The CLI fills in ``${NAME}`` in a header, so a person's name must never hold one."""
     options = _options("${ANTHROPIC_API_KEY}", tmp_path)
     assert isinstance(options.mcp_servers, dict)
-    assert "ANTHROPIC" not in json.dumps(options.mcp_servers)
+    over_http = {name: options.mcp_servers[name] for name in ("filings", "loanbook")}
+    assert "ANTHROPIC" not in json.dumps(over_http)
     assert "$" not in options.env["DESK_HEADER_X_DESK_DEV_USER"]
 
 

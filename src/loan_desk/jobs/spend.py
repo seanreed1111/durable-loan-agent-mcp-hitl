@@ -61,7 +61,7 @@ def period_start(now: dt.datetime, start_day: int) -> dt.datetime:
 
 @dataclass(frozen=True)
 class _Spent:
-    dearest_filing: Decimal
+    filing: Decimal
     job: Decimal
     period: Decimal
 
@@ -88,17 +88,19 @@ class SpendLimits:
             clock,
         )
 
-    async def check(self, conn: AsyncConnection, job_id: UUID) -> Decimal | None:
+    async def check(
+        self, conn: AsyncConnection, job_id: UUID, document_id: str | None = None
+    ) -> Decimal | None:
         """Raise SpendLimitReached if the job may not go on.
 
-        Gives what a whole run may still cost, or None if this model costs nothing. The limit for
-        one filing isn't in that amount, because a run covers all of them.
+        Gives what the next try at this filing may cost, or None if this model costs nothing.
+        Without a filing, it looks at the dearest one that isn't done.
         """
         if self.model_source not in self.counted_sources:
             return None
-        spent = await self._spent(conn, job_id)
+        spent = await self._spent(conn, job_id, document_id)
         for used, limit, what, setting in (
-            (spent.dearest_filing, self.usd_per_filing, "one filing", "FILING"),
+            (spent.filing, self.usd_per_filing, "one filing", "FILING"),
             (spent.job, self.usd_per_job, "this job", "JOB"),
             (spent.period, self.usd_per_credit_period, "this credit period", "CREDIT_PERIOD"),
         ):
@@ -107,9 +109,13 @@ class SpendLimits:
                     f"${used:.2f} is spent on {what}, and the limit is ${limit:.2f} "
                     f"(DESK_MAX_USD_PER_{setting})."
                 )
-        return min(self.usd_per_job - spent.job, self.usd_per_credit_period - spent.period)
+        return min(
+            self.usd_per_filing - spent.filing,
+            self.usd_per_job - spent.job,
+            self.usd_per_credit_period - spent.period,
+        )
 
-    async def _spent(self, conn: AsyncConnection, job_id: UUID) -> _Spent:
+    async def _spent(self, conn: AsyncConnection, job_id: UUID, document_id: str | None) -> _Spent:
         row = await conn.execute(
             text(
                 """
@@ -117,9 +123,18 @@ class SpendLimits:
                   SELECT job_id, document_id, started_at, usd FROM desk.model_usage
                   WHERE model_source = ANY(:sources)
                 ), filings AS (
-                  SELECT sum(usd) AS usd FROM counted WHERE job_id = :job_id GROUP BY document_id
+                  SELECT document_id, sum(usd) AS usd FROM counted
+                  WHERE job_id = :job_id GROUP BY document_id
+                ), done AS (
+                  SELECT document_id FROM desk.job_steps
+                  WHERE job_id = :job_id AND state = 'done'
                 )
-                SELECT coalesce((SELECT max(usd) FROM filings), 0) AS dearest_filing,
+                SELECT coalesce((
+                         SELECT max(usd) FROM filings
+                         WHERE document_id = :document_id
+                            OR (CAST(:document_id AS text) IS NULL
+                                AND document_id NOT IN (SELECT document_id FROM done))
+                       ), 0) AS filing,
                        coalesce((SELECT sum(usd) FROM filings), 0) AS job,
                        coalesce((SELECT sum(usd) FROM counted WHERE started_at >= :since), 0)
                          AS period
@@ -128,6 +143,7 @@ class SpendLimits:
             {
                 "sources": list(self.counted_sources),
                 "job_id": job_id,
+                "document_id": document_id,
                 "since": period_start(self.clock.now(), self.period_start_day),
             },
         )

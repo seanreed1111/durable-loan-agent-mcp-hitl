@@ -1,0 +1,63 @@
+"""Stops a worker at a chosen point, so that a test can kill it exactly there.
+
+A fault only holds the worker: it stays at that point and does nothing more. The kill comes from
+outside, with a real SIGKILL, and the worker can't tell that it is coming. A fault only fires in a
+job's first run, or the worker that takes over would be held as well.
+
+``DESK_ALLOWS_FAULT_INJECTION`` has to be true, or the settings refuse to load with a fault in them.
+"""
+
+import asyncio
+from collections.abc import Mapping
+from dataclasses import dataclass
+
+import structlog
+from claude_agent_sdk import HookMatcher
+from claude_agent_sdk.types import HookContext, HookEvent, HookInput, HookJSONOutput
+
+from loan_desk.ports import FilingTask, JobRun
+from loan_desk.settings import FaultPoint, Settings
+
+logger = structlog.get_logger()
+
+# Where the agent's tool calls pass through the worker: before the call, or after it but before the
+# model hears the answer.
+_AT_A_TOOL: Mapping[FaultPoint, tuple[HookEvent, str]] = {
+    "before_proposal": ("PreToolUse", "mcp__loanbook__propose_changes"),
+    "after_proposal": ("PostToolUse", "mcp__loanbook__propose_changes"),
+    "before_checkpoint": ("PostToolUse", "mcp__loanbook__submit_change_set"),
+}
+_HELD_FOR_SECONDS = 24 * 3600
+
+
+@dataclass(frozen=True)
+class Faults:
+    point: FaultPoint
+    document_id: str | None = None  # None for the first filing that gets there
+
+    @classmethod
+    def of(cls, settings: Settings) -> "Faults | None":
+        if not (settings.allows_fault_injection and settings.fault_point):
+            return None
+        return cls(settings.fault_point, settings.fault_document_id)
+
+    async def reach(self, point: FaultPoint, run: JobRun, document_id: str) -> None:
+        """Doesn't come back if this is where the worker should be held."""
+        if point != self.point or run.epoch != 1 or self.document_id not in (None, document_id):
+            return
+        logger.warning(
+            "held_by_a_fault", point=point, job_id=str(run.job_id), document_id=document_id
+        )
+        await asyncio.sleep(_HELD_FOR_SECONDS)
+
+
+def hooks_that_hold(faults: Faults, task: FilingTask) -> dict[HookEvent, list[HookMatcher]]:
+    if faults.point not in _AT_A_TOOL:
+        return {}
+    event, tool = _AT_A_TOOL[faults.point]
+
+    async def hold(_: HookInput, __: str | None, ___: HookContext) -> HookJSONOutput:
+        await faults.reach(faults.point, task.run, task.filing.document_id)
+        return {}
+
+    return {event: [HookMatcher(matcher=tool, hooks=[hold], timeout=_HELD_FOR_SECONDS)]}

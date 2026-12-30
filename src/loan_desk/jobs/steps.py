@@ -1,0 +1,307 @@
+"""How far a job is, filing by filing. This is the checkpoint.
+
+A step is done once the loan book has the agent's proposal for that filing. The next worker starts
+at the first step that isn't done, whatever happened to the one before it.
+"""
+
+import datetime as dt
+from collections.abc import Sequence
+from decimal import Decimal
+from typing import cast
+from uuid import UUID, uuid4
+
+import structlog
+from claude_agent_sdk import InMemorySessionStore, SessionStore
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
+
+from loan_desk.agent.session_store import PostgresSessionStore, has_messages
+from loan_desk.jobs.events import add_event
+from loan_desk.jobs.spend import SpendLimits, record_use
+from loan_desk.jobs.states import Job, lock_job, storable
+from loan_desk.jobs.transactions import write
+from loan_desk.loanbook.models import ChangeSet
+from loan_desk.ports import Filing, ModelUse, Session, Step
+
+# A model keeps the start of a conversation in its cache for five minutes. After that, resuming
+# costs more than starting again from the state of the job, and only the state is sure to be right.
+RESUMES_WITHIN = dt.timedelta(minutes=5)
+
+logger = structlog.get_logger()
+
+
+async def load_steps(conn: AsyncConnection, job_id: UUID) -> Sequence[Step]:
+    """In filing order."""
+    rows = await conn.execute(
+        text(
+            """
+            SELECT document_id, state, attempts, problem, change_set_id, changes
+            FROM desk.job_steps
+            WHERE job_id = :job_id ORDER BY document_order, document_id
+            """
+        ),
+        {"job_id": job_id},
+    )
+    return [Step.model_validate(dict(row)) for row in rows.mappings()]
+
+
+async def leave_step(conn: AsyncConnection, job_id: UUID, *, uses_up_try: bool = True) -> None:
+    """The run is over. A filing that it was in the middle of is still to be done."""
+    await conn.execute(
+        text(
+            """
+            UPDATE desk.job_steps
+            SET state = 'pending', attempts = attempts - :given_back
+            WHERE job_id = :job_id AND state = 'running'
+            """
+        ),
+        {"job_id": job_id, "given_back": int(not uses_up_try)},
+    )
+
+
+async def give_new_tries(conn: AsyncConnection, job_id: UUID) -> None:
+    """A person has looked at a failed job and resumed it."""
+    await conn.execute(
+        text(
+            """
+            UPDATE desk.job_steps SET attempts = 0, problem = NULL
+            WHERE job_id = :job_id AND state <> 'done'
+            """
+        ),
+        {"job_id": job_id},
+    )
+
+
+class PostgresJobRecord:
+    """A JobRecord for one claim of a job. Once somebody else has the job, all of it raises
+    LeaseLost, but for writing down what a model has used."""
+
+    def __init__(self, engine: AsyncEngine, job: Job, limits: SpendLimits) -> None:
+        self._engine = engine
+        self._job = job
+        self._limits = limits
+        # The cast is for the type checker, which wants the Protocol's optional methods too.
+        self.transcripts = cast(
+            SessionStore, PostgresSessionStore(engine, job.job_id, job.lease_epoch)
+        )
+
+    async def plan(self, filings: Sequence[Filing]) -> None:
+        async def plan(conn: AsyncConnection) -> None:
+            await self._lock(conn)
+            for filing in filings:
+                await conn.execute(
+                    text(
+                        """
+                        INSERT INTO desk.job_steps (job_id, document_id, document_order)
+                        VALUES (:job_id, :document_id, :document_order)
+                        ON CONFLICT (job_id, document_id)
+                          DO UPDATE SET document_order = excluded.document_order
+                        """
+                    ),
+                    {
+                        "job_id": self._job.job_id,
+                        "document_id": filing.document_id,
+                        "document_order": filing.document_order,
+                    },
+                )
+
+        await write(self._engine, plan)
+
+    async def steps(self) -> Sequence[Step]:
+        return await write(self._engine, lambda conn: load_steps(conn, self._job.job_id))
+
+    async def usd_left(self, document_id: str) -> Decimal | None:
+        return await write(
+            self._engine, lambda conn: self._limits.check(conn, self._job.job_id, document_id)
+        )
+
+    async def begin(self, document_id: str, attempt: int) -> Session:
+        fresh = uuid4()
+
+        async def begin(conn: AsyncConnection) -> Session:
+            job = await self._lock(conn)
+            is_new = await conn.scalar(
+                text(
+                    """
+                    UPDATE desk.job_steps
+                    SET state = 'running', attempts = :attempt,
+                        started_at = coalesce(started_at, now())
+                    WHERE job_id = :job_id AND document_id = :document_id
+                      AND (state <> 'running' OR attempts <> :attempt)
+                    RETURNING true
+                    """
+                ),
+                {"job_id": job.job_id, "document_id": document_id, "attempt": attempt},
+            )
+            session = await self._choose_session(conn, job, fresh)
+            if is_new:
+                await add_event(
+                    conn,
+                    job.job_id,
+                    "filing_started",
+                    document_id=document_id,
+                    attempt=attempt,
+                    resumes_conversation=session.is_resumed,
+                )
+            return session
+
+        return await write(self._engine, begin)
+
+    async def _choose_session(self, conn: AsyncConnection, job: Job, fresh: UUID) -> Session:
+        if job.session_id == fresh:  # chosen before, and only the answer got lost
+            return Session(fresh, is_resumed=False)
+        if job.session_id is not None and await self._is_warm(conn):
+            if await has_messages(conn, job.job_id, job.session_id):
+                return Session(job.session_id, is_resumed=True)
+            await add_event(conn, job.job_id, "conversation_lost")
+            logger.warning("conversation_lost", job_id=str(job.job_id))
+        await self._set_session(conn, fresh)
+        return Session(fresh, is_resumed=False)
+
+    async def _is_warm(self, conn: AsyncConnection) -> bool:
+        last = await conn.scalar(
+            text("SELECT max(started_at) FROM desk.model_usage WHERE job_id = :job_id"),
+            {"job_id": self._job.job_id},
+        )
+        return last is not None and self._limits.clock.now() - last < RESUMES_WITHIN
+
+    async def _set_session(self, conn: AsyncConnection, session_id: UUID | None) -> None:
+        await conn.execute(
+            text("UPDATE desk.jobs SET session_id = :session_id WHERE job_id = :job_id"),
+            {"session_id": session_id, "job_id": self._job.job_id},
+        )
+
+    async def forget_session(self) -> None:
+        async def forget(conn: AsyncConnection) -> None:
+            await self._lock(conn)
+            await self._set_session(conn, None)
+
+        await write(self._engine, forget)
+
+    async def note_problem(self, document_id: str, problem: str) -> None:
+        async def note(conn: AsyncConnection) -> None:
+            await self._lock(conn)
+            await conn.execute(
+                text(
+                    """
+                    UPDATE desk.job_steps SET state = 'pending', problem = :problem
+                    WHERE job_id = :job_id AND document_id = :document_id
+                    """
+                ),
+                {
+                    "job_id": self._job.job_id,
+                    "document_id": document_id,
+                    "problem": storable(problem),
+                },
+            )
+
+        await write(self._engine, note)
+
+    async def finish(self, change_set: ChangeSet) -> None:
+        async def finish(conn: AsyncConnection) -> None:
+            await self._lock(conn)
+            is_new = await conn.scalar(
+                text(
+                    """
+                    UPDATE desk.job_steps
+                    SET state = 'done', problem = NULL, finished_at = now(),
+                        change_set_id = :change_set_id, changes = :changes
+                    WHERE job_id = :job_id AND document_id = :document_id
+                      AND (state <> 'done' OR change_set_id IS DISTINCT FROM :change_set_id)
+                    RETURNING true
+                    """
+                ),
+                {
+                    "job_id": self._job.job_id,
+                    "document_id": change_set.document_id,
+                    "change_set_id": change_set.change_set_id,
+                    "changes": len(change_set.lines),
+                },
+            )
+            if is_new:
+                await add_event(
+                    conn,
+                    self._job.job_id,
+                    "filing_submitted",
+                    document_id=change_set.document_id,
+                    change_set_id=str(change_set.change_set_id),
+                    changes=len(change_set.lines),
+                )
+
+        await write(self._engine, finish)
+
+    async def drop(self, document_id: str) -> None:
+        async def drop(conn: AsyncConnection) -> None:
+            await self._lock(conn)
+            await conn.execute(
+                text(
+                    """
+                    DELETE FROM desk.job_steps
+                    WHERE job_id = :job_id AND document_id = :document_id AND state <> 'done'
+                    """
+                ),
+                {"job_id": self._job.job_id, "document_id": document_id},
+            )
+
+        await write(self._engine, drop)
+
+    async def model_used(self, use: ModelUse) -> None:
+        job_id, attempt = self._job.job_id, self._job.attempts + 1
+        # Written down first, and also for a job that somebody else has by now: it has been used.
+        await write(
+            self._engine,
+            lambda conn: record_use(conn, job_id, attempt, self._limits.model_source, use),
+        )
+        await write(self._engine, lambda conn: self._limits.check(conn, job_id, use.document_id))
+
+    async def _lock(self, conn: AsyncConnection) -> Job:
+        return await lock_job(conn, self._job.job_id, epoch=self._job.lease_epoch)
+
+
+class MemoryJobRecord:
+    """A JobRecord that is gone with the program. For ``desk demo run``, which has no job in the
+    database: repeating it is safe, because the loan book knows what was submitted."""
+
+    def __init__(self) -> None:
+        self.transcripts: SessionStore = InMemorySessionStore()
+        self._steps: dict[str, Step] = {}
+        self._session: UUID | None = None
+
+    async def plan(self, filings: Sequence[Filing]) -> None:
+        ordered = {f.document_id: Step(document_id=f.document_id, state="pending") for f in filings}
+        self._steps = ordered | self._steps
+
+    async def steps(self) -> Sequence[Step]:
+        return list(self._steps.values())
+
+    async def usd_left(self, document_id: str) -> Decimal | None:
+        return None
+
+    async def begin(self, document_id: str, attempt: int) -> Session:
+        self._change(document_id, state="running", attempts=attempt)
+        is_resumed = self._session is not None
+        self._session = self._session or uuid4()
+        return Session(self._session, is_resumed)
+
+    async def forget_session(self) -> None:
+        self._session = None
+
+    async def note_problem(self, document_id: str, problem: str) -> None:
+        self._change(document_id, state="pending", problem=problem)
+
+    async def finish(self, change_set: ChangeSet) -> None:
+        self._change(
+            change_set.document_id,
+            state="done",
+            problem=None,
+            change_set_id=change_set.change_set_id,
+            changes=len(change_set.lines),
+        )
+
+    async def drop(self, document_id: str) -> None:
+        self._steps.pop(document_id, None)
+
+    async def model_used(self, use: ModelUse) -> None: ...
+
+    def _change(self, document_id: str, **changes: object) -> None:
+        self._steps[document_id] = self._steps[document_id].model_copy(update=changes)

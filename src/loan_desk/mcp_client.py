@@ -26,7 +26,13 @@ from loan_desk.loanbook.models import (
     SetStatus,
 )
 from loan_desk.mcp_servers.filing_text import as_written, in_every_text
-from loan_desk.mcp_servers.identity import JOB_HEADER, LOAN_HEADER, USER_HEADER, encoded_name
+from loan_desk.mcp_servers.identity import (
+    EPOCH_HEADER,
+    JOB_HEADER,
+    LOAN_HEADER,
+    USER_HEADER,
+    encoded_name,
+)
 from loan_desk.ports import Filing
 
 
@@ -39,12 +45,13 @@ class ServerUnreachable(ToolCallFailed):
 
 
 def identity_headers(
-    actor: Actor, job_id: UUID | None = None, loan_id: str | None = None
+    actor: Actor, job_id: UUID | None = None, loan_id: str | None = None, epoch: int = 0
 ) -> dict[str, str]:
     headers = {
         USER_HEADER: encoded_name(actor.name),
         JOB_HEADER: None if job_id is None else str(job_id),
         LOAN_HEADER: loan_id,
+        EPOCH_HEADER: str(epoch) if epoch else None,
     }
     return {name: value for name, value in headers.items() if value is not None}
 
@@ -60,10 +67,16 @@ async def connect(url: str, headers: dict[str, str]) -> AsyncGenerator[Client]:
 
 
 async def _call(
-    url: str, actor: Actor, tool: str, *, job_id: UUID | None = None, **arguments: object
+    url: str,
+    actor: Actor,
+    tool: str,
+    *,
+    job_id: UUID | None = None,
+    epoch: int = 0,
+    **arguments: object,
 ) -> Any:
     try:
-        async with connect(url, identity_headers(actor, job_id)) as client:
+        async with connect(url, identity_headers(actor, job_id, epoch=epoch)) as client:
             result = await client.call_tool(tool, arguments)
     except* httpx2.TransportError as errors:
         raise ServerUnreachable(f"The server at {url} doesn't answer.") from errors
@@ -116,8 +129,14 @@ class _McpChangeSets:
 class McpJobBook(_McpChangeSets):
     """A JobBook over the loan book server, for the person who started the job."""
 
+    async def start_run(self, actor: Actor, job_id: UUID, loan_id: str, epoch: int) -> None:
+        self._check_is_caller(actor)
+        await _call(
+            self._url, self._caller, "start_run", job_id=job_id, epoch=epoch, loan_id=loan_id
+        )
+
     async def withdraw_change_set(
-        self, actor: Actor, job_id: UUID, loan_id: str, document_id: str
+        self, actor: Actor, job_id: UUID, loan_id: str, document_id: str, *, epoch: int = 0
     ) -> ChangeSet:
         self._check_is_caller(actor)
         answer = await _call(
@@ -125,6 +144,7 @@ class McpJobBook(_McpChangeSets):
             self._caller,
             "withdraw_change_set",
             job_id=job_id,
+            epoch=epoch,
             loan_id=loan_id,
             document_id=document_id,
         )

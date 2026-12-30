@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
 
-from claude_agent_sdk import ClaudeAgentOptions, ClaudeSDKClient, Message
+from claude_agent_sdk import ClaudeAgentOptions, ClaudeSDKClient, InMemorySessionStore, Message
 from mcp.server.mcpserver import Context, MCPServer
 
 from loan_desk.agent.launcher import write_launcher
@@ -17,7 +17,8 @@ from loan_desk.agent.prompts import SYSTEM_PROMPT
 from loan_desk.agent.scripted_api import Block, Request
 from loan_desk.loanbook.models import Actor
 from loan_desk.mcp_servers.serving import listen
-from tests.support import ALICE, LOAN
+from loan_desk.ports import JobRun, Session
+from tests.support import ALICE, LOAN, AnythingGoes
 
 FAKE_KEY = "sk-ant-FAKEFAKEFAKE-scripted-model"
 READ = "mcp__filings__read_section"
@@ -55,6 +56,7 @@ def options_for(
     actor: Actor = ALICE,
     loan_id: str = LOAN,
     job_id: UUID | None = None,
+    epoch: int = 0,
     system_prompt: str = SYSTEM_PROMPT,
     env: dict[str, str] | None = None,
     **changes: Any,
@@ -67,13 +69,16 @@ def options_for(
     options = agent_options(
         ModelConnection(base_url=api_url, api_key=FAKE_KEY),
         servers,
-        actor,
-        job_id or uuid4(),
-        loan_id,
+        JobRun(actor, job_id or uuid4(), loan_id, epoch),
+        AnythingGoes(),
+        session=Session(uuid4(), is_resumed=False),
+        transcripts=InMemorySessionStore(),
         working_folder=working_folder,
         config_folder=config_folder,
         system_prompt=system_prompt,
     )
+    if "resume" in changes:
+        changes["session_id"] = None
     env = {**options.env, **(env or {})}
     return replace(options, env=env, cli_path=write_launcher(config_folder, env), **changes)
 

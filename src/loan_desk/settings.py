@@ -9,11 +9,15 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Annotated, Literal
 
-from pydantic import Field, SecretStr, StringConstraints, field_validator
+from pydantic import Field, SecretStr, StringConstraints, ValidationInfo, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 ModelSource = Literal["scripted", "local", "claude"]
+FaultPoint = Literal["before_proposal", "after_proposal", "before_checkpoint", "between_filings"]
 Usd = Annotated[Decimal, Field(gt=0, max_digits=8, decimal_places=2)]
+
+LOOKS_FOR_LOST_JOBS_EVERY_SECONDS = 30  # at most, see seconds_between_looks
+_MUST_BE_BACK_WITHIN_SECONDS = 240
 
 
 class Settings(BaseSettings):
@@ -77,6 +81,29 @@ class Settings(BaseSettings):
         description="The day of the month, in UTC. In a shorter month it is the last day.",
     )
 
+    # A worker that is killed can't say so. It is taken for dead once it has been silent for long
+    # enough, and then another worker takes its job.
+    worker_heartbeat_seconds: int = Field(
+        default=10, ge=1, description="How often a worker shows that it is alive."
+    )
+    worker_stalled_after_seconds: int = Field(
+        default=60, description="After how much silence another worker takes over its job."
+    )
+    step_max_attempts: int = Field(
+        default=5, ge=1, description="Tries at one filing before the job fails."
+    )
+
+    # For the tests that kill a worker. A fault holds it at one point, so the kill hits there.
+    allows_fault_injection: bool = Field(
+        default=False, description="Lets a fault fire. Without it, the settings refuse one."
+    )
+    fault_point: FaultPoint | None = Field(
+        default=None, description="Where a job's first run is held, for a test to kill it there."
+    )
+    fault_document_id: str | None = Field(
+        default=None, description="At which filing. By default the first one that gets there."
+    )
+
     db_host: str = "127.0.0.1"
     db_port: int = Field(default=5433, description="Not 5432, which is often taken already.")
     db_name: str = "desk"
@@ -108,3 +135,37 @@ class Settings(BaseSettings):
         if value != "scripted":
             raise ValueError(f"'{value}' is not available yet; use 'scripted'")
         return value
+
+    @field_validator("fault_point", "fault_document_id", mode="before")
+    @classmethod
+    def _empty_is_none(cls, value: object) -> object:
+        """Compose passes a variable that isn't set as an empty text."""
+        return None if value == "" else value
+
+    @field_validator("fault_point")
+    @classmethod
+    def _only_where_faults_are_allowed(
+        cls, value: FaultPoint | None, info: ValidationInfo
+    ) -> FaultPoint | None:
+        if value and not info.data.get("allows_fault_injection"):
+            raise ValueError("only works with DESK_ALLOWS_FAULT_INJECTION=true, in a test")
+        return value
+
+    @field_validator("worker_stalled_after_seconds")
+    @classmethod
+    def _notices_a_dead_worker_in_time(cls, value: int, info: ValidationInfo) -> int:
+        """Not so soon that a busy worker looks dead, and not so late that the model's five-minute
+        prompt cache is gone when the next worker resumes the conversation."""
+        heartbeat = info.data.get("worker_heartbeat_seconds", 1)
+        latest = _MUST_BE_BACK_WITHIN_SECONDS - LOOKS_FOR_LOST_JOBS_EVERY_SECONDS
+        if not 2 * heartbeat <= value < latest:
+            raise ValueError(
+                f"has to be at least twice DESK_WORKER_HEARTBEAT_SECONDS ({heartbeat}), "
+                f"and less than {latest}"
+            )
+        return value
+
+    @property
+    def seconds_between_looks(self) -> float:
+        """How often a worker looks for jobs that a dead one has left."""
+        return min(LOOKS_FOR_LOST_JOBS_EVERY_SECONDS, self.worker_stalled_after_seconds / 2)

@@ -16,6 +16,16 @@ DANA = Actor(subject="typed:dana", name="Dana", client_id="test-pages")
 BOB = Actor(subject="typed:bob", name="Bob", client_id="test-pages")
 
 
+class AnythingGoes:
+    """A Checkpoint for tests that have no job."""
+
+    async def job_state(self) -> str:
+        return "Where the job stands: this is a test."
+
+    async def finish_filing(self, document_id: str) -> str:
+        return f"{document_id} is done."
+
+
 class FixedClock:
     def __init__(self, moment: dt.datetime) -> None:
         self.moment = moment

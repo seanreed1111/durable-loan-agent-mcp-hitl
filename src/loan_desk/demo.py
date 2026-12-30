@@ -11,6 +11,7 @@ from collections.abc import Callable
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 from loan_desk.clock import show_time
+from loan_desk.jobs.filing_loop import FilingLoop
 from loan_desk.loanbook.models import (
     Actor,
     ChangeLine,
@@ -22,7 +23,7 @@ from loan_desk.loanbook.models import (
     LoanTerm,
     Refused,
 )
-from loan_desk.ports import AgentRunner, ApprovalBook, LoanBook
+from loan_desk.ports import ApprovalBook, JobRun, LoanBook
 
 Ask = Callable[[str], str]
 Say = Callable[[str], None]
@@ -77,14 +78,14 @@ STATES = {
 }
 
 
-async def run_agent(agent: AgentRunner, analyst: Actor, loan_id: str, say: Say) -> None:
-    report = await agent.run(analyst, demo_job_id(loan_id), loan_id)
-    say(f"The scripted agent went through {_count(len(report.change_sets), 'filing')}:")
-    for change_set in report.change_sets:
+async def run_agent(loop: FilingLoop, analyst: Actor, loan_id: str, say: Say) -> None:
+    change_sets = await loop.run(JobRun(analyst, demo_job_id(loan_id), loan_id))
+    say(f"The scripted agent went through {_count(len(change_sets), 'filing')}:")
+    for change_set in change_sets:
         changes = _count(len(change_set.lines), "proposed change")
         state = STATES.get(change_set.status, change_set.status)
         say(f"  {printable(change_set.document_id):<18}{changes}, {state}")
-    if any(change_set.status == "pending" for change_set in report.change_sets):
+    if any(change_set.status == "pending" for change_set in change_sets):
         say("Nothing is written until a person approves it: desk demo review --as NAME")
 
 

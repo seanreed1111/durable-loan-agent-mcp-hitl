@@ -36,6 +36,7 @@ RefusalCode = Literal[
     "quote_is_deleted",
     "quote_not_found",
     "self_approval",
+    "superseded",
     "unknown_facility",
     "wrong_facility",
     "wrong_kind",
