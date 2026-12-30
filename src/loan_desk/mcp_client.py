@@ -26,7 +26,7 @@ from loan_desk.loanbook.models import (
     SetStatus,
 )
 from loan_desk.mcp_servers.filing_text import as_written, in_every_text
-from loan_desk.mcp_servers.identity import JOB_HEADER, USER_HEADER, encoded_name
+from loan_desk.mcp_servers.identity import JOB_HEADER, LOAN_HEADER, USER_HEADER, encoded_name
 from loan_desk.ports import Filing
 
 
@@ -34,9 +34,19 @@ class ToolCallFailed(Exception):
     """A server couldn't do what it was asked, for a reason that isn't one of its rules."""
 
 
-def identity_headers(actor: Actor, job_id: UUID | None = None) -> dict[str, str]:
-    headers = {USER_HEADER: encoded_name(actor.name)}
-    return headers if job_id is None else {**headers, JOB_HEADER: str(job_id)}
+class ServerUnreachable(ToolCallFailed):
+    """The server didn't answer at all. It may do so later."""
+
+
+def identity_headers(
+    actor: Actor, job_id: UUID | None = None, loan_id: str | None = None
+) -> dict[str, str]:
+    headers = {
+        USER_HEADER: encoded_name(actor.name),
+        JOB_HEADER: None if job_id is None else str(job_id),
+        LOAN_HEADER: loan_id,
+    }
+    return {name: value for name, value in headers.items() if value is not None}
 
 
 @asynccontextmanager
@@ -49,9 +59,14 @@ async def connect(url: str, headers: dict[str, str]) -> AsyncGenerator[Client]:
         yield client
 
 
-async def _call(url: str, actor: Actor, tool: str, **arguments: object) -> Any:
-    async with connect(url, identity_headers(actor)) as client:
-        result = await client.call_tool(tool, arguments)
+async def _call(
+    url: str, actor: Actor, tool: str, *, job_id: UUID | None = None, **arguments: object
+) -> Any:
+    try:
+        async with connect(url, identity_headers(actor, job_id)) as client:
+            result = await client.call_tool(tool, arguments)
+    except* httpx2.TransportError as errors:
+        raise ServerUnreachable(f"The server at {url} doesn't answer.") from errors
     # Out here, because the connection wraps whatever is raised inside it in an ExceptionGroup.
     return _answer(tool, result)
 
@@ -78,8 +93,8 @@ class McpFilings:
         return TypeAdapter(list[Filing]).validate_python(answer["result"])
 
 
-class McpApprovalBook:
-    """An ApprovalBook over the loan book server, for one person."""
+class _McpChangeSets:
+    """Reads proposals from the loan book server, for one person."""
 
     def __init__(self, url: str, caller: Actor) -> None:
         self._url = url
@@ -93,9 +108,34 @@ class McpApprovalBook:
         )
         return TypeAdapter(list[ChangeSet]).validate_python(answer["result"])
 
-    async def decide_change_set(self, actor: Actor, decision: Decision) -> DecisionResult:
+    def _check_is_caller(self, actor: Actor) -> None:
         if actor.subject != self._caller.subject:
             raise ValueError("This connection belongs to somebody else.")
+
+
+class McpJobBook(_McpChangeSets):
+    """A JobBook over the loan book server, for the person who started the job."""
+
+    async def withdraw_change_set(
+        self, actor: Actor, job_id: UUID, loan_id: str, document_id: str
+    ) -> ChangeSet:
+        self._check_is_caller(actor)
+        answer = await _call(
+            self._url,
+            self._caller,
+            "withdraw_change_set",
+            job_id=job_id,
+            loan_id=loan_id,
+            document_id=document_id,
+        )
+        return ChangeSet.model_validate(answer)
+
+
+class McpApprovalBook(_McpChangeSets):
+    """An ApprovalBook over the loan book server, for one person."""
+
+    async def decide_change_set(self, actor: Actor, decision: Decision) -> DecisionResult:
+        self._check_is_caller(actor)
         answer = await _call(
             self._url,
             self._caller,

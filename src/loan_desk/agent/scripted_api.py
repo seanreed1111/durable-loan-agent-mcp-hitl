@@ -8,16 +8,19 @@ blocks, or to an HTTP error.
 Copied from github.com/seanreed1111/claude-agent-sdk-walkthrough at
 204f974671c9bee318a2870b378cc8cc99e499eb, posts/07-record-and-replay/tests/scripted_api.py.
 Changed: the input tokens follow the size of the request, because the CLI goes by them when it
-decides to compact, an error can say what went wrong, and thinking blocks are left out.
+decides to compact, an error can say what went wrong and isn't tried again, ids differ between two
+of these, as those of two real replies do, and thinking blocks are left out.
 """
 
 import contextlib
 import json
 import threading
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import MappingProxyType
 from typing import Any, Self
+from uuid import uuid4
 
 Block = dict[str, Any]
 Request = dict[str, Any]
@@ -42,7 +45,7 @@ def call(name: str, **tool_input: Any) -> Block:
     return {"type": "tool_use", "name": name, "input": tool_input}
 
 
-def _events(turn: list[Block], number: int, request: Request) -> Iterable[dict[str, Any]]:
+def _events(turn: list[Block], number: str, request: Request) -> Iterable[dict[str, Any]]:
     """One streamed Messages API reply holding the scripted blocks."""
     message: dict[str, Any] = {
         "id": f"msg_{number}",
@@ -83,6 +86,7 @@ class ScriptedApi:
         self.requests: list[Request] = []
         self.headers: list[dict[str, str]] = []  # by lower-case name, one for each request
         self._lock = threading.Lock()
+        self._id = uuid4().hex[:8]
         api = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -99,12 +103,15 @@ class ScriptedApi:
                 with api._lock:
                     api.requests.append(body)
                     api.headers.append({k.lower(): v for k, v in self.headers.items()})
-                    number = len(api.requests)
+                    number = f"{api._id}_{len(api.requests)}"
                 turn = model(body)
                 if isinstance(turn, ApiError):
                     error = {"type": turn.kind, "message": turn.message}
                     payload = json.dumps({"type": "error", "error": error}).encode()
-                    self._send(turn.status, "application/json", payload)
+                    # Or the CLI would try some of them again for minutes.
+                    self._send(
+                        turn.status, "application/json", payload, {"x-should-retry": "false"}
+                    )
                     return
                 payload = "".join(
                     f"event: {event['type']}\ndata: {json.dumps(event)}\n\n"
@@ -112,8 +119,16 @@ class ScriptedApi:
                 ).encode()
                 self._send(200, "text/event-stream", payload)
 
-            def _send(self, status: int, content_type: str, payload: bytes) -> None:
+            def _send(
+                self,
+                status: int,
+                content_type: str,
+                payload: bytes,
+                headers: Mapping[str, str] = MappingProxyType({}),
+            ) -> None:
                 self.send_response(status)
+                for name, value in headers.items():
+                    self.send_header(name, value)
                 self.send_header("content-type", content_type)
                 self.send_header("content-length", str(len(payload)))
                 with contextlib.suppress(ConnectionError):  # the CLI was stopped in the meantime

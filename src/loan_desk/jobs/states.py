@@ -1,0 +1,165 @@
+"""The states of a job, and the one function that moves a job from one to another.
+
+``change_state`` locks the job's row, checks the move against ``MOVES`` and writes the event that
+goes with it, all in the caller's transaction. Two programs can't both make a move that only one
+may make: the second one sees the state that the first one left.
+"""
+
+import datetime as dt
+from collections.abc import Collection
+from typing import Any, Literal
+from uuid import UUID
+
+from pydantic import BaseModel, ConfigDict
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncConnection
+
+from loan_desk.jobs.events import add_event
+from loan_desk.loanbook.models import Actor
+
+JobState = Literal["queued", "running", "waiting_for_person", "succeeded", "failed", "cancelled"]
+WaitingFor = Literal["approval", "question", "sign_in", "spend_limit"]
+
+ACTIVE: tuple[JobState, ...] = ("queued", "running", "waiting_for_person")
+MOVES: frozenset[tuple[JobState, JobState]] = frozenset(
+    {
+        ("queued", "running"),  # a worker claims it
+        ("queued", "cancelled"),
+        ("running", "queued"),  # its worker is stopping
+        ("running", "waiting_for_person"),
+        ("running", "succeeded"),
+        ("running", "failed"),
+        ("running", "cancelled"),
+        ("waiting_for_person", "queued"),  # there may be something to do again
+        ("waiting_for_person", "succeeded"),
+        ("waiting_for_person", "cancelled"),
+        ("failed", "queued"),  # resumed
+        ("failed", "cancelled"),
+    }
+)
+
+
+class NoSuchJob(Exception):
+    """There is no job with this id."""
+
+
+class MoveRefused(Exception):
+    """The job is in a state from which it can't make this move."""
+
+    def __init__(self, was: JobState, to: JobState) -> None:
+        super().__init__(f"A job that is {was} can't become {to}.")
+        self.was: JobState = was
+
+
+class LeaseLost(Exception):
+    """The job was cancelled or claimed again, so this worker has no more say in it."""
+
+
+class Job(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    job_id: UUID
+    loan_id: str
+    started_by: str
+    started_by_name: str
+    state: JobState
+    waiting_for: tuple[WaitingFor, ...]
+    problem: str | None
+    attempts: int
+    lease_epoch: int
+    created_at: dt.datetime
+    updated_at: dt.datetime
+
+
+async def find_job(conn: AsyncConnection, job_id: UUID) -> Job:
+    return await _load(conn, job_id, "")
+
+
+async def lock_job(conn: AsyncConnection, job_id: UUID, *, epoch: int | None = None) -> Job:
+    """The job, which nobody else can change until this transaction ends.
+
+    A worker gives the epoch of its claim. If the job has moved on since, it raises LeaseLost.
+    """
+    job = await _load(conn, job_id, "FOR UPDATE")
+    if epoch is not None and (job.state != "running" or job.lease_epoch != epoch):
+        raise LeaseLost(f"The job is {job.state} now.")
+    return job
+
+
+async def _load(conn: AsyncConnection, job_id: UUID, locking: Literal["", "FOR UPDATE"]) -> Job:
+    rows = await conn.execute(
+        text(f"SELECT * FROM desk.jobs WHERE job_id = :job_id {locking}"), {"job_id": job_id}
+    )
+    row = rows.mappings().one_or_none()
+    if row is None:
+        raise NoSuchJob(f"There is no job {job_id}.")
+    return Job.model_validate(dict(row))
+
+
+async def change_state(
+    conn: AsyncConnection,
+    job_id: UUID,
+    to: JobState,
+    *,
+    epoch: int | None = None,
+    waiting_for: Collection[WaitingFor] = (),
+    problem: str | None = None,
+    **details: Any,
+) -> Job:
+    """Make one move, with its event. ``details`` go into the event."""
+    job = await lock_job(conn, job_id, epoch=epoch)
+    if (job.state, to) not in MOVES:
+        raise MoveRefused(job.state, to)
+    # A run that a limit or a stopping worker cut short may still succeed, so it uses up no attempt.
+    ended = job.state == "running" and to != "cancelled"
+    is_cut_short = to == "queued" or "spend_limit" in waiting_for
+    await conn.execute(
+        text(
+            """
+            UPDATE desk.jobs
+            SET state = :to, waiting_for = :waiting_for, problem = :problem,
+                attempts = attempts + :attempts, lease_epoch = lease_epoch + :epochs,
+                updated_at = now()
+            WHERE job_id = :job_id
+            """
+        ),
+        {
+            "job_id": job_id,
+            "to": to,
+            "waiting_for": sorted(waiting_for),
+            "problem": problem,
+            "attempts": int(ended and not is_cut_short),
+            # From then on, a worker that still holds an older number is refused.
+            "epochs": int(to in ("running", "cancelled")),
+        },
+    )
+    if waiting_for:
+        details["waiting_for"] = sorted(waiting_for)
+    if problem is not None:
+        details["problem"] = problem
+    await add_event(conn, job_id, to, **details)
+    return await find_job(conn, job_id)
+
+
+async def create_job(
+    conn: AsyncConnection, person: Actor, loan_id: str, idempotency_key: str
+) -> Job:
+    """A new job, which starts out as queued. The caller puts it in the queue."""
+    job_id = await conn.scalar(
+        text(
+            """
+            INSERT INTO desk.jobs
+              (job_id, loan_id, started_by, started_by_name, idempotency_key, state)
+            VALUES (uuidv7(), :loan_id, :subject, :name, :idempotency_key, 'queued')
+            RETURNING job_id
+            """
+        ),
+        {
+            "loan_id": loan_id,
+            "subject": person.subject,
+            "name": person.name,
+            "idempotency_key": idempotency_key,
+        },
+    )
+    await add_event(conn, job_id, "queued", started_by=person.name)
+    return await find_job(conn, job_id)

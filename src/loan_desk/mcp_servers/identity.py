@@ -17,10 +17,11 @@ from starlette.datastructures import Headers
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from loan_desk.loanbook.models import Actor
+from loan_desk.loanbook.models import Actor, Refused
 
 USER_HEADER = "X-Desk-Dev-User"
 JOB_HEADER = "X-Desk-Job"
+LOAN_HEADER = "X-Desk-Loan"
 CLIENT_ID = "dev-header"  # how the audit log shows that a name was only claimed
 
 
@@ -65,9 +66,16 @@ def caller(ctx: Context[Any, Any]) -> Actor:
     return found
 
 
-def job_id(ctx: Context[Any, Any]) -> UUID:
-    """The job this call belongs to. The program sets it, not the model."""
+def job_on(ctx: Context[Any, Any], loan_id: str) -> UUID:
+    """The job this call belongs to. The program sets it, not the model.
+
+    The program also says which loan the job is for. Then the job can't touch another one, whatever
+    the model has read.
+    """
+    headers = ctx.headers or {}
+    if headers.get(LOAN_HEADER, loan_id) != loan_id:
+        raise Refused("wrong_loan", f"This job isn't for {loan_id}. Use the loan in the task.")
     try:
-        return UUID((ctx.headers or {}).get(JOB_HEADER, ""))
+        return UUID(headers.get(JOB_HEADER, ""))
     except ValueError:
         raise ToolError(f"This call belongs to no job: {JOB_HEADER} has to be a UUID.") from None

@@ -13,5 +13,6 @@ RUN useradd --create-home --uid 10001 app
 COPY --from=build /app/.venv /app/.venv
 ENV PATH="/app/.venv/bin:$PATH" PYTHONUNBUFFERED=1
 WORKDIR /app
+COPY loans ./loans
 USER app
 CMD ["desk", "--help"]

@@ -5,10 +5,12 @@ Every implementation of one passes the same contract tests, in ``tests/contracts
 
 import datetime as dt
 from collections.abc import Sequence
+from decimal import Decimal
 from typing import Protocol
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict
+from sqlalchemy.ext.asyncio import AsyncConnection
 
 from loan_desk.filings.redlines import Run, current_text
 from loan_desk.loanbook.models import (
@@ -143,6 +145,18 @@ class ApprovalBook(Protocol):
         ...
 
 
+class JobBook(Protocol):
+    """What the worker itself does in the loan book: see what a job proposed, and take it back."""
+
+    async def get_change_sets(
+        self, loan_id: str, *, status: SetStatus | None = None
+    ) -> Sequence[ChangeSet]: ...
+
+    async def withdraw_change_set(
+        self, actor: Actor, job_id: UUID, loan_id: str, document_id: str
+    ) -> ChangeSet: ...
+
+
 class LoanBook(ProposalBook, ApprovalBook, Protocol):
     async def list_loans(self) -> Sequence[Loan]: ...
 
@@ -161,13 +175,64 @@ class LoanBook(ProposalBook, ApprovalBook, Protocol):
         ...
 
 
+class ModelUse(BaseModel):
+    """What the model used for one reply, and what that costs at API prices."""
+
+    model_config = ConfigDict(frozen=True)
+
+    message_id: str | None  # None for what no reply shows, such as a rounding of the total
+    document_id: str
+    model: str  # the one that answered
+    started_at: dt.datetime
+    seconds: float
+    input_tokens: int
+    output_tokens: int
+    cache_write_tokens: int
+    cache_read_tokens: int
+    usd: Decimal
+
+
 class AgentReport(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     change_sets: tuple[ChangeSet, ...]
 
 
+class RunLog(Protocol):
+    """Hears what happens in a run while it happens. If it raises, the run stops there."""
+
+    async def filing_started(self, document_id: str) -> None: ...
+
+    async def filing_submitted(self, change_set: ChangeSet) -> None: ...
+
+    async def model_used(self, use: ModelUse) -> None: ...
+
+
 class AgentRunner(Protocol):
-    async def run(self, actor: Actor, job_id: UUID, loan_id: str) -> AgentReport:
-        """Read every filing of the loan and submit one change set for each. Safe to repeat."""
+    async def run(
+        self,
+        actor: Actor,
+        job_id: UUID,
+        loan_id: str,
+        *,
+        log: RunLog | None = None,
+        max_usd: Decimal | None = None,
+    ) -> AgentReport:
+        """Read every filing of the loan and submit one change set for each. Safe to repeat.
+
+        ``max_usd`` stops the run once the model has cost that much.
+        """
+        ...
+
+
+class JobQueue(Protocol):
+    """Work for the worker. An entry is written with the caller's own transaction, so it is there
+    exactly when the change that it belongs to is."""
+
+    async def put_run(self, conn: AsyncConnection, job_id: UUID) -> None:
+        """Have a worker run the job."""
+        ...
+
+    async def put_withdrawal(self, conn: AsyncConnection, job_id: UUID) -> None:
+        """Have a worker take back what a cancelled job proposed."""
         ...

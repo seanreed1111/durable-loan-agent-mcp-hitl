@@ -1,8 +1,9 @@
 """Database connections and migrations.
 
 One Postgres, one role per job it has to do. ``desk_owner`` creates the tables and seeds loans.
-``loanbook_app`` and ``filings_app`` are the roles of the two MCP servers. The roles, and what each
-may touch, are in ``migrations/versions/0001_loan_book.py``.
+``loanbook_app`` and ``filings_app`` are the roles of the two MCP servers, ``desk_api`` and
+``desk_worker`` those of the job service. The roles are made in ``0001_loan_book.py``, under
+``migrations/versions``, and what each may touch is in the migration that adds the table.
 
 The migration helpers are adapted from github.com/seanreed1111/idempotent-ingestion-pipeline
 (MIT) at 69ec9a11e498be956173ec09cabaff0d572ff758, src/ingest/db.py.
@@ -25,9 +26,16 @@ from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from loan_desk.settings import Settings
 
 MIGRATIONS_DIR = Path(__file__).parent / "migrations"
-ServiceRole = Literal["loanbook_app", "filings_app"]
+ServiceRole = Literal["loanbook_app", "filings_app", "desk_api", "desk_worker"]
 Role = Literal["desk_owner", ServiceRole]
-SERVICE_ROLES: tuple[ServiceRole, ...] = ("loanbook_app", "filings_app")
+SERVICE_ROLES: tuple[ServiceRole, ...] = (
+    "loanbook_app",
+    "filings_app",
+    "desk_api",
+    "desk_worker",
+)
+# The job queue is procrastinate's. Its tables live in the desk schema, and its SQL doesn't say so.
+SEARCH_PATHS: dict[Role, str] = {"desk_api": "desk", "desk_worker": "desk"}
 
 
 class MissingPassword(Exception):
@@ -39,10 +47,14 @@ def _password(settings: Settings, role: Role) -> str:
         "desk_owner": ("DESK_OWNER_DB_PASSWORD", settings.owner_db_password),
         "loanbook_app": ("DESK_LOANBOOK_DB_PASSWORD", settings.loanbook_db_password),
         "filings_app": ("DESK_FILINGS_DB_PASSWORD", settings.filings_db_password),
+        "desk_api": ("DESK_API_DB_PASSWORD", settings.api_db_password),
+        "desk_worker": ("DESK_WORKER_DB_PASSWORD", settings.worker_db_password),
     }
     name, secret = secrets[role]
     if secret is None or not secret.get_secret_value():
-        raise MissingPassword(f"{name} is not set. Copy .env.example to .env.")
+        raise MissingPassword(
+            f"{name} is not set. Copy .env.example to .env, or add this line from it."
+        )
     return secret.get_secret_value()
 
 
@@ -59,7 +71,10 @@ def database_url(settings: Settings, role: Role) -> URL:
 
 @asynccontextmanager
 async def open_engine(settings: Settings, role: Role) -> AsyncGenerator[AsyncEngine]:
-    engine = create_async_engine(database_url(settings, role), pool_pre_ping=True)
+    options = {"options": f"-c search_path={SEARCH_PATHS[role]}"} if role in SEARCH_PATHS else {}
+    engine = create_async_engine(
+        database_url(settings, role), pool_pre_ping=True, connect_args=options
+    )
     try:
         yield engine
     finally:

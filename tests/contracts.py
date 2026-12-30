@@ -4,12 +4,14 @@ A new implementation calls the same check from its own test.
 """
 
 import datetime as dt
-from uuid import uuid4
+from collections.abc import Awaitable, Callable
+from uuid import UUID, uuid4
 
 import pytest
+from sqlalchemy.ext.asyncio import AsyncEngine
 
 from loan_desk.loanbook.models import Actor, Decision, LineDecision, Refused
-from loan_desk.ports import AgentRunner, ApprovalBook, Clock, FilingStore, LoanBook
+from loan_desk.ports import AgentRunner, ApprovalBook, Clock, FilingStore, JobQueue, LoanBook
 
 
 def check_clock(clock: Clock) -> None:
@@ -109,3 +111,19 @@ async def check_approval_book(book: ApprovalBook, record: LoanBook, approver: Ac
     assert len(await book.get_change_sets(loan_id, status="pending")) == len(others)
     terms = await record.get_terms(loan_id, today)
     assert {t.approved_by_name for t in terms} == {approver.name}
+
+
+async def check_job_queue(
+    queue: JobQueue, engine: AsyncEngine, waiting: Callable[[], Awaitable[list[tuple[str, UUID]]]]
+) -> None:
+    """An entry is there exactly when the transaction that it was written in is."""
+    run, withdrawal, lost = uuid4(), uuid4(), uuid4()
+    async with engine.connect() as conn:
+        await queue.put_run(conn, lost)
+        await queue.put_withdrawal(conn, lost)
+        assert await waiting() == []  # nobody else sees it yet
+        await conn.rollback()
+    async with engine.begin() as conn:
+        await queue.put_run(conn, run)
+        await queue.put_withdrawal(conn, withdrawal)
+    assert sorted(await waiting()) == [("run_job", run), ("withdraw_proposals", withdrawal)]

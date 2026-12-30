@@ -8,6 +8,7 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 import pytest
+from mcp.server.mcpserver import MCPServer
 
 from loan_desk.agent.options import ALLOWED_TOOLS, ModelConnection, ServerUrls
 from loan_desk.agent.prompts import SYSTEM_PROMPT
@@ -15,8 +16,9 @@ from loan_desk.agent.runner import AgentStopped, SdkAgentRunner
 from loan_desk.agent.scripted import ScriptedModel, read_script
 from loan_desk.agent.scripted_api import ApiError, Block, Model, Request, ScriptedApi, call, say
 from loan_desk.loanbook.models import ChangeSet
-from loan_desk.mcp_client import McpApprovalBook
+from loan_desk.mcp_client import McpApprovalBook, ServerUnreachable
 from loan_desk.mcp_servers.identity import typed_actor
+from loan_desk.mcp_servers.serving import listen
 from tests.contracts import check_agent_runner, check_approval_book
 from tests.integration.agent_support import (
     FAKE_KEY,
@@ -303,12 +305,55 @@ async def test_company_settings_for_claude_code_stop_the_agent(
 
 
 async def test_an_agent_without_its_tools_doesnt_start(servers: ServerUrls, tmp_path: Path) -> None:
+    other = MCPServer("loanbook", log_level=None)
+
+    @other.tool()
+    async def get_change_sets(loan_id: str, status: str | None = None) -> list[ChangeSet]:
+        """All that the program asks for before it starts the agent."""
+        return []
+
+    async with listen(other.streamable_http_app(stateless_http=True)) as url:
+        wrong = ServerUrls(filings=servers.filings, loan_book=url)
+        with (
+            ScriptedApi(scripted_model()) as api,
+            pytest.raises(AgentStopped, match=r"can't reach these tools: .*propose_changes"),
+        ):
+            await runner(api, wrong, tmp_path).run(ALICE, uuid4(), LOAN)
+
+
+async def test_a_server_that_is_down_is_named(servers: ServerUrls, tmp_path: Path) -> None:
     wrong = ServerUrls(filings=servers.filings, loan_book="http://127.0.0.1:9/mcp")
     with (
         ScriptedApi(scripted_model()) as api,
-        pytest.raises(AgentStopped, match=r"can't reach these tools: .*propose_changes"),
+        pytest.raises(ServerUnreachable, match=r"127\.0\.0\.1:9/mcp doesn't answer"),
     ):
         await runner(api, wrong, tmp_path).run(ALICE, uuid4(), LOAN)
+
+
+async def test_a_finished_job_doesnt_start_the_agent_again(
+    servers: ServerUrls, tmp_path: Path
+) -> None:
+    job_id = uuid4()
+    with ScriptedApi(scripted_model()) as api:
+        first = await runner(api, servers, tmp_path).run(ALICE, job_id, LOAN)
+        asked = len(api.requests)
+        assert await runner(api, servers, tmp_path).run(ALICE, job_id, LOAN) == first
+        assert len(api.requests) == asked
+
+
+async def test_the_agent_cant_propose_for_another_loan_than_its_job(
+    desk: Desk, servers: ServerUrls, tmp_path: Path
+) -> None:
+    """The program names the loan in a header, so nothing that the model reads can change it."""
+    model = in_turn(
+        [call("mcp__loanbook__submit_change_set", loan_id=LOAN, document_id="credit-agreement")]
+    )
+    with ScriptedApi(model) as api:
+        await run(options_for(api.url, servers, tmp_path, loan_id="other-loan"), PROMPT)
+    (refused,) = tool_results(api.requests[-1])
+    assert refused["is_error"]
+    assert "wrong_loan" in json.dumps(refused)
+    assert await desk.count("loanbook.change_sets") == 0
 
 
 # --- Who it is for ----------------------------------------------------------------------

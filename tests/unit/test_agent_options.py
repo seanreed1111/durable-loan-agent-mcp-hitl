@@ -25,6 +25,7 @@ def _options(name: str, folder: Path) -> ClaudeAgentOptions:
         ServerUrls(filings="http://127.0.0.1:2/mcp", loan_book="http://127.0.0.1:3/mcp"),
         typed_actor(name),
         UUID(int=1),
+        "tiny-loan",
         working_folder=Path("/work"),
         config_folder=folder,
     )
