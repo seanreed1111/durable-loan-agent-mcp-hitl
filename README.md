@@ -171,7 +171,7 @@ A job can be cancelled in every state but `succeeded`.
 
 ### Kill a worker
 
-A job on the scripted model takes a few seconds, so you would have to be quick. This starts the workers with test settings that hold the first one in the middle of the second filing, right after its proposal was saved. They also take a worker for dead after 3 seconds instead of 60:
+A job on the scripted model takes a few seconds, so you would have to be quick. This starts the workers with test settings that hold the first one in the middle of the second filing, right after its proposal was saved. They also take a worker for dead after 10 seconds instead of 60:
 
 ```bash
 docker compose --env-file .env --env-file tests/e2e/kill-a-worker.env up --build --detach --wait
@@ -182,7 +182,7 @@ Start a job as above, on a loan with nothing approved yet. Then see which worker
 ```bash
 docker compose logs worker
 docker kill loan-desk-worker-1               # or loan-desk-worker-2
-curl -s "$JOB/events?after=0"                # a few seconds later: queued, running, filing_started ...
+curl -s "$JOB/events?after=0"                # after 10 to 15 seconds: queued, running, filing_started ...
 docker compose ps --all                      # the killed one is still down
 ```
 

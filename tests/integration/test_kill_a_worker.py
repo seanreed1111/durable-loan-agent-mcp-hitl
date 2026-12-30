@@ -53,7 +53,11 @@ class Worker:
 
 
 class Workers:
-    """Two of them, that look dead after two seconds of silence."""
+    """The one that will be killed, and the one that takes over from it.
+
+    The second starts once the first is in the middle of the job. A slow computer could otherwise
+    make the first look dead too early, and then the job would move on before the kill.
+    """
 
     def __init__(self, jobs: JobDesk, servers: ServerUrls, api: ScriptedApi, folder: Path) -> None:
         self.jobs = jobs
@@ -66,32 +70,36 @@ class Workers:
             "loanbook_url": servers.loan_book,
             "agent_folder": str(self.agent_folder),
             "worker_heartbeat_seconds": 1,
-            "worker_stalled_after_seconds": 2,
         }
         self.running: list[Worker] = []
 
-    async def start(self, **settings: Any) -> None:
-        for _ in range(2):
-            arguments = {"model_url": self.api.url, "settings": self._settings | settings}
-            process = await asyncio.create_subprocess_exec(
-                *(sys.executable, "-m", "tests.integration.worker_process", json.dumps(arguments)),
-                cwd=ROOT,
-                stdout=PIPE,
-                stderr=STDOUT,
-            )
-            self.running.append(Worker(process))
-        await self.until(lambda: all(worker.has_said("Waiting") for worker in self.running))
+    async def start_first(self, **settings: Any) -> Worker:
+        return await self._start(settings)
 
-    async def until(self, condition, seconds: float = 30) -> None:
+    async def start_second(self, **settings: Any) -> Worker:
+        """It takes a worker for dead after four seconds of silence, and not after a minute."""
+        return await self._start({"worker_stalled_after_seconds": 4} | settings)
+
+    async def start_first_and_hold_it(self, point: FaultPoint, **settings: Any) -> Worker:
+        return await self.start_first(allows_fault_injection=True, fault_point=point, **settings)
+
+    async def _start(self, settings: dict[str, Any]) -> Worker:
+        arguments = {"model_url": self.api.url, "settings": self._settings | settings}
+        process = await asyncio.create_subprocess_exec(
+            *(sys.executable, "-m", "tests.integration.worker_process", json.dumps(arguments)),
+            cwd=ROOT,
+            stdout=PIPE,
+            stderr=STDOUT,
+        )
+        worker = Worker(process)
+        self.running.append(worker)
+        await self.until(lambda: worker.has_said("Waiting"))
+        return worker
+
+    async def until(self, condition, seconds: float = 60) -> None:
         async with asyncio.timeout(seconds):
             while not condition():  # noqa: ASYNC110
                 await asyncio.sleep(0.02)
-
-    async def who_said(self, words: str) -> tuple[Worker, Worker]:
-        """The worker that said this, and the other one."""
-        await self.until(lambda: any(worker.has_said(words) for worker in self.running))
-        first, second = self.running
-        return (first, second) if first.has_said(words) else (second, first)
 
     def agents(self) -> list[Path]:
         """The Claude Code processes of either worker."""
@@ -161,12 +169,11 @@ def _content(change_set: ChangeSet) -> dict:
 async def test_a_job_whose_worker_is_killed_ends_like_any_other(
     workers: Workers, point: FaultPoint, document_id: str
 ) -> None:
-    await workers.start(
-        allows_fault_injection=True, fault_point=point, fault_document_id=document_id
-    )
+    victim = await workers.start_first_and_hold_it(point, fault_document_id=document_id)
     jobs = workers.jobs
     job = await jobs.started()
-    victim, other = await workers.who_said("held_by_a_fault")
+    await workers.until(lambda: victim.has_said("held_by_a_fault"))
+    other = await workers.start_second()
     asked = len(workers.api.requests)
     if point != "between_filings":
         assert workers.agents()  # it dies in the middle of a turn
@@ -202,13 +209,12 @@ async def test_the_next_worker_goes_on_with_the_same_conversation(
 
     model.before = hold_the_twelfth
     try:
-        await workers.start()
+        victim = await workers.start_first()
         job = await workers.jobs.started()
-        await asyncio.wait_for(held.wait(), 30)
-        victim, _ = await workers.who_said("job_started")
-        await asyncio.sleep(0.3)
+        await asyncio.wait_for(held.wait(), 60)
+        await workers.start_second()
         await victim.kill()
-        await workers.until(lambda: not workers.agents(), 5)  # Claude Code dies with it
+        await workers.until(lambda: not workers.agents(), 15)  # Claude Code dies with it
         done = await workers.jobs.until(job, "waiting_for_person", "failed")
     finally:
         release.set()
@@ -225,11 +231,10 @@ async def test_the_next_worker_goes_on_with_the_same_conversation(
 
 
 async def test_the_setting_says_how_many_tries_there_are(workers: Workers) -> None:
-    await workers.start(
-        allows_fault_injection=True, fault_point="after_proposal", step_max_attempts=1
-    )
+    victim = await workers.start_first_and_hold_it("after_proposal")
     job = await workers.jobs.started()
-    victim, _ = await workers.who_said("held_by_a_fault")
+    await workers.until(lambda: victim.has_said("held_by_a_fault"))
+    await workers.start_second(step_max_attempts=1)
     await victim.kill()
     failed = await workers.jobs.until(job, "waiting_for_person", "failed")
     assert failed["problem"] == (
@@ -249,15 +254,16 @@ async def test_the_setting_says_how_many_tries_there_are(workers: Workers) -> No
 async def test_a_damaged_transcript_costs_work_but_not_the_job(
     workers: Workers, damage: str
 ) -> None:
-    await workers.start(
-        allows_fault_injection=True, fault_point="before_proposal", fault_document_id="amendment-1"
+    victim = await workers.start_first_and_hold_it(
+        "before_proposal", fault_document_id="amendment-1"
     )
     jobs = workers.jobs
     job = await jobs.started()
-    victim, _ = await workers.who_said("held_by_a_fault")
+    await workers.until(lambda: victim.has_said("held_by_a_fault"))
     await victim.kill()
     async with jobs.desk.owner.begin() as conn:
         await conn.exec_driver_sql(damage)
+    await workers.start_second()
     done = await jobs.until(job, "waiting_for_person", "failed")
     assert done["waiting_for"] == ["approval"], done
     assert [f["changes"] for f in done["filings"]] == [3, 2, 3]
@@ -282,10 +288,10 @@ async def test_a_worker_that_was_only_paused_cant_write_anything_more(
     model.before = hold_the_first_proposal
     jobs = workers.jobs
     try:
-        await workers.start()
+        paused = await workers.start_first()
         job = await jobs.started()
-        await asyncio.wait_for(held.wait(), 30)
-        paused, other = await workers.who_said("job_started")
+        await asyncio.wait_for(held.wait(), 60)
+        other = await workers.start_second()
         # So that it isn't writing just now, or it would hold the job's row for 15 seconds more.
         await asyncio.sleep(0.5)
         paused.process.send_signal(signal.SIGSTOP)
@@ -295,21 +301,24 @@ async def test_a_worker_that_was_only_paused_cant_write_anything_more(
         transcripts = await jobs.desk.count("desk.session_entries")
         events = await jobs.kinds(job)
         release.set()  # its Claude Code wasn't paused, and calls the tool now
-        await workers.until(lambda: any("superseded" in line for line in _refusals(workers)), 10)
+        await workers.until(lambda: any("superseded" in line for line in _refusals(workers)))
         paused.process.send_signal(signal.SIGCONT)
-        await workers.until(lambda: paused.has_said("agent_stopped"), 10)
-        await workers.until(lambda: not workers.agents(), 10)
+        await workers.until(lambda: paused.has_said("agent_stopped"))
+        await workers.until(lambda: not workers.agents())
     finally:
         release.set()
     assert await jobs.desk.loan_book.get_change_sets(LOAN) == before
     assert await jobs.desk.count("desk.session_entries") == transcripts
     assert await jobs.kinds(job) == events
-    # It is a worker like any other again.
+    # It is a worker like any other again: it does what is left of this job, and takes the next one.
     await other.kill()
     await jobs.post(f"{job}/cancel")
-    async with asyncio.timeout(20):
+    async with asyncio.timeout(40):
         while await jobs.proposals() != ["withdrawn"] * 3:  # noqa: ASYNC110
             await asyncio.sleep(0.1)
+    another = await jobs.started()
+    done = await jobs.until(another, "waiting_for_person", "failed")
+    assert [f["changes"] for f in done["filings"]] == [3, 2, 3]
 
 
 def _refusals(workers: Workers) -> list[str]:
