@@ -106,8 +106,12 @@ jobs:
       - name: Sign alice and bob in, through the desk's own pages
         run: uv run python -m tests.support.desk_sign_in
       - run: uv run desk demo run
-      - name: Review as bob
-        run: printf '%s\n' a a a y a a y a a a 2026-08-15 y | uv run desk demo review --as bob
+      - name: Reject the agent's mistake as bob, and have it try again
+        run: |
+          printf '%s\n' a a r 'A zero too many.' y | uv run desk demo review --as bob
+          uv run desk demo run
+      - name: Approve the rest as bob
+        run: printf '%s\n' a y a a y a a a 2026-08-15 y | uv run desk demo review --as bob
       - name: The new maturity date has bob's name and the quote
         run: |
           uv run desk loan terms --as-of 2026-12-28 | tee "$RUNNER_TEMP/terms.txt"

@@ -178,6 +178,30 @@ class PostgresJobRecord:
 
         await write(self._engine, forget)
 
+    async def reopen(self, document_id: str, reason: str) -> None:
+        async def reopen(conn: AsyncConnection) -> None:
+            await self._lock(conn)
+            is_new = await conn.scalar(
+                text(
+                    """
+                    UPDATE desk.job_steps SET state = 'pending', attempts = 0, problem = NULL
+                    WHERE job_id = :job_id AND document_id = :document_id AND state = 'done'
+                    RETURNING true
+                    """
+                ),
+                {"job_id": self._job.job_id, "document_id": document_id},
+            )
+            if is_new:
+                await add_event(
+                    conn,
+                    self._job.job_id,
+                    "filing_reopened",
+                    document_id=document_id,
+                    reason=reason,
+                )
+
+        await write(self._engine, reopen)
+
     async def note_problem(self, document_id: str, problem: str) -> None:
         async def note(conn: AsyncConnection) -> None:
             await self._lock(conn)
@@ -285,6 +309,10 @@ class MemoryJobRecord:
 
     async def forget_session(self) -> None:
         self._session = None
+
+    async def reopen(self, document_id: str, reason: str) -> None:
+        if self._steps[document_id].state == "done":
+            self._change(document_id, state="pending", attempts=0, problem=None)
 
     async def note_problem(self, document_id: str, problem: str) -> None:
         self._change(document_id, state="pending", problem=problem)

@@ -7,19 +7,24 @@ proposed, and what a person has said no to.
 
 from collections.abc import Mapping, Sequence
 
-from loan_desk.loanbook.models import ChangeLine, ChangeSet
+from loan_desk.loanbook import rules
+from loan_desk.loanbook.models import CONDITIONS_NOT_MET, ChangeLine, ChangeSet
 from loan_desk.mcp_servers.filing_text import harmless
-from loan_desk.ports import Filing, Step
+from loan_desk.ports import Filing, JobRun, Step
 
 MAX_LENGTH = 8_000  # characters, about 2,000 tokens
 _LONGEST_REASON = 200
+_LONGEST_REASON_TO_ACT_ON = 2_000  # as long as a person can write one
 
 _STANDS = {
     "draft": "saved, but not submitted",
     "pending": "submitted, and waits for a person",
     "decided": "a person has decided",
+    "expired": "submitted, and ran out before a person decided",
     "no_changes": "it changes no tracked term",
 }
+DO_AGAIN = "To do again:"
+LEAVE_ALONE = "Not to propose again:"
 
 
 def render_job_state(
@@ -52,6 +57,67 @@ def render_job_state(
     return text[: MAX_LENGTH - len(end)] + end
 
 
+def render_redo(run: JobRun, document_id: str, everything: Sequence[ChangeSet]) -> str | None:
+    """What is left to do for a filing that was proposed before, by this job or by one that ended
+    too early. None for a filing that nobody has decided on yet, which is gone through as a whole.
+
+    What another job proposed and nobody decided on doesn't count: it will be taken back, so this
+    job has to propose it itself.
+    """
+    sets = sorted(
+        (s for s in everything if s.document_id == document_id), key=lambda s: s.change_set_id
+    )
+    own = [s for s in sets if (s.job_id, s.proposed_by) == (run.job_id, run.actor.subject)]
+    now = next(iter(rules.latest(own)), None)
+    if now is not None and now.status == "draft":  # begun already, in place of one of these
+        basis = [s for s in own if _was_to_be_done_again(s)][-1:]
+    else:
+        basis = [now] if now is not None and rules.needs_redo(now) else []
+    basis = basis or [s for s in sets if s.status == "decided" and s.redo_status == "open"]
+    alone: dict[tuple[str, str], str] = {}
+    for s in sets:
+        for line in s.lines:
+            if line.status == "applied":
+                alone[_term(line)] = "written"
+            elif rules.is_rejected_for_good(s, line):
+                alone[_term(line)] = "rejected for good"
+    again = {
+        _term(line): line
+        for s in basis
+        for line in s.lines
+        if line.status in ("stale", "rejected") and _term(line) not in alone
+    }
+    if not again and not alone:  # a first draft may be there, from a run that was cut off
+        return None
+    if now is not None and now.status in ("draft", "pending", "expired"):
+        for line in now.lines:
+            if line.status == "pending" and _term(line) not in again:
+                alone[_term(line)] = "kept as it is"
+    lines = [
+        DO_AGAIN,
+        *(f"- {_words(line, _LONGEST_REASON_TO_ACT_ON)}" for line in again.values()),
+    ]
+    if not again:
+        lines.append("- nothing that is known")
+    if alone:
+        lines += [
+            LEAVE_ALONE,
+            *(f"- {key} ({where}): {why}" for (key, where), why in alone.items()),
+        ]
+    return "\n".join(lines)
+
+
+def _term(line: ChangeLine) -> tuple[str, str]:
+    return line.term_key, line.facility_id
+
+
+def _was_to_be_done_again(change_set: ChangeSet) -> bool:
+    """Also true for one that was replaced, which left its stale lines behind."""
+    return rules.needs_redo(change_set) or (
+        change_set.status == "withdrawn" and any(x.status == "stale" for x in change_set.lines)
+    )
+
+
 class _Part:
     """One filing."""
 
@@ -79,17 +145,23 @@ class _Part:
             stands = "done" if self._step.state == "done" else "not done yet"
         if self._change_set is not None:
             stands += f"; {_STANDS.get(self._change_set.status, self._change_set.status)}"
+            if rules.needs_redo(self._change_set):
+                stands += ", and part of it has to be done again"
         return stands
 
 
-def _words(line: ChangeLine) -> str:
+def _words(line: ChangeLine, longest_reason: int = _LONGEST_REASON) -> str:
     when = f"from {line.effective_from}" if line.effective_from else "once its conditions are met"
     said = f"{line.term_key} ({line.facility_id}): {line.new_value}, {when}"
     if line.status == "rejected":
         reason = " ".join((line.reject_reason or "no reason given").split())
-        if len(reason) > _LONGEST_REASON:
-            reason = f"{reason[:_LONGEST_REASON]}..."
+        if reason == CONDITIONS_NOT_MET:
+            reason = "its conditions won't be met"
+        if len(reason) > longest_reason:
+            reason = f"{reason[:longest_reason]}..."
         said += f". Rejected: {reason}"
+    elif line.status == "stale":
+        said += ". Out of date: what it builds on has changed"
     elif line.status != "pending":
         said += f". {line.status.capitalize()}"
     return harmless(" ".join(said.split()))

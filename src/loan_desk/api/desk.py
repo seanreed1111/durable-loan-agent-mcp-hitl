@@ -10,15 +10,33 @@ from loan_desk.api.reception import Reception
 from loan_desk.api.session import Session, Sessions
 from loan_desk.auth.oauth_apps import AGENT_TOKENS_LAST
 from loan_desk.auth.scopes import RESOURCES
+from loan_desk.jobs.decisions import StoredDecision
+from loan_desk.jobs.faults import Faults
 from loan_desk.jobs.spend import SpendLimits
 from loan_desk.loanbook.models import Actor
-from loan_desk.ports import Filing, JobQueue, RoleMissing, TokenSource
+from loan_desk.ports import (
+    ApprovalBook,
+    Filing,
+    JobQueue,
+    RoleMissing,
+    SignInNeeded,
+    TokenSource,
+)
 
 
 class LoanFinder(Protocol):
     """All that the API needs to know about filings: whether a loan has any."""
 
     async def list_filings(self, loan_id: str) -> Sequence[Filing]: ...
+
+
+@dataclass(frozen=True)
+class Approvals:
+    """The loan book, as one person in one browser can use it."""
+
+    reads: ApprovalBook  # for anybody who has signed in
+    decides: ApprovalBook  # raises RoleMissing for somebody who isn't an approver
+    to_decide: TokenSource  # so does this one, without asking the loan book
 
 
 @dataclass(frozen=True)
@@ -32,11 +50,30 @@ class Desk:
     filings: Callable[[Actor], LoanFinder]
     is_still_known: Callable[[Session], Awaitable[bool]]  # whether Keycloak stands by a session
     agent_sign_ins: Callable[[Actor], TokenSource]  # what each person has let the agent do
+    approvals: Callable[[Session], Approvals]
+    allows_self_approval: bool = False  # the loan book decides. This is only for what is shown
+    faults: Faults | None = None
 
     async def session_of(self, cookie: str | None) -> Session | None:
         """Who a request with this cookie is from."""
         session = await self.sessions.find(cookie)
         return session if session and await self.is_still_known(session) else None
+
+    async def may_approve(self, session: Session) -> bool:
+        """What Keycloak says about their role. It is asked again every half hour."""
+        try:
+            await self.approvals(session).to_decide.token("loanbook")
+        except RoleMissing:
+            return False
+        return True
+
+    async def book_for(self, stored: StoredDecision) -> ApprovalBook:
+        """To deliver a decision later, with a sign-in of the person who made it."""
+        while session := await self.sessions.find_for(stored.subject, stored.session_key):
+            if await self.is_still_known(session):
+                return self.approvals(session).decides
+            # That one has ended at Keycloak, so it is gone here too by now. They may have another.
+        raise SignInNeeded(f"{stored.name} has to sign in again.")
 
     async def check_agent_can_work(self, session: Session) -> None:
         """For this person, and for long enough to go through a filing. Raises RoleMissing or

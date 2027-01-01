@@ -4,6 +4,7 @@ from decimal import Decimal
 import pytest
 from pydantic import TypeAdapter, ValidationError
 
+from loan_desk.loanbook.models import ProposedLine
 from loan_desk.loanbook.values import TermValue
 
 value = TypeAdapter(TermValue)
@@ -40,6 +41,7 @@ EXAMPLES = [
         "4.25 to 1.00 from 2025-01-01",
     ),
     ({"kind": "amount", "amount": "1250000.50"}, "USD 1,250,000.50"),
+    ({"kind": "amount", "amount": "1E+6"}, "USD 1,000,000"),
     ({"kind": "tested_amount", "amount": "5", "test": "monthly"}, "USD 5, monthly"),
     ({"kind": "business_days", "days": 1}, "1 business day"),
     ({"kind": "names", "names": ["A Corp", "B LLC"]}, "A Corp, B LLC"),
@@ -111,3 +113,25 @@ def test_values_cant_be_changed_in_place() -> None:
     parsed = value.validate_python({"kind": "maturity", "date": dt.date(2029, 6, 30)})
     with pytest.raises(ValidationError, match="frozen"):
         setattr(parsed, "date", dt.date(2030, 1, 1))  # noqa: B010
+
+
+@pytest.mark.parametrize("rate_type", ["SOFR + 1.00%; SOFR", "", "a" * 101, "Term\nSOFR"])
+def test_the_name_of_a_rate_cant_look_like_another_step(rate_type: str) -> None:
+    step = {"starts": "2025-01-01", "rate_type": rate_type, "percent": "9.00"}
+    with pytest.raises(ValidationError):
+        ProposedLine.model_validate(
+            {
+                "facility_id": "initial",
+                "term_key": "applicable_margin",
+                "new_value": {"kind": "rate_steps", "steps": [step]},
+                "source_section": "1",
+                "source_quote": "Some words.",
+                "agent_reason": "For the test.",
+            }
+        )
+
+
+def test_a_stored_rate_from_before_that_rule_can_still_be_read() -> None:
+    step = {"starts": "2025-01-01", "rate_type": "SOFR + CSA", "percent": "9.00"}
+    read = value.validate_python({"kind": "rate_steps", "steps": [step]})
+    assert str(read) == "SOFR + CSA + 9.00% from 2025-01-01"

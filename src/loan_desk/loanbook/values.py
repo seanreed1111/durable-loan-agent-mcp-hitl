@@ -72,7 +72,7 @@ class RateStep(_Frozen):
 
     starts: dt.date
     ends: dt.date | None = None  # the last day, or open-ended
-    rate_type: Text
+    rate_type: Text  # such as "Term SOFR"
     percent: Number
     pik_percent: Number = Decimal(0)
 
@@ -145,7 +145,7 @@ class AmountValue(_Frozen):
     currency: str = Field(default="USD", pattern="^[A-Z]{3}$")
 
     def __str__(self) -> str:
-        return f"{self.currency} {self.amount:,}"
+        return f"{self.currency} {self.amount:,f}"
 
 
 class AmountWithTestValue(_Frozen):
@@ -157,7 +157,7 @@ class AmountWithTestValue(_Frozen):
     test: Text
 
     def __str__(self) -> str:
-        return f"{self.currency} {self.amount:,}, {self.test}"
+        return f"{self.currency} {self.amount:,f}, {self.test}"
 
 
 class BusinessDaysValue(_Frozen):

@@ -188,6 +188,9 @@ async def test_what_the_job_roles_cant_do(with_job: Desk) -> None:
             "DELETE FROM desk.procrastinate_jobs",
             "UPDATE desk.session_entries SET entry = '{}'",
             "DELETE FROM desk.session_entries",
+            "UPDATE desk.decisions SET decision = '{}'",
+            "UPDATE desk.decisions SET subject = 'id-of-bob'",
+            "DELETE FROM desk.decisions",
         ):
             assert "permission denied" in await _error(with_job, role, statement), statement
     assert "permission denied" in await _error(with_job, "desk_api", usage)
@@ -201,6 +204,8 @@ async def test_what_the_job_roles_cant_do(with_job: Desk) -> None:
     for statement in (
         "INSERT INTO desk.jobs DEFAULT VALUES",
         "SELECT * FROM desk.procrastinate_periodic_defers",
+        "SELECT decision FROM desk.decisions",
+        "INSERT INTO desk.decisions DEFAULT VALUES",
     ):
         assert "permission denied" in await _error(with_job, "desk_worker", statement)
     for role in ("filings_app", "loanbook_app"):

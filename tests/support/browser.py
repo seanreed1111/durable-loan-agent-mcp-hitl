@@ -67,7 +67,7 @@ class Browser:
         link = next(a for a in self._html().find_all("a") if a.get_text(strip=True) == label)
         return await self.open(urljoin(self.address, str(link["href"])))
 
-    async def press(self, label: str, *, number: int = 0, **typed: str) -> httpx2.Response:
+    async def press(self, label: str, number: int = 0, /, **typed: str) -> httpx2.Response:
         """The button with these words, with what was typed into its form."""
         buttons = [
             button
@@ -77,15 +77,20 @@ class Browser:
         ]
         form = buttons[number].find_parent("form")
         assert isinstance(form, Tag)
-        fields = {
-            str(field["name"]): str(field.get("value", ""))
-            for field in form.find_all("input")
-            if field.get("name")
-        }
+        fields = _filled_in(form, typed)
         allowed = _form_action(self.page, self.address)
         self.went = []
         action = urljoin(self.address, str(form["action"]))
-        return await self._go("POST", action, fields | typed, allowed)
+        return await self._go("POST", action, fields, allowed)
+
+    def fields(self, kind: str) -> list[str]:
+        """The names of the fields of this kind, such as radio or date, in order."""
+        found = self._html().find_all("input", attrs={"type": kind})
+        return list(dict.fromkeys(str(field["name"]) for field in found))
+
+    def choices(self, value: str) -> dict[str, str]:
+        """This answer for every question that has radio buttons."""
+        return dict.fromkeys(self.fields("radio"), value)
 
     def shows(self) -> str:
         """The words on the page."""
@@ -150,6 +155,28 @@ class Browser:
             self.cookies.pop(where, None)
         else:
             self.cookies[where] = value
+
+
+def _filled_in(form: Tag, typed: Mapping[str, str]) -> dict[str, str]:
+    """What the form would send. Of some radio buttons, only the one that is chosen counts."""
+    fields: dict[str, str] = {}
+    for field in form.find_all(["input", "textarea"]):
+        name, value = str(field.get("name", "")), str(field.get("value", ""))
+        if field.name == "textarea":
+            fields[name] = field.get_text()
+        elif field.get("type") != "radio":
+            fields[name] = value
+        elif field.has_attr("checked") or typed.get(name) == value:
+            fields[name] = typed.get(name, value)
+        elif name in typed:
+            choices = form.find_all("input", attrs={"name": name})
+            assert typed[name] in [choice["value"] for choice in choices], typed
+    fields.pop("", None)
+    fields |= typed
+    asked = {str(f["name"]) for f in form.find_all(["input", "textarea"]) if f.has_attr("required")}
+    if missing := [name for name in asked if not fields.get(name)]:
+        raise BlockedByTheBrowser(f"The browser asks for {', '.join(missing)} first")
+    return fields
 
 
 def _origin(address: str) -> str:

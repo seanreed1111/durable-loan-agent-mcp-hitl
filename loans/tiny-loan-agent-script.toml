@@ -1,5 +1,8 @@
 # What the scripted agent proposes for each filing of the tiny loan. The loan book checks every
 # quote against the filing, so a wrong one here is refused.
+#
+# A mistake is what it proposes first, for a person to find. The quote is right, so the loan book
+# lets it through. After a rejection it proposes the new_value.
 
 [[filings]]
 document_id = "credit-agreement"
@@ -28,6 +31,7 @@ agent_reason = "The agreement sets the first margin."
 facility_id = "all"
 term_key = "minimum_liquidity"
 new_value = { kind = "tested_amount", amount = "5000000", test = "on the last day of each fiscal quarter" }
+mistake = { kind = "tested_amount", amount = "50000000", test = "on the last day of each fiscal quarter" }
 effective_from = 2024-01-16
 source_section = "6.1"
 source_quote = "The Borrower will not permit Liquidity, as of the last day of any fiscal quarter, to be less than $5,000,000."

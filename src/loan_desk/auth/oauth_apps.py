@@ -37,7 +37,7 @@ from pydantic import SecretStr
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from loan_desk.auth.oauth_store import PostgresOAuthStore, Table
-from loan_desk.auth.scopes import RESOURCES, ROLES, ClientId, ServerName, scopes_at
+from loan_desk.auth.scopes import RESOURCES, ROLES, ClientId, Scope, ServerName, scopes_at
 from loan_desk.auth.verifier import (
     KeycloakRefuses,
     KeycloakUnreachable,
@@ -160,7 +160,8 @@ class StoredTokenSource:
     """A TokenSource for one person and one program, from what is kept in the database.
 
     ``account`` tells apart the browsers in which a person has signed in. The agent has only one
-    sign-in for each person, the newest.
+    sign-in for each person, the newest. ``needs`` is what a token has to allow. By default that is
+    everything that the program can ask for.
     """
 
     def __init__(
@@ -173,8 +174,10 @@ class StoredTokenSource:
         clock: Clock,
         *,
         account: str | None = None,
+        needs: frozenset[Scope] | None = None,
     ) -> None:
         self._app = app
+        self._needs = needs
         self._person = person
         self._client_id: ClientId = client_id
         self._issuer = settings.sign_in_issuer
@@ -211,7 +214,8 @@ class StoredTokenSource:
         actor = actor_of(checked)
         if actor.subject != self._person.subject:
             raise SignInNeeded(f"The sign-in kept for {self._person.name} is of {actor.name}.")
-        for scope in sorted(scopes_at(self._client_id, server) - set(checked.scopes)):
+        needs = scopes_at(self._client_id, server) if self._needs is None else self._needs
+        for scope in sorted(needs - set(checked.scopes)):
             raise RoleMissing(
                 f"{actor.name} can't have {scope}: that needs the role {ROLES.get(scope)} in "
                 "Keycloak."

@@ -91,13 +91,14 @@ def in_turn(*turns: list[Block]) -> Model:
 
 
 def _content(change_set: ChangeSet) -> dict:
-    """Without the ids, which are new each time."""
+    """Without the ids and the time, which are new each time."""
     ids = {"change_id", "base_change_id"}
     return change_set.model_dump(
         exclude={
             "change_set_id": True,
             "job_id": True,
             "payload_sha256": True,
+            "expires_at": True,
             "lines": {"__all__": ids},
         }
     )

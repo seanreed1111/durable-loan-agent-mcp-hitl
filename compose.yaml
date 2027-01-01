@@ -121,6 +121,7 @@ services:
       <<: [*database, *keycloak]
       DESK_LOANBOOK_DB_PASSWORD: ${DESK_LOANBOOK_DB_PASSWORD}
       DESK_ALLOWS_SELF_APPROVAL: ${DESK_ALLOWS_SELF_APPROVAL:-false}
+      DESK_APPROVAL_TTL_HOURS: ${DESK_APPROVAL_TTL_HOURS:-72}
     healthcheck:
       <<: *answers
       test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8102), 2)"]
@@ -134,6 +135,8 @@ services:
       DESK_WEB_CLIENT_SECRET: ${DESK_WEB_CLIENT_SECRET}
       DESK_WEB_TOKENS_KEY: ${DESK_WEB_TOKENS_KEY:?add this line from .env.example to .env}
       DESK_FILINGS_URL: http://filings-mcp:8101/mcp
+      DESK_LOANBOOK_URL: http://loanbook-mcp:8102/mcp
+      DESK_ALLOWS_SELF_APPROVAL: ${DESK_ALLOWS_SELF_APPROVAL:-false} # only for what a page says
       DESK_MODEL_SOURCE: ${DESK_MODEL_SOURCE:-scripted}
       DESK_MAX_USD_PER_FILING: ${DESK_MAX_USD_PER_FILING:-5}
       DESK_MAX_USD_PER_JOB: ${DESK_MAX_USD_PER_JOB:-20}
@@ -146,6 +149,8 @@ services:
       keycloak:
         condition: service_healthy
       filings-mcp:
+        condition: service_healthy
+      loanbook-mcp:
         condition: service_healthy
     healthcheck:
       <<: *answers

@@ -7,6 +7,8 @@ nor can one that finds no Postgres for over a minute. Then the reconciler of ano
 
 import asyncio
 from collections.abc import AsyncIterator, Callable, Sequence
+from dataclasses import dataclass
+from typing import Any
 from uuid import UUID, uuid4
 
 import structlog
@@ -15,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from loan_desk.agent.runner import AgentStopped, OutOfCredit
 from loan_desk.auth.verifier import KeycloakRefuses, KeycloakUnreachable
+from loan_desk.jobs.decisions import has_decision_since
 from loan_desk.jobs.events import add_event, events_after
 from loan_desk.jobs.faults import Faults
 from loan_desk.jobs.filing_loop import MAX_ATTEMPTS, FilingLoop
@@ -29,11 +32,18 @@ from loan_desk.jobs.states import (
     WaitingFor,
     change_state,
     find_job,
+    jobs_without_report,
     lock_job,
 )
 from loan_desk.jobs.steps import PostgresJobRecord, leave_step
 from loan_desk.jobs.transactions import write
-from loan_desk.loanbook.models import Actor, ChangeSet, Refused
+from loan_desk.loanbook import rules
+from loan_desk.loanbook.models import (
+    Actor,
+    ChangeSet,
+    NotWritten,
+    Refused,
+)
 from loan_desk.mcp_client import ToolCallFailed
 from loan_desk.ports import (
     AgentRunner,
@@ -165,12 +175,15 @@ class JobWorker:
         to: JobState = "waiting_for_person"
         waiting_for: tuple[WaitingFor, ...] = ()
         problem: str | None = None
+        details: dict[str, Any] = {}
         try:
-            submitted = await self._run_while_ours(job)
-            if any(change_set.status == "pending" for change_set in submitted):
+            outcome = await self._run_while_ours(job)
+            if any(rules.is_undecided(change_set) for change_set in outcome.submitted):
                 waiting_for = ("approval",)
             else:
                 to = "succeeded"
+                if outcome.not_written:
+                    details["not_written"] = [each.model_dump() for each in outcome.not_written]
         except LeaseLost:
             raise
         except (SpendLimitReached, OutOfCredit) as limit:
@@ -187,17 +200,23 @@ class JobWorker:
 
         async def leave(conn: AsyncConnection) -> Job:
             now = await lock_job(conn, job.job_id)
-            has_moved = now.state == to or (waiting_for == ("sign_in",) and now.state == "queued")
+            may_go_on = waiting_for in (("sign_in",), ("approval",))
+            has_moved = now.state == to or (may_go_on and now.state == "queued")
             if now.lease_epoch == job.lease_epoch and has_moved:
                 return now  # an earlier try did work, and only its answer got lost
             is_cut_short = not CUT_SHORT_BY.isdisjoint(waiting_for)
             await leave_step(conn, job.job_id, uses_up_try=not is_cut_short)
+            # Since the run began, and maybe after it had last looked. Nobody would come again.
+            reason, since = None, job.updated_at
             if waiting_for == ("sign_in",) and await has_signed_in_since(
-                conn, job.started_by, job.updated_at
+                conn, job.started_by, since
             ):
-                # Between the moment that the token was refused and now. Nobody would come again.
+                reason = "signed in again"
+            if waiting_for == ("approval",) and await has_decision_since(conn, job.loan_id, since):
+                reason = "a person has decided meanwhile"
+            if reason:
                 queued = await change_state(
-                    conn, job.job_id, "queued", epoch=job.lease_epoch, reason="signed in again"
+                    conn, job.job_id, "queued", epoch=job.lease_epoch, reason=reason
                 )
                 await self._queue.put_run(conn, job.job_id)
                 return queued
@@ -208,11 +227,12 @@ class JobWorker:
                 epoch=job.lease_epoch,
                 waiting_for=waiting_for,
                 problem=problem,
+                **details,
             )
 
         return await write(self._engine, leave)
 
-    async def _run_while_ours(self, job: Job) -> Sequence[ChangeSet]:
+    async def _run_while_ours(self, job: Job) -> "_Outcome":
         """Run the agent, and stop it as soon as it mustn't go on."""
         agent = asyncio.create_task(self._run_agent(job))
         lost = asyncio.create_task(self._until_lost(job))
@@ -225,7 +245,7 @@ class JobWorker:
             # Closes Claude Code, and kills it if it is still there after a few seconds.
             await asyncio.gather(agent, lost, return_exceptions=True)
 
-    async def _run_agent(self, job: Job) -> Sequence[ChangeSet]:
+    async def _run_agent(self, job: Job) -> "_Outcome":
         run = JobRun(job.person, job.job_id, job.loan_id, job.lease_epoch)
         book = self._books(job)
         await book.start_run(run.actor, run.job_id, run.loan_id, run.epoch)
@@ -237,9 +257,15 @@ class JobWorker:
             max_attempts=self._max_attempts,
             faults=self._faults,
         )
-        return await loop.run(run)
+        submitted = await loop.run(run)
+        if any(rules.is_undecided(change_set) for change_set in submitted):
+            return _Outcome(submitted)
+        everything = await book.get_change_sets(job.loan_id)
+        async with self._engine.connect() as conn:
+            reports_for = [(job.job_id, job.started_by), *await jobs_without_report(conn, job)]
+        return _Outcome(submitted, rules.not_written(everything, reports_for))
 
-    async def _until_lost(self, job: Job) -> Sequence[ChangeSet]:
+    async def _until_lost(self, job: Job) -> "_Outcome":
         """Only ever ends by raising LeaseLost, or SignInNeeded if the job's person signs out."""
         while True:
             await asyncio.sleep(LOOK_EVERY_SECONDS)
@@ -254,6 +280,12 @@ class JobWorker:
                 raise LeaseLost(f"The job is {now.state} now.")
             if is_out:  # its tokens would still be good for up to half an hour
                 raise SignInNeeded(f"{job.started_by_name} has signed out.")
+
+
+@dataclass(frozen=True)
+class _Outcome:
+    submitted: Sequence[ChangeSet]
+    not_written: Sequence[NotWritten] = ()  # once everything is decided
 
 
 async def _add_withdrawn(conn: AsyncConnection, job_id: UUID, document_ids: list[str]) -> None:
@@ -277,7 +309,7 @@ async def _withdraw_undecided(book: JobBook, job: Job, person: Actor) -> AsyncIt
         for change_set in await book.get_change_sets(job.loan_id)
         if change_set.job_id == job.job_id
         and change_set.proposed_by == person.subject  # anybody can use a job's id for a proposal
-        and change_set.status in ("draft", "pending")
+        and (change_set.status == "draft" or rules.is_undecided(change_set))
     ]
     for change_set in sorted(undecided, key=lambda s: s.document_order, reverse=True):
         try:

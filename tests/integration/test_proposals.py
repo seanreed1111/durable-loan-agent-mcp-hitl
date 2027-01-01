@@ -196,13 +196,30 @@ async def test_another_job_cant_propose_what_is_already_written(desk: Desk) -> N
         await desk.loan_book.propose_changes(
             ALICE, uuid4(), LOAN, "credit-agreement", [FIRST_MATURITY]
         )
-    assert refused.value.code == "already_written"
-
+    assert refused.value.code == "already_settled"
     await desk.decide(first)
     with pytest.raises(Refused) as refused:
-        later = FIRST_MATURITY.model_copy(update={"effective_from": dt.date(2027, 1, 1)})
-        await desk.loan_book.propose_changes(ALICE, uuid4(), LOAN, "credit-agreement", [later])
-    assert refused.value.code == "out_of_order"
+        await desk.loan_book.submit_change_set(
+            ALICE, uuid4(), LOAN, "amendment-1", has_no_changes=True
+        )
+    assert refused.value.code == "already_settled"
+
+
+async def test_a_job_cant_propose_again_what_was_written_from_the_same_filing(desk: Desk) -> None:
+    """One line of it was rejected, so the filing is open. That is no way back to the others."""
+    agreement, *_ = await desk.run_agent()
+    yes, no = agreement.lines[:2], agreement.lines[2]
+    await desk.decide(
+        agreement,
+        *(LineDecision(change_id=line.change_id, is_approved=True) for line in yes),
+        LineDecision(change_id=no.change_id, is_approved=False, reject_reason="No."),
+    )
+    for job_id in (desk.job_id, uuid4()):
+        with pytest.raises(Refused) as refused:
+            await desk.loan_book.propose_changes(
+                ALICE, job_id, LOAN, "credit-agreement", [FIRST_MATURITY]
+            )
+        assert refused.value.code == "already_written"
 
 
 async def test_a_filing_can_be_recorded_as_changing_nothing(desk: Desk) -> None:
@@ -456,8 +473,7 @@ async def test_the_facility_name_that_was_shown_is_the_one_that_is_written(desk:
     ]
     assert shown.lines[0].facility_name == "First Name"
     assert shown.lines[0].old_value_status == "out_of_date"
-    result = await desk.decide(later)
-    assert [outcome.status for outcome in result.lines] == ["stale"]
+    assert shown.lines[0].status == "stale"
 
 
 async def test_one_proposal_shows_one_name_for_a_new_facility(desk: Desk) -> None:
@@ -476,6 +492,8 @@ async def test_one_proposal_shows_one_name_for_a_new_facility(desk: Desk) -> Non
     )
     later = await desk.loan_book.submit_change_set(ALICE, desk.job_id, LOAN, "amendment-2")
     assert [line.facility_name for line in later.lines] == ["Second Name", "Second Name"]
+    await desk.settle("credit-agreement")
+    await desk.settle("amendment-1")
     await desk.decide(later)
     (facility,) = await desk.rows(
         "SELECT name FROM loanbook.facilities WHERE facility_id = 'incremental'"
@@ -502,6 +520,53 @@ async def test_nothing_is_removed_twice(desk: Desk) -> None:
     )
     await desk.loan_book.propose_changes(ALICE, late, LOAN, "amendment-2", [remove_later])
     await desk.decide(await desk.loan_book.submit_change_set(ALICE, early, LOAN, "amendment-1"))
-    with pytest.raises(Refused) as refused:
-        await desk.loan_book.submit_change_set(ALICE, late, LOAN, "amendment-2")
-    assert refused.value.code == "nothing_to_remove"
+    submitted = await desk.loan_book.submit_change_set(ALICE, late, LOAN, "amendment-2")
+    assert (submitted.status, submitted.lines) == ("no_changes", ())
+
+
+async def test_a_new_facility_cant_have_the_name_of_another(desk: Desk) -> None:
+    """The id is different, and a person goes by the name."""
+    _, _, second = await desk.run_agent()
+    (known,) = second.facilities
+    line = ProposedLine.model_validate(
+        second.lines[1].model_dump(include=set(ProposedLine.model_fields))
+    ).model_copy(update={"facility_id": "incremental-2"})
+    assert line.facility_id != known.facility_id
+    await desk.loan_book.withdraw_change_set(ALICE, desk.job_id, LOAN, "amendment-2")
+    for name in ("initial  term\u200b loan", "Initial Term Loan"):
+        new = known.model_copy(update={"facility_id": "incremental-2", "name": name})
+        with pytest.raises(Refused, match="Facility initial has that name already") as refused:
+            await desk.loan_book.propose_changes(
+                ALICE, desk.job_id, LOAN, "amendment-2", [line], [new]
+            )
+        assert refused.value.code == "wrong_facility"
+    await desk.loan_book.propose_changes(
+        ALICE,
+        desk.job_id,
+        LOAN,
+        "amendment-2",
+        [line],
+        [known.model_copy(update={"facility_id": "incremental-2"})],
+    )
+
+
+async def test_a_facility_that_was_rejected_doesnt_keep_its_name(desk: Desk) -> None:
+    """Bob rejects it because of its id, and the agent sends it again with the right one."""
+    *_, second = await desk.run_agent()
+    await desk.settle("credit-agreement")
+    await desk.settle("amendment-1")
+    (new,) = second.facilities
+    no = [
+        LineDecision(change_id=x.change_id, is_approved=False, reject_reason="Wrong id.")
+        for x in second.lines
+    ]
+    await desk.decide(second, *no)
+    line = next(x for x in second.lines if x.facility_id == new.facility_id)
+    better = ProposedLine.model_validate(
+        line.model_dump(include=set(ProposedLine.model_fields)) | {"facility_id": "right-id"}
+    )
+    names = (ALICE, desk.job_id, LOAN, "amendment-2")
+    renamed = new.model_copy(update={"facility_id": "right-id"})
+    await desk.loan_book.propose_changes(*names, [better], [renamed])
+    submitted = await desk.loan_book.submit_change_set(*names)
+    assert [x.facility_id for x in submitted.lines] == ["right-id"]

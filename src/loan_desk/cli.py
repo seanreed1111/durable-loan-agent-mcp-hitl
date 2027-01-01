@@ -28,6 +28,7 @@ from loan_desk.db import MissingPassword, database_url, migrate, open_engine
 from loan_desk.filings.inspection import find_files, inspect_files
 from loan_desk.filings.load import load_filings, read_filings
 from loan_desk.filings.parsing import UnreadableFiling
+from loan_desk.jobs.decisions import deliver, of_ended_jobs, store
 from loan_desk.jobs.faults import Faults
 from loan_desk.jobs.filing_loop import FilingLoop
 from loan_desk.jobs.queue import ProcrastinateQueue, work
@@ -37,7 +38,7 @@ from loan_desk.jobs.spend import SpendLimits
 from loan_desk.jobs.steps import MemoryJobRecord
 from loan_desk.jobs.worker import JobWorker
 from loan_desk.loan_file import read_loan_file
-from loan_desk.loanbook.models import Actor, Refused
+from loan_desk.loanbook.models import Actor, ChangeSet, Decision, DecisionResult, Refused
 from loan_desk.loanbook.seed import SeedConflict, seed_loan
 from loan_desk.logs import configure_logging
 from loan_desk.mcp_client import McpApprovalBook, McpFilings, McpJobBook, ToolCallFailed
@@ -235,8 +236,19 @@ async def demo_review(settings: Settings, args: argparse.Namespace) -> None:
         sign_in = web.of(session.person)
         approver = (await sign_in.token("loanbook")).actor
         async with serve_loan_book(settings) as loan_book:
+            book = McpApprovalBook(loan_book, sign_in)
+
+            async def decide(change_set: ChangeSet, decision: Decision) -> DecisionResult:
+                """As the pages do it, so that the job goes on by itself here too."""
+                stored = await store(
+                    engine, session.person, session.session_key, change_set, decision
+                )
+                return await deliver(engine, ProcrastinateQueue(), stored, book)
+
             await demo.review(
-                McpApprovalBook(loan_book, sign_in),
+                book,
+                decide,
+                lambda change_sets: of_ended_jobs(engine, change_sets),
                 approver,
                 read_loan_file(TINY_LOAN).loan.loan_id,
                 input,

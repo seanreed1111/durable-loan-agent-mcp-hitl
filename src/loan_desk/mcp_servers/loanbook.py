@@ -2,13 +2,14 @@
 
 The rules are in ``loanbook/service.py``. The person comes from the request's token and the job from
 its headers. Neither is an argument, so nothing the model writes can change them. The agent isn't
-given ``decide_change_set`` or ``start_run``: see ``agent/options.py``.
+given ``decide_change_set``, ``renew_change_set`` or ``start_run``: see ``agent/options.py``.
 """
 
 import datetime as dt
 import functools
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Annotated, Any
+from uuid import UUID
 
 from mcp.server.auth.provider import TokenVerifier
 from mcp.server.mcpserver import Context
@@ -182,7 +183,8 @@ def loan_book_server(loan_book: LoanBook, verifier: TokenVerifier, issuer: str) 
     ) -> ChangeSet:
         """Save changed terms in the draft for one filing. Nothing is written to the loan.
 
-        The same line again changes nothing. Another value for the same term replaces the line.
+        The same line again changes nothing. Another value for the same term replaces the line. If
+        part of an earlier proposal for the filing has to be done again, send only that part.
         """
         saved = await loan_book.propose_changes(
             caller(),
@@ -202,7 +204,11 @@ def loan_book_server(loan_book: LoanBook, verifier: TokenVerifier, issuer: str) 
         document_id: DocumentId,
         ctx: Context,
         has_no_changes: Annotated[
-            bool, Field(description="True if the filing changes none of the tracked terms.")
+            bool,
+            Field(
+                description="True if the filing changes none of the tracked terms, or if you have "
+                "nothing better to propose for what has to be done again."
+            ),
         ] = False,
     ) -> ChangeSet:
         """Send the draft for one filing to a person, or record that the filing changes nothing.
@@ -255,6 +261,15 @@ def loan_book_server(loan_book: LoanBook, verifier: TokenVerifier, issuer: str) 
         For the person who decides, never for the agent.
         """
         return await loan_book.decide_change_set(caller(), decision)
+
+    @server.tool(annotations=_SAFE_TO_REPEAT)
+    @_explains_refusals
+    async def renew_change_set(change_set_id: UUID) -> ChangeSet:
+        """Give a proposal that nobody decided on in time a new deadline.
+
+        For the person who decides, never for the agent.
+        """
+        return shown(await loan_book.renew_change_set(caller(), change_set_id))
 
     return server
 

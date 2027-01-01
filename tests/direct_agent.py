@@ -40,13 +40,10 @@ class DirectAgent:
         run, document_id = task.run, task.filing.document_id
         filing = self._script[document_id]
         names = (run.actor, run.job_id, run.loan_id, document_id)
-        if filing.lines:
-            await self._loan_book.propose_changes(
-                *names, filing.lines, filing.facilities, epoch=run.epoch
-            )
-        await self._loan_book.submit_change_set(
-            *names, has_no_changes=not filing.lines, epoch=run.epoch
-        )
+        lines, facilities = filing.proposal(task.redo or "")
+        if lines:
+            await self._loan_book.propose_changes(*names, lines, facilities, epoch=run.epoch)
+        await self._loan_book.submit_change_set(*names, has_no_changes=not lines, epoch=run.epoch)
         return await checkpoint.finish_filing(document_id)
 
 

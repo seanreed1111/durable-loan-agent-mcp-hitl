@@ -50,6 +50,7 @@ TOOL_SCOPES: Mapping[ServerName, Mapping[str, Scope]] = MappingProxyType(
                 "withdraw_change_set": "loanbook:propose",
                 "start_run": "loanbook:propose",
                 "decide_change_set": "loanbook:approve",
+                "renew_change_set": "loanbook:approve",
             }
         ),
     }

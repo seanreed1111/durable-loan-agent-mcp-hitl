@@ -149,6 +149,9 @@ async def check_job_record(record: JobRecord, filings: Sequence[Filing]) -> None
     assert second not in [step.document_id for step in await record.steps()]
     await record.note_problem(first, "It was withdrawn.")
     assert (await states())[0] == (first, "pending", 2)
+    await record.finish(done)
+    await record.reopen(first, "A person rejected part of it.")
+    assert (await states())[0] == (first, "pending", 0)  # with all of its tries
     assert await record.usd_left(first) is None  # nothing here costs money
 
 
@@ -196,6 +199,11 @@ async def check_approval_book(book: ApprovalBook, record: LoanBook, approver: Ac
         await book.decide_change_set(approver, decision.model_copy(update={"lines": ()}))
     assert refused.value.code == "decision_incomplete"
     assert await record.get_terms(loan_id, today) == []
+
+    assert await book.renew_change_set(approver, first.change_set_id) == first  # it has time left
+    with pytest.raises(Refused) as refused:
+        await book.renew_change_set(approver, uuid4())
+    assert refused.value.code == "not_found"
 
     result = await book.decide_change_set(approver, decision)
     assert {line.status for line in result.lines} == {"applied"}

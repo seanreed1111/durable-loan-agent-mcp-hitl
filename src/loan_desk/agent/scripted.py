@@ -4,6 +4,10 @@ It plays the model in a real agent loop: Claude Code asks it what to do next, an
 tool call. It doesn't understand the text. The loan book treats its proposals like any others, so
 a quote that isn't in the filing is refused.
 
+A line of the script can have a ``mistake``, which is what the model proposes first. When a person
+rejects that line, it proposes the right one. It can't read the person's reason, so for any other
+rejected line it has nothing better to offer.
+
 It keeps no state. What comes next follows from the conversation in the request, so a conversation
 that is carried on by another worker goes on there too. A filing that comes again is gone through
 again.
@@ -17,11 +21,20 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict
 
+from loan_desk.agent.job_state import DO_AGAIN, LEAVE_ALONE
 from loan_desk.agent.scripted_api import Block, Request, call, say
 from loan_desk.loanbook.models import ProposedFacility, ProposedLine
+from loan_desk.loanbook.values import TermValue
+from loan_desk.mcp_servers.filing_text import harmless
 
 _PROMPT = re.compile(r"^Loan: (?P<loan_id>\S+)\nFiling: (?P<document_id>\S+)$", re.MULTILINE)
 _DATED = re.compile(r"^Dated: (\S+)$", re.MULTILINE)
+_REDO = re.compile(rf"^{DO_AGAIN}\n((?:- .*\n?)*)", re.MULTILINE)
+_TERM = re.compile(r"^- (\S+) \((\S+)\): (.*)$", re.MULTILINE)
+
+
+class ScriptedLine(ProposedLine):
+    mistake: TermValue | None = None
 
 
 class ScriptedFiling(BaseModel):
@@ -29,13 +42,37 @@ class ScriptedFiling(BaseModel):
 
     document_id: str
     facilities: tuple[ProposedFacility, ...] = ()
-    lines: tuple[ProposedLine, ...] = ()
+    lines: tuple[ScriptedLine, ...] = ()
+
+    def proposal(self, asked: str) -> tuple[tuple[ProposedLine, ...], tuple[ProposedFacility, ...]]:
+        """The lines and facilities to propose. ``asked`` is what the model is told about the
+        filing, or only the part of it that says what to do again."""
+        found = _REDO.search(asked)
+        if found is None:
+            return tuple(_said(line, line.mistake) for line in self.lines), self.facilities
+        again = {(key, where): words for key, where, words in _TERM.findall(found[1])}
+        lines = tuple(
+            _said(line)
+            for line in self.lines
+            if (words := again.get((line.term_key, line.facility_id)))
+            and not ("Rejected:" in words and words.startswith(f"{harmless(str(line.new_value))},"))
+        )
+        # The loan has the facility by now if a line that uses it was approved.
+        done = asked[found.end() :] if LEAVE_ALONE in asked else ""
+        known = {where for _, where, words in _TERM.findall(done) if words != "rejected for good"}
+        needed = {line.facility_id for line in lines} - known
+        return lines, tuple(f for f in self.facilities if f.facility_id in needed)
 
 
 class Script(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     filings: tuple[ScriptedFiling, ...]
+
+
+def _said(line: ScriptedLine, mistake: TermValue | None = None) -> ProposedLine:
+    fields = line.model_dump(exclude={"mistake"})
+    return ProposedLine.model_validate(fields | ({"new_value": mistake} if mistake else {}))
 
 
 def read_script(path: Path) -> Script:
@@ -69,23 +106,25 @@ class ScriptedModel:
         filing = self._script.get(names["document_id"])
         if filing is None:
             return [say(f"The script has nothing for {names['document_id']}.")]
+        lines, facilities = filing.proposal(prompt)
         loan = {"loan_id": names["loan_id"]}
         steps = [call("mcp__loanbook__list_term_definitions", **loan)] if is_first else []
         steps.append(call("mcp__filings__get_outline", **names))
         steps += [
             call("mcp__filings__read_section", **names, section_id=section_id)
-            for section_id in dict.fromkeys(line.source_section for line in filing.lines)
+            for section_id in dict.fromkeys(line.source_section for line in lines)
         ]
         if dated:
             steps.append(
                 call("mcp__loanbook__get_terms", **loan, as_of=dated[1], includes_pending=True)
             )
-        if filing.lines:
-            proposal = filing.model_dump(mode="json", include={"lines", "facilities"})
+        if lines:
+            proposal = {
+                "lines": [line.model_dump(mode="json") for line in lines],
+                "facilities": [facility.model_dump(mode="json") for facility in facilities],
+            }
             steps.append(call("mcp__loanbook__propose_changes", **names, **proposal))
-        steps.append(
-            call("mcp__loanbook__submit_change_set", **names, has_no_changes=not filing.lines)
-        )
+        steps.append(call("mcp__loanbook__submit_change_set", **names, has_no_changes=not lines))
         steps.append(call("mcp__job__finish_filing", document_id=names["document_id"]))
         return steps
 

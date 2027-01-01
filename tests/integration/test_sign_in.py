@@ -4,8 +4,8 @@ Keycloak is a stand-in here. ``test_keycloak.py`` goes the same way with the rea
 """
 
 import asyncio
+import re
 from collections.abc import AsyncGenerator, Iterator
-from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
@@ -15,74 +15,27 @@ import pytest
 from fastapi.routing import APIRoute
 from pydantic import SecretStr
 
-from loan_desk.agent.options import ModelConnection, ServerUrls
-from loan_desk.agent.runner import SdkAgentRunner
-from loan_desk.agent.scripted import ScriptedModel, read_script
-from loan_desk.agent.scripted_api import ScriptedApi
+from loan_desk.agent.options import ServerUrls
+from loan_desk.api import change_sets, pages, proposal_pages
 from loan_desk.api import jobs as job_routes
-from loan_desk.api import pages
-from loan_desk.api.app import serve_api
 from loan_desk.api.session import CSRF_FIELD, CSRF_HEADER, SESSION_COOKIE
 from loan_desk.auth.oauth_apps import sign_ins_of
 from loan_desk.db import open_engine
-from loan_desk.mcp_client import McpJobBook
-from loan_desk.settings import Settings
-from tests.integration.agent_support import FAKE_KEY
 from tests.integration.conftest import Desk
 from tests.integration.job_support import open_job_desk
-from tests.support import ALICE, TINY_LOAN_SCRIPT, ZOE, free_port
+from tests.integration.site_support import PASSWORD, Site, open_site
+from tests.support import ALICE, ZOE
 from tests.support.browser import Browser
 from tests.support.desk_sign_in import headers_of, sign_in_at_the_desk
 from tests.support.fake_keycloak import FakeKeycloak
 
 pytestmark = pytest.mark.integration
 
-PASSWORD = SecretStr("FAKEFAKEFAKE")
-
-
-class Site:
-    """The running desk, and as many browsers as a test wants."""
-
-    def __init__(self, settings: Settings, desk: Desk, stack: AsyncExitStack) -> None:
-        self.settings = settings
-        self.desk = desk
-        self._stack = stack
-
-    async def browser(self, person: str | None = None) -> Browser:
-        browser = await self._stack.enter_async_context(Browser.for_desk(self.settings))
-        if person:
-            await sign_in_at_the_desk(browser, self.settings, person, password=PASSWORD)
-        return browser
-
-    @asynccontextmanager
-    async def with_other(self, **changes: object) -> AsyncGenerator["Site"]:
-        """The same people and database, at a desk with other settings."""
-        settings = self.settings.model_copy(update={"api_port": free_port(), **changes})
-        async with serve_api(settings, settings.api_port):
-            yield Site(settings, self.desk, self._stack)
-
-    async def kept(self) -> dict[str, int]:
-        """How many there are of each. The SDK also remembers for 20 minutes that a sign-in is done
-        with, which isn't counted."""
-        return {
-            "sessions": await self.desk.count("desk.web_sessions"),
-            "web tokens": await self.desk.count("desk.web_oauth_values WHERE store_key ~ 'tokens'"),
-            "agent tokens": await self.desk.count(
-                "desk.agent_oauth_values WHERE store_key ~ 'tokens'"
-            ),
-        }
-
 
 @pytest.fixture
 async def site(desk: Desk, servers: ServerUrls, keycloak: FakeKeycloak) -> AsyncGenerator[Site]:
-    settings = desk.settings.model_copy(
-        update={"api_port": free_port(), "filings_url": servers.filings}
-    )
-    async with AsyncExitStack() as stack:
-        site = Site(settings, desk, stack)
-        async with serve_api(settings, settings.api_port) as address:
-            assert settings.desk_url == address.replace("127.0.0.1", "desk.localhost")
-            yield site
+    async with open_site(desk, servers) as site:
+        yield site
 
 
 # --- What the phase is for --------------------------------------------------------------
@@ -102,14 +55,7 @@ async def test_alice_starts_a_job_in_the_browser_and_the_loan_book_records_her(
     assert browser.address == f"{site.settings.desk_url}/"
     assert "tiny-loan : waits for a worker" in browser.shows()
 
-    with ScriptedApi(ScriptedModel(read_script(TINY_LOAN_SCRIPT))) as api:
-        async with open_job_desk(site.desk) as jobs:
-            sign_ins = sign_ins_of(site.settings, "desk-agent", jobs.worker_engine).of
-            model = ModelConnection(base_url=api.url, api_key=FAKE_KEY)
-            jobs.agent = SdkAgentRunner(model, servers, sign_ins, working_folder=tmp_path / "agent")
-            jobs.book = McpJobBook(servers.loan_book, sign_ins(ALICE))
-            await jobs.work()
-
+    await site.work(servers, tmp_path)
     await browser.open(site.settings.desk_url)
     assert "waits for an approver" in browser.shows()
     assert "Started by Alice" in browser.shows()
@@ -215,11 +161,12 @@ async def test_nobody_can_touch_somebody_elses_job(site: Site) -> None:
 
 def _routes(*methods: str) -> Iterator[tuple[str, str]]:
     some_id = str(uuid4())
-    for router in (pages.router, job_routes.router):
+    for router in (pages.router, proposal_pages.router, job_routes.router, change_sets.router):
         for route in router.routes:
             assert isinstance(route, APIRoute)
             for method in (route.methods or set()) & set(methods):
-                yield method, route.path.replace("{job_id}", some_id).replace("{issuer_hash}", "x")
+                path = route.path.replace("{issuer_hash}", "x")
+                yield method, re.sub(r"\{\w+_id\}", some_id, path)
 
 
 FOR_ANYBODY = {"/", "/sign-in", "/oauth/callback"}
@@ -227,7 +174,7 @@ FOR_ANYBODY = {"/", "/sign-in", "/oauth/callback"}
 
 async def test_everything_but_the_way_in_needs_a_sign_in(site: Site) -> None:
     routes = {(m, p) for m, p in _routes("GET", "POST") if p not in FOR_ANYBODY}
-    assert len(routes) >= 12
+    assert len(routes) >= 20
     alice = await site.browser("alice")
     cookie = alice.cookie(SESSION_COOKIE)
     assert cookie is not None
@@ -248,7 +195,7 @@ async def test_the_cookie_alone_changes_nothing(site: Site) -> None:
     cookie = {"Cookie": good["Cookie"]}
     bob = headers_of(await site.browser("bob"))
     changing = set(_routes("POST"))
-    assert len(changing) == 8
+    assert len(changing) == 12
     own = {"Origin": site.settings.desk_url}
     for method, path in sorted(changing):
         for headers in (

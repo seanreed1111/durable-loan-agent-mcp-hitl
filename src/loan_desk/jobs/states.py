@@ -6,7 +6,7 @@ may make: the second one sees the state that the first one left.
 """
 
 import datetime as dt
-from collections.abc import Collection
+from collections.abc import Collection, Sequence
 from typing import Any, Literal
 from uuid import UUID
 
@@ -93,6 +93,25 @@ async def lock_job(conn: AsyncConnection, job_id: UUID, *, epoch: int | None = N
     if epoch is not None and (job.state != "running" or job.lease_epoch != epoch):
         raise LeaseLost(f"The job is {job.state} now.")
     return job
+
+
+async def jobs_without_report(conn: AsyncConnection, job: Job) -> Sequence[tuple[UUID, str]]:
+    """Those of the same loan that were cancelled or failed since a job last succeeded, each with
+    the person who started it. What they settled is settled, and nobody has reported on it."""
+    rows = await conn.execute(
+        text(
+            """
+            SELECT ended.job_id, ended.started_by FROM desk.jobs ended
+            WHERE ended.loan_id = :loan_id AND ended.state IN ('cancelled', 'failed')
+              AND NOT EXISTS (
+                SELECT FROM desk.jobs done
+                WHERE done.loan_id = ended.loan_id AND done.state = 'succeeded'
+                  AND done.updated_at > ended.created_at)
+            """
+        ),
+        {"loan_id": job.loan_id},
+    )
+    return [(row.job_id, row.started_by) for row in rows]
 
 
 async def _load(conn: AsyncConnection, job_id: UUID, locking: Literal["", "FOR UPDATE"]) -> Job:

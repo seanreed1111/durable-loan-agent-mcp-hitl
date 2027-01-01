@@ -157,7 +157,10 @@ async def test_a_proposal_from_before_sign_in_can_only_be_rejected(desk: Desk) -
 
 
 async def test_every_line_needs_a_complete_answer(desk: Desk) -> None:
-    *_, second = await desk.run_agent()
+    agreement, first, second = await desk.run_agent()
+    await desk.decide(agreement)
+    await desk.decide(first)
+    written = await desk.count("loanbook.term_versions")
     good = [approve(second, 0), approve(second, 1), approve(second, 2, MET)]
     nobody = uuid4()
     for bad in (
@@ -172,7 +175,7 @@ async def test_every_line_needs_a_complete_answer(desk: Desk) -> None:
         with pytest.raises(Refused) as refused:
             await desk.decide(second, *bad)
         assert refused.value.code == "decision_incomplete"
-    assert await desk.count("loanbook.term_versions") == 0
+    assert await desk.count("loanbook.term_versions") == written
 
 
 async def test_a_conditional_change_starts_on_the_date_the_approver_gives(desk: Desk) -> None:
@@ -185,7 +188,7 @@ async def test_a_conditional_change_starts_on_the_date_the_approver_gives(desk: 
     before = await desk.loan_book.get_terms(LOAN, MET - dt.timedelta(days=1))
     after = await desk.loan_book.get_terms(LOAN, MET)
     amounts = [str(t.value) for terms in (before, after) for t in terms if t.facility_id == "all"]
-    assert [a.split(",")[0] for a in amounts] == ["USD 5", "USD 3"]
+    assert [a.split(",")[0] for a in amounts] == ["USD 50", "USD 3"]
 
 
 async def test_a_date_that_is_too_early_is_refused_and_nothing_is_written(desk: Desk) -> None:
@@ -222,9 +225,16 @@ async def test_the_database_itself_refuses_overlapping_dates(desk: Desk) -> None
 
 
 async def test_a_stale_line_doesnt_block_the_others(desk: Desk) -> None:
+    """A line is usually marked before anybody decides on it. This one wasn't, as with a proposal
+    from before the update that brought this."""
     agreement, first, second = await desk.run_agent()
     await desk.decide(agreement)
     await desk.decide(first, reject(first, 0), approve(first, 1))
+    async with desk.owner.begin() as conn:
+        await conn.exec_driver_sql(
+            "UPDATE loanbook.proposed_changes SET status = 'pending' WHERE status = 'stale'"
+        )
+        await conn.exec_driver_sql("UPDATE loanbook.change_sets SET redo_status = 'none'")
     # Amendment 2 moves the maturity date that was just rejected. Its other lines are fine.
     (shown,) = await desk.loan_book.get_change_sets(LOAN, status="pending")
     assert shown.lines[0].old_value_status == "out_of_date"
@@ -233,6 +243,7 @@ async def test_a_stale_line_doesnt_block_the_others(desk: Desk) -> None:
     )
     assert [line.status for line in result.lines] == ["stale", "applied", "applied"]
     assert [line.term_version_id is None for line in result.lines] == [True, False, False]
+    assert result.filings_to_redo == ("amendment-2",)
     (maturity,) = [
         t
         for t in await desk.loan_book.get_terms(LOAN, dt.date(2026, 12, 28))
@@ -271,8 +282,10 @@ async def test_a_line_is_stale_once_another_job_has_changed_the_term(
 
     shown = [s for s in await desk.loan_book.get_change_sets(LOAN) if s.job_id == other.job_id]
     assert shown[0].lines[0].old_value_status == "out_of_date"
-    result = await desk.decide(other)
-    assert [line.status for line in result.lines] == ["stale"]
+    assert [line.status for line in shown[0].lines] == ["stale"]
+    with pytest.raises(Refused) as refused:
+        await desk.decide(other)
+    assert refused.value.code == "needs_redo"
 
 
 async def test_the_hash_covers_the_value_the_quote_and_the_date(desk: Desk) -> None:
