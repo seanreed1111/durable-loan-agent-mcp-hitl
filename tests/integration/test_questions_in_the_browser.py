@@ -18,7 +18,7 @@ from loan_desk.api.session import CSRF_FIELD, CSRF_HEADER
 from loan_desk.auth.oauth_apps import sign_ins_of
 from loan_desk.jobs.questions import LONGEST_NOTE
 from loan_desk.mcp_client import McpFilings, McpJobBook
-from tests.integration.agent_support import FAKE_KEY, tool_results
+from tests.integration.agent_support import COMPACT_WINDOW, FAKE_KEY, tool_results
 from tests.integration.conftest import Desk
 from tests.integration.job_support import JobDesk, open_job_desk
 from tests.integration.site_support import Site, open_site
@@ -73,7 +73,11 @@ async def agent_that(
             sign_ins = sign_ins_of(site.settings, "desk-agent", jobs.worker_engine).of
             connection = ModelConnection(base_url=api.url, api_key=FAKE_KEY)
             jobs.agent = SdkAgentRunner(
-                connection, servers, sign_ins, working_folder=folder / "agent"
+                connection,
+                servers,
+                sign_ins,
+                working_folder=folder / "agent",
+                compact_window=COMPACT_WINDOW,
             )
             jobs.book = McpJobBook(servers.loan_book, sign_ins(ALICE))
             jobs.filings = McpFilings(servers.filings, sign_ins(ALICE))

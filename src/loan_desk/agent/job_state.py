@@ -1,15 +1,17 @@
 """Where a job stands, in words for the agent.
 
-It goes into the message for each filing, and ``get_job_state`` gives it again. A new conversation
-has nothing else to go by, so it has to hold what matters: which filings are done, what was
-proposed, what a person has said no to, and what people have answered. Answers about the same loan
-from earlier jobs count as well.
+It goes into the message for each filing, and ``get_job_state`` gives it again. So does the program
+itself when a conversation was shortened. A new conversation has nothing else to go by, so it has to
+hold what matters: which filings are done, what was proposed, what a person has said no to, what
+people have answered, and what the agent has noted. Answers about the same loan from earlier jobs
+count as well. Notes are only those of this job.
 """
 
 import datetime as dt
 from collections.abc import Collection, Mapping, Sequence
 from uuid import UUID
 
+from loan_desk.agent.memory import Note, render_notes
 from loan_desk.clock import EASTERN
 from loan_desk.jobs.questions import (
     HAVE_IT,
@@ -21,11 +23,15 @@ from loan_desk.jobs.questions import (
 )
 from loan_desk.loanbook import rules
 from loan_desk.loanbook.models import CONDITIONS_NOT_MET, ChangeLine, ChangeSet
+from loan_desk.loanbook.values import TermValue
 from loan_desk.mcp_servers.filing_text import harmless
 from loan_desk.ports import Filing, JobRun, Step
 
 MAX_LENGTH = 8_000  # characters, about 2,000 tokens
-_ROOM_FOR_ANSWERS = 4_500  # of these. The longest answer takes less than half of it
+SHORTEST_MAX_LENGTH = 4_300  # with room for the longest answer there can be
+_ROOM_FOR_ANSWERS = 4_500  # of MAX_LENGTH, and as much more as the filings don't need
+_ROOM_FOR_NOTES = 1_500  # of MAX_LENGTH, and as much more as nothing else needs
+_LONGEST_VALUE = 400
 _LONGEST_WORDS_SHOWN = 800  # of a quote or a note, which grow where they have a < in them
 _LONGEST_REASON = 200
 _LONGEST_REASON_TO_ACT_ON = 2_000  # as long as a person can write one
@@ -48,30 +54,46 @@ def render_job_state(
     change_sets: Mapping[str, ChangeSet],
     current: str,
     forms: Sequence[Form] = (),
+    notes: Sequence[Note] = (),
+    *,
+    max_length: int = MAX_LENGTH,
 ) -> str:
     """``change_sets`` are the job's own, by filing, without what was withdrawn. ``forms`` are its
     open questions and all answers about the loan.
 
-    If it gets too long, the proposals of the oldest filings are left out first, and what a person
-    rejected last. Answers have room of their own. Those about the current filing go in first, and
-    then the newest.
+    If it gets too long, most of the notes are left out first, then the proposals of the oldest
+    filings, then the rest of the notes, and what a person rejected last. The list of filings
+    itself always stays. Answers get their room before any note does. Of answers and notes, those
+    about the current filing go in first, and then the newest.
+
+    ``max_length`` has to be at least SHORTEST_MAX_LENGTH, or the longest answer doesn't fit.
     """
-    answers = _render_answers([form for form in forms if form.state == "answered"], current)
     asked = {form.document_id for form in forms if form.state == "open"}
-    return (
-        _render_filings(filings, steps, change_sets, current, asked, MAX_LENGTH - len(answers))
-        + answers
-    )
+    shorter_and_shorter = _filings(filings, steps, change_sets, current, asked)
+    in_full, with_all_rejected = shorter_and_shorter[0], shorter_and_shorter[len(filings)]
+    room_for_answers = max(_ROOM_FOR_ANSWERS * max_length // MAX_LENGTH, max_length - len(in_full))
+    answered = [form for form in forms if form.state == "answered"]
+    answers = _render_answers(answered, current, room_for_answers)
+    room = max_length - len(answers)
+    at_least = min(_ROOM_FOR_NOTES * max_length // MAX_LENGTH, room - len(with_all_rejected))
+    noted = render_notes(notes, current, max(at_least, room - len(in_full)))
+    room -= len(noted)
+    told = next((text for text in shorter_and_shorter if len(text) <= room), None)
+    if told is None:
+        end = "\n(cut off here)"
+        told = shorter_and_shorter[-1][: room - len(end)] + end
+    return told + answers + noted
 
 
-def _render_filings(
+def _filings(
     filings: Sequence[Filing],
     steps: Sequence[Step],
     change_sets: Mapping[str, ChangeSet],
     current: str,
     asked: Collection[str],
-    max_length: int,
-) -> str:
+) -> Sequence[str]:
+    """In full, and then shorter and shorter. First the proposals of one filing after the other are
+    left out, but for what a person rejected, and then that as well."""
     by_id = {step.document_id: step for step in steps}
     parts = [
         _Part(
@@ -83,27 +105,26 @@ def _render_filings(
         )
         for filing in filings
     ]
-    text = ""
-    for left_out in range(len(parts) + 1):
+    texts: list[str] = []
+    for left_out in range(2 * len(parts) + 1):
         lines = ["Where the job stands:"]
         for number, part in enumerate(parts):
-            lines += part.lines(is_short=number < left_out)
+            lines += part.lines(
+                is_short=number < left_out, is_shortest=number < left_out - len(parts)
+            )
         if left_out:
             lines.append("Some proposals are left out here. get_change_sets shows them.")
-        text = "\n".join(lines)
-        if len(text) <= max_length:
-            return text
-    end = "\n(cut off here)"
-    return text[: max_length - len(end)] + end
+        texts.append("\n".join(lines))
+    return texts
 
 
-def _render_answers(answered: Sequence[Form], current: str) -> str:
+def _render_answers(answered: Sequence[Form], current: str, room: int) -> str:
     if not answered:
         return ""
     newest_first = sorted(
         answered, key=lambda f: (f.document_id == current, f.answered_at), reverse=True
     )
-    room = _ROOM_FOR_ANSWERS - len(f"\n\n{ANSWERS}\n- 1000000 older answers are left out.")
+    room -= len(f"\n\n{ANSWERS}\n- 1000000 older answers are left out.")
     shown: dict[UUID, str] = {}
     for form in newest_first:
         words = render_answer(form)
@@ -156,7 +177,12 @@ def _short(words: str, longest: int = _LONGEST_WORDS_SHOWN) -> str:
     return line if len(line) <= longest else f"{line[:longest]}..."
 
 
-def render_redo(run: JobRun, document_id: str, everything: Sequence[ChangeSet]) -> str | None:
+def render_redo(
+    run: JobRun,
+    document_id: str,
+    everything: Sequence[ChangeSet],
+    longest_reason: int = _LONGEST_REASON_TO_ACT_ON,
+) -> str | None:
     """What is left to do for a filing that was proposed before, by this job or by one that ended
     too early. None for a filing that nobody has decided on yet, which is gone through as a whole.
 
@@ -194,7 +220,7 @@ def render_redo(run: JobRun, document_id: str, everything: Sequence[ChangeSet]) 
                 alone[_term(line)] = "kept as it is"
     lines = [
         DO_AGAIN,
-        *(f"- {_words(line, _LONGEST_REASON_TO_ACT_ON)}" for line in again.values()),
+        *(f"- {_words(line, longest_reason)}" for line in again.values()),
     ]
     if not again:
         lines.append("- nothing that is known")
@@ -235,8 +261,10 @@ class _Part:
         self._is_current = filing.document_id == current
         self._is_asked = is_asked
 
-    def lines(self, *, is_short: bool) -> list[str]:
+    def lines(self, *, is_short: bool, is_shortest: bool) -> list[str]:
         lines = [f"- {self._filing.document_id}: {self._stands()}"]
+        if is_shortest:
+            return lines
         for line in self._change_set.lines if self._change_set else ():
             if line.status == "rejected" or not is_short:
                 lines.append(f"    {_words(line)}")
@@ -260,18 +288,24 @@ class _Part:
         return stands
 
 
+def render_value(value: TermValue) -> str:
+    """It can hold words of the filing, or words that a filing has got the agent to write."""
+    return f"<value>{_short(str(value), _LONGEST_VALUE)}</value>"
+
+
 def _words(line: ChangeLine, longest_reason: int = _LONGEST_REASON) -> str:
+    """What is proposed, in one line. Only a person's reason can be in it outside a tag."""
     when = f"from {line.effective_from}" if line.effective_from else "once its conditions are met"
-    said = f"{line.term_key} ({line.facility_id}): {line.new_value}, {when}"
+    said = f"{line.term_key} ({line.facility_id}): {render_value(line.new_value)}, {when}"
     if line.status == "rejected":
         reason = " ".join((line.reject_reason or "no reason given").split())
         if reason == CONDITIONS_NOT_MET:
             reason = "its conditions won't be met"
         if len(reason) > longest_reason:
             reason = f"{reason[:longest_reason]}..."
-        said += f". Rejected: {reason}"
+        said += f". Rejected: {harmless(reason)}"
     elif line.status == "stale":
         said += ". Out of date: what it builds on has changed"
     elif line.status != "pending":
         said += f". {line.status.capitalize()}"
-    return harmless(" ".join(said.split()))
+    return said

@@ -15,8 +15,9 @@ from claude_agent_sdk import InMemorySessionStore, SessionStore
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
+from loan_desk.agent.memory import NewNote, Note, check_room
 from loan_desk.agent.session_store import PostgresSessionStore, has_messages
-from loan_desk.jobs import forms
+from loan_desk.jobs import forms, notes
 from loan_desk.jobs.events import add_event
 from loan_desk.jobs.questions import FacilityChoice, Form, Question
 from loan_desk.jobs.spend import SpendLimits, record_use
@@ -298,6 +299,16 @@ class PostgresJobRecord:
     async def forms(self) -> Sequence[Form]:
         return await write(self._engine, lambda conn: forms.known_to(conn, self._job))
 
+    async def save_note(self, document_id: str, note: NewNote) -> None:
+        async def save(conn: AsyncConnection) -> None:
+            await self._lock(conn)
+            await notes.save_note(conn, self._job.job_id, document_id, note)
+
+        await write(self._engine, save)
+
+    async def notes(self) -> Sequence[Note]:
+        return await write(self._engine, lambda conn: notes.notes_of(conn, self._job.job_id))
+
     async def model_used(self, use: ModelUse) -> None:
         job_id, attempt = self._job.job_id, self._job.attempts + 1
         # Written down first, and also for a job that somebody else has by now: it has been used.
@@ -319,6 +330,7 @@ class MemoryJobRecord:
         self.transcripts: SessionStore = InMemorySessionStore()
         self._steps: dict[str, Step] = {}
         self._session: UUID | None = None
+        self._notes: dict[str, Note] = {}
 
     async def plan(self, filings: Sequence[Filing]) -> None:
         ordered = {f.document_id: Step(document_id=f.document_id, state="pending") for f in filings}
@@ -365,6 +377,16 @@ class MemoryJobRecord:
 
     async def forms(self) -> Sequence[Form]:
         return ()
+
+    async def save_note(self, document_id: str, note: NewNote) -> None:
+        check_room(await self.notes(), note)
+        self._notes.pop(note.key, None)  # so that it is the newest
+        self._notes[note.key] = Note(
+            **note.model_dump(), document_id=document_id, saved_at=dt.datetime.now(dt.UTC)
+        )
+
+    async def notes(self) -> Sequence[Note]:
+        return list(self._notes.values())
 
     async def model_used(self, use: ModelUse) -> None: ...
 

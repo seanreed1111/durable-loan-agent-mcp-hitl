@@ -34,6 +34,7 @@ def _options(folder: Path, checkpoint: Checkpoint | None = None) -> ClaudeAgentO
         transcripts=InMemorySessionStore(),
         working_folder=Path("/work"),
         config_folder=folder,
+        compact_window=100_000,
     )
 
 
@@ -98,6 +99,12 @@ def test_the_five_minute_cache_is_asked_for_and_every_tool_is_listed(tmp_path: P
     env = _options(tmp_path).env
     assert env["FORCE_PROMPT_CACHING_5M"] == "1"
     assert env["ENABLE_TOOL_SEARCH"] == "false"
+
+
+def test_a_conversation_is_as_long_as_the_setting_says(tmp_path: Path) -> None:
+    env = _options(tmp_path).env
+    assert env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] == "100000"
+    assert env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] == "1"
 
 
 def test_the_launcher_passes_on_what_it_knows_and_nothing_else(

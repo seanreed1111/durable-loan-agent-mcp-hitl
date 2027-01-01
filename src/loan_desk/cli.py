@@ -136,6 +136,7 @@ async def run_worker(settings: Settings, model: ModelConnection) -> None:
             ServerUrls(filings=settings.filings_url, loan_book=settings.loanbook_url),
             sign_ins,
             working_folder=settings.agent_folder,
+            compact_window=settings.compact_window_tokens,
             faults=faults,
         )
         jobs = JobWorker(
@@ -218,6 +219,7 @@ async def _run_the_demo(
             ServerUrls(filings=filings, loan_book=loan_book),
             lambda _: sign_in,
             working_folder=settings.agent_folder,
+            compact_window=settings.compact_window_tokens,
         )
         loop = FilingLoop(
             agent,

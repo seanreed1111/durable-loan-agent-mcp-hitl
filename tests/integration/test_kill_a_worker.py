@@ -13,16 +13,17 @@ from typing import Any
 
 import pytest
 
+from loan_desk.agent.compaction import PUT_BACK
 from loan_desk.agent.options import ServerUrls
-from loan_desk.agent.scripted import ScriptedModel
-from loan_desk.agent.scripted_api import Block, Request, ScriptedApi
+from loan_desk.agent.scripted import Script, ScriptedModel, asks_for_summary, read_script
+from loan_desk.agent.scripted_api import Block, CountTokens, Request, ScriptedApi, count_tokens
 from loan_desk.loanbook.models import ChangeSet
 from loan_desk.settings import FaultPoint
-from tests.integration.agent_support import begins_with, blocks
+from tests.integration.agent_support import FullAfter, added_text, begins_with, blocks
 from tests.integration.conftest import Desk
 from tests.integration.job_support import JobDesk, open_job_desk
 from tests.integration.running import Running, start_module
-from tests.support import FERRY, LOAN, both_scripts
+from tests.support import FERRY, LOAN, TINY_LOAN_SCRIPT, both_scripts
 from tests.support.sign_ins import let_agent_work_for
 
 pytestmark = pytest.mark.integration
@@ -96,6 +97,7 @@ class Model:
     def __init__(self) -> None:
         self.follow = ScriptedModel(*both_scripts())
         self.before: Callable[[Request], None] = lambda _: None
+        self.tokens: CountTokens = count_tokens
 
     def __call__(self, request: Request) -> list[Block]:
         self.before(request)
@@ -112,7 +114,7 @@ async def workers(
     desk: Desk, servers: ServerUrls, model: Model, tmp_path: Path
 ) -> AsyncGenerator[Workers]:
     await let_agent_work_for(desk.settings, "alice")
-    with ScriptedApi(model) as api:
+    with ScriptedApi(model, lambda request, turn: model.tokens(request, turn)) as api:
         async with open_job_desk(desk) as jobs:
             workers = Workers(jobs, servers, api, tmp_path)
             yield workers
@@ -169,6 +171,79 @@ async def test_a_job_whose_worker_is_killed_ends_like_any_other(
     assert [_content(s) for s in found] == [_content(s) for s in clean]
     if (point, document_id) == ("before_checkpoint", "amendment-2"):
         assert len(workers.api.requests) == asked  # all was submitted, so nobody asks the model
+
+
+async def test_a_worker_that_is_killed_before_a_compaction(workers: Workers, model: Model) -> None:
+    """The next one gets a conversation that is too long already, and shortens it itself."""
+    model.tokens = FullAfter("mcp__loanbook__propose_changes", "amendment-1")
+    victim = await workers.start_first_and_hold_it("during_compaction")
+    await _killed_and_finished(workers, victim, lambda: victim.has_said("held_by_a_fault"))
+
+
+@pytest.mark.parametrize("has_summary", [False, True])
+async def test_a_worker_that_is_killed_in_the_middle_of_a_compaction(
+    workers: Workers, model: Model, has_summary: bool
+) -> None:
+    """While the model writes the summary, or right after it, before the model has done anything
+    with what the program put back."""
+    model.tokens = FullAfter("mcp__loanbook__propose_changes", "amendment-1")
+    held, release = asyncio.Event(), asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    def hold(request: Request) -> None:
+        is_it = (
+            any(PUT_BACK in text for text in added_text(request))
+            if has_summary
+            else asks_for_summary(request)
+        )
+        if is_it and not held.is_set():
+            loop.call_soon_threadsafe(held.set)
+            asyncio.run_coroutine_threadsafe(release.wait(), loop).result()
+
+    model.before = hold
+    try:
+        victim = await workers.start_first()
+        await _killed_and_finished(workers, victim, held.is_set)
+    finally:
+        release.set()
+
+
+async def _killed_and_finished(
+    workers: Workers, victim: Running, is_there: Callable[[], bool]
+) -> None:
+    jobs = workers.jobs
+    job = await jobs.started()
+    await workers.until(is_there)
+    await workers.start_second()
+    await victim.kill()
+    done = await jobs.until(job, "waiting_for_person", "failed")
+    assert (done["problem"], done["waiting_for"]) == (None, ["approval"])
+    assert [f["attempts"] for f in done["filings"]] == [1, 2, 1]
+    found = await jobs.desk.loan_book.get_change_sets(LOAN)
+    clean = await jobs.desk.run_agent()
+    assert [_content(s) for s in found] == [_content(s) for s in clean]
+
+
+async def test_a_note_survives_the_worker_that_saved_it_and_is_there_once(
+    workers: Workers, model: Model
+) -> None:
+    """It dies before the agent hears that the note is saved."""
+    first, second, third = read_script(TINY_LOAN_SCRIPT).filings
+    longer = second.model_copy(update={"reads": ("2",)})
+    model.follow = ScriptedModel(Script(filings=(first, longer, third)))
+    victim = await workers.start_first_and_hold_it("after_note")
+    await _killed_and_finished(workers, victim, lambda: victim.has_said("held_by_a_fault"))
+    rows = await workers.jobs.desk.rows("SELECT note_key, note FROM desk.job_notes")
+    assert [tuple(row.values()) for row in rows] == [
+        ("read-amendment-1-1", "Read, nothing tracked: 2")
+    ]
+    noted = "- read-amendment-1-1 (from amendment-1): <note>Read, nothing tracked: 2</note>"
+    (again,) = [
+        text
+        for text in added_text(workers.api.requests[-1])
+        if text.startswith("Work through this filing.") and "begun before" in text
+    ]
+    assert noted in again.splitlines()
 
 
 async def test_a_question_survives_the_worker_that_asked_it(workers: Workers) -> None:

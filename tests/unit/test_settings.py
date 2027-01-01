@@ -106,6 +106,13 @@ def test_a_busy_worker_isnt_taken_for_dead_nor_a_dead_one_for_busy(
         )
 
 
+def test_a_conversation_cant_be_shorter_than_claude_code_allows() -> None:
+    assert Settings(_env_file=None).compact_window_tokens == 100_000
+    for value in (99_999, 1_000_001, 0):
+        with pytest.raises(ValidationError):
+            Settings.model_validate({"compact_window_tokens": value})
+
+
 def test_a_fault_needs_its_own_switch() -> None:
     settings = Settings(_env_file=None)
     assert (settings.allows_fault_injection, settings.fault_point) == (False, None)

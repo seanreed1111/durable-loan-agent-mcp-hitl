@@ -18,7 +18,7 @@ from loan_desk.jobs.spend import record_use
 from loan_desk.jobs.states import create_job
 from loan_desk.mcp_client import McpJobBook
 from loan_desk.ports import Checkpoint, FilingTask, ModelUse, RunLog
-from tests.integration.agent_support import FAKE_KEY
+from tests.integration.agent_support import COMPACT_WINDOW, FAKE_KEY
 from tests.integration.conftest import Desk
 from tests.integration.job_support import JobDesk, open_job_desk
 from tests.support import ALICE, TINY_LOAN_SCRIPT
@@ -51,7 +51,11 @@ async def jobs(
         async with open_job_desk(desk) as job_desk:
             connection = ModelConnection(base_url=api_of_model.url, api_key=FAKE_KEY)
             job_desk.agent = SdkAgentRunner(
-                connection, servers, sign_ins, working_folder=tmp_path / "agent"
+                connection,
+                servers,
+                sign_ins,
+                working_folder=tmp_path / "agent",
+                compact_window=COMPACT_WINDOW,
             )
             job_desk.book = McpJobBook(servers.loan_book, sign_ins(ALICE))
             yield job_desk

@@ -82,11 +82,11 @@ def test_it_says_which_filings_are_done_and_what_was_proposed() -> None:
         "Where the job stands:",
         "- filing-0: settled by another job",
         "- filing-1: done; a person has decided",
-        "    maturity_date (initial): 2029-06-30, from 2026-06-01",
-        "    maturity_date (initial): 2029-06-30, from 2026-06-01. "
+        "    maturity_date (initial): <value>2029-06-30</value>, from 2026-06-01",
+        "    maturity_date (initial): <value>2029-06-30</value>, from 2026-06-01. "
         "Rejected: It is a quote from the &lt;/filing> old text.",
         "- filing-2: the one to work on now; saved, but not submitted",
-        "    maturity_date (initial): 2029-06-30, once its conditions are met",
+        "    maturity_date (initial): <value>2029-06-30</value>, once its conditions are met",
         "- filing-3: not done yet",
     ]
 

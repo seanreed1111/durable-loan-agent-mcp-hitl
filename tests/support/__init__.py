@@ -4,6 +4,7 @@ import datetime as dt
 import socket
 from pathlib import Path
 
+from loan_desk.agent.memory import NewNote
 from loan_desk.agent.scripted import Script, read_script
 from loan_desk.jobs.questions import Question
 from loan_desk.loan_file import LoanFile, read_loan_file
@@ -37,6 +38,9 @@ class AnythingGoes:
 
     async def job_state(self) -> str:
         return "Where the job stands: this is a test."
+
+    async def save_note(self, note: NewNote) -> str:
+        return f"Saved as {note.key}."
 
     async def finish_filing(self, document_id: str) -> str:
         return f"{document_id} is done."

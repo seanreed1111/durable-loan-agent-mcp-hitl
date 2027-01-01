@@ -66,12 +66,14 @@ class SdkAgentRunner:
         sign_ins: Callable[[Actor], TokenSource],
         *,
         working_folder: Path,
+        compact_window: int,
         faults: Faults | None = None,
     ) -> None:
         self._model = model
         self._servers = servers
         self._sign_ins = sign_ins
         self._working_folder = working_folder
+        self._compact_window = compact_window
         self._faults = faults
 
     async def work_on(
@@ -102,6 +104,7 @@ class SdkAgentRunner:
                 transcripts=log.transcripts,
                 working_folder=self._working_folder,
                 config_folder=Path(config_folder),
+                compact_window=self._compact_window,
                 max_usd=max_usd,
                 hooks=hooks_that_hold(self._faults, task) if self._faults else None,
             )

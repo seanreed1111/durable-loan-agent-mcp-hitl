@@ -1,4 +1,4 @@
-"""The agent's third server: where the job stands, the checkpoint after each filing, and questions.
+"""The agent's third server: where the job stands, its notes, the checkpoint, and questions.
 
 It runs inside the worker and not over HTTP, because all it touches is the worker's own job. So it
 needs no header that says which job a call is for.
@@ -12,6 +12,7 @@ from mcp_types import ToolAnnotations
 from pydantic import ValidationError
 
 from loan_desk import __version__
+from loan_desk.agent.memory import LONGEST_NOTE, MOST_NOTES, CannotNote, NewNote
 from loan_desk.jobs.questions import (
     LONGEST_QUOTE,
     LONGEST_WHY,
@@ -65,11 +66,27 @@ ASK_PERSON = {
     "additionalProperties": False,
 }
 
+SAVE_NOTE = {
+    "type": "object",
+    "properties": {
+        "key": {
+            "type": "string",
+            "description": "A short name for it, in small letters, digits and hyphens, such as "
+            "read-amendment-3. A note that has this key already is replaced.",
+        },
+        "text": {"type": "string", "description": f"At most {LONGEST_NOTE} characters."},
+    },
+    "required": ["key", "text"],
+    "additionalProperties": False,
+}
+
 
 def job_server(checkpoint: Checkpoint) -> McpSdkServerConfig:
     @tool(
         "get_job_state",
-        "Where this job stands: the filings that are done and left, and what was proposed.",
+        "Where this job stands: the filing that you are working on and what to do about it, the "
+        "filings that are done and left, what was proposed, what people have answered, and your "
+        "notes.",
         {},
         annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False),
     )
@@ -94,6 +111,29 @@ def job_server(checkpoint: Checkpoint) -> McpSdkServerConfig:
             return _says(str(error)) | {"is_error": True}
 
     @tool(
+        "save_note",
+        "Keep something for the rest of this job, such as which sections of a long filing you have "
+        "read and what they say about a tracked term. You get your notes again when the "
+        f"conversation is shortened, and with every filing. At most {MOST_NOTES} in a job. Safe "
+        "to repeat.",
+        SAVE_NOTE,
+        annotations=ToolAnnotations(
+            read_only_hint=False,
+            destructive_hint=False,
+            idempotent_hint=True,
+            open_world_hint=False,
+        ),
+    )
+    async def save_note(arguments: dict[str, Any]) -> dict[str, Any]:
+        written = in_every_text(as_written, arguments)  # a < comes as &lt; if it is a filing's
+        try:
+            return _says(await checkpoint.save_note(NewNote.model_validate(written)))
+        except ValidationError as error:
+            return _says(f"This note can't be saved. {_wrong_in(error)}") | {"is_error": True}
+        except CannotNote as error:
+            return _says(str(error)) | {"is_error": True}
+
+    @tool(
         "ask_person",
         "Ask a person what only a person can settle. The filing then waits for the answer, and you "
         "get it again later. If people have answered the same question before, you get that answer "
@@ -112,15 +152,20 @@ def job_server(checkpoint: Checkpoint) -> McpSdkServerConfig:
         try:
             return _says(await checkpoint.ask_person(document_id, Question.model_validate(asked)))
         except ValidationError as error:
-            wrong = "; ".join(
-                f"{'.'.join(str(part) for part in each['loc']) or 'question'}: {each['msg']}"
-                for each in error.errors(include_input=False, include_url=False)
-            )
-            return _says(f"This question can't be asked. {wrong}") | {"is_error": True}
+            return _says(f"This question can't be asked. {_wrong_in(error)}") | {"is_error": True}
         except (CannotAsk, ToolCallFailed) as error:
             return _says(harmless(str(error))) | {"is_error": True}
 
-    return create_sdk_mcp_server("job", __version__, [get_job_state, finish_filing, ask_person])
+    return create_sdk_mcp_server(
+        "job", __version__, [get_job_state, finish_filing, save_note, ask_person]
+    )
+
+
+def _wrong_in(error: ValidationError) -> str:
+    return "; ".join(
+        f"{'.'.join(str(part) for part in each['loc']) or 'question'}: {each['msg']}"
+        for each in error.errors(include_input=False, include_url=False)
+    )
 
 
 def _says(text: str) -> dict[str, Any]:

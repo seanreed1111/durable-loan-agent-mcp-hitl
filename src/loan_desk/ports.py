@@ -14,6 +14,7 @@ from claude_agent_sdk import SessionStore
 from pydantic import BaseModel, ConfigDict, SecretStr
 from sqlalchemy.ext.asyncio import AsyncConnection
 
+from loan_desk.agent.memory import NewNote, Note
 from loan_desk.auth.scopes import ServerName
 from loan_desk.filings.redlines import Run, current_text
 from loan_desk.jobs.questions import FacilityChoice, Form, Question
@@ -336,7 +337,14 @@ class Checkpoint(Protocol):
         """
         ...
 
-    async def job_state(self) -> str: ...
+    async def job_state(self) -> str:
+        """Which filing the agent is working on, what to do about it now, and where the job stands.
+        All that somebody who knows nothing of the conversation needs in order to go on."""
+        ...
+
+    async def save_note(self, note: NewNote) -> str:
+        """Keep a note of the agent for the rest of the job. Safe to repeat. Raises CannotNote."""
+        ...
 
     async def finish_filing(self, document_id: str) -> str:
         """Mark a filing as done, if the loan book has a proposal for it. Safe to repeat.
@@ -405,6 +413,16 @@ class JobRecord(RunLog, Protocol):
 
     async def forms(self) -> Sequence[Form]:
         """The job's open questions, and the answers about its loan, the newest last."""
+        ...
+
+    async def save_note(self, document_id: str, note: NewNote) -> None:
+        """Keep a note for this job. One with the same key is replaced. Safe to repeat.
+
+        Raises CannotNote."""
+        ...
+
+    async def notes(self) -> Sequence[Note]:
+        """Of this job alone, the oldest first."""
         ...
 
     async def drop(self, document_id: str) -> None:

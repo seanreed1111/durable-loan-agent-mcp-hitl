@@ -14,13 +14,22 @@ waits for the answer too, and the job doesn't fail over it.
 """
 
 import asyncio
+import re
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from uuid import UUID
 
 import structlog
 
-from loan_desk.agent.job_state import render_answer, render_job_state, render_redo
+from loan_desk.agent.job_state import (
+    MAX_LENGTH,
+    SHORTEST_MAX_LENGTH,
+    render_answer,
+    render_job_state,
+    render_redo,
+)
+from loan_desk.agent.memory import NewNote, Note
+from loan_desk.agent.prompts import reminder
 from loan_desk.agent.runner import AgentStopped, TryFailed
 from loan_desk.jobs.faults import Faults
 from loan_desk.jobs.questions import FacilityChoice, Form, Question
@@ -43,6 +52,13 @@ MAX_ATTEMPTS = 5
 # For a filing after one that waits for an answer. It gets all of its tries back with the answer.
 TRIES_BEHIND_A_QUESTION = 2
 STOP_AFTER_SECONDS = 20 * 60.0  # for one try at one filing
+# Claude Code passes on no more than 10,000 characters after a compaction, and a few words of its
+# own are among them.
+LONGEST_REMINDER = 9_500
+_ROOM_FOR_ITS_BEGINNING = LONGEST_REMINDER - SHORTEST_MAX_LENGTH - 2
+# How many characters of each reason for a rejection. The first number with which they all fit.
+_REASONS_IN_IT = (2_000, 1_000, 500, 250, 100)
+_BEYOND_16_BITS = re.compile("[\U00010000-\U0010ffff]")
 
 logger = structlog.get_logger()
 
@@ -56,6 +72,7 @@ class _Standing:
     settled: Collection[str]  # filings that another job is done with
     everything: Sequence[ChangeSet]  # of every job for this loan
     forms: Sequence[Form]  # the job's open questions, and what people have answered about the loan
+    notes: Sequence[Note]  # of the agent, in this job
 
     @property
     def submitted(self) -> Mapping[str, ChangeSet]:
@@ -121,6 +138,7 @@ class FilingLoop:
                 for form in await self.record.forms()
                 if form.state == "open" or await self._holds(form)
             ],
+            notes=await self.record.notes(),
         )
 
     async def _holds(self, form: Form) -> bool:
@@ -199,12 +217,12 @@ class FilingLoop:
             s.model_copy(update={"state": "running"}) if s.document_id == name else s
             for s in now.steps
         ]
-        checkpoint = _LoanBookCheckpoint(self, run, filings, name)
+        checkpoint = _LoanBookCheckpoint(self, run, filings, filing)
         task = FilingTask(
             run=run,
             filing=filing,
             session=session,
-            job_state=render_job_state(filings, steps, now.own, name, now.forms),
+            job_state=render_job_state(filings, steps, now.own, name, now.forms, now.notes),
             problem=step.problem,
             is_first_try=step.attempts == 0,
             redo=render_redo(run, name, now.everything),
@@ -246,12 +264,13 @@ class _LoanBookCheckpoint:
     """A Checkpoint for one filing. It believes the loan book and not the agent."""
 
     def __init__(
-        self, loop: FilingLoop, run: JobRun, filings: Sequence[Filing], current: str
+        self, loop: FilingLoop, run: JobRun, filings: Sequence[Filing], filing: Filing
     ) -> None:
         self._loop = loop
         self._run = run
         self._filings = filings
-        self._current = current
+        self._filing = filing
+        self._current = filing.document_id
         self._has_asked = False
 
     async def why_not_propose(self, document_id: str) -> str | None:
@@ -270,7 +289,54 @@ class _LoanBookCheckpoint:
 
     async def job_state(self) -> str:
         now = await self._loop._look(self._run)
-        return render_job_state(self._filings, now.steps, now.own, self._current, now.forms)
+        begins = ""
+        for longest_reason in _REASONS_IN_IT:
+            redo = (
+                None
+                if self._current in now.submitted
+                else render_redo(self._run, self._current, now.everything, longest_reason)
+            )
+            begins = reminder(self._run.loan_id, self._filing, self._what_next(now), redo)
+            if len(begins) <= _ROOM_FOR_ITS_BEGINNING:
+                break
+        else:
+            end = "\n(cut off here. get_change_sets shows all of it)"
+            begins = begins[: _ROOM_FOR_ITS_BEGINNING - len(end)] + end
+        room = LONGEST_REMINDER - len(begins) - 2
+        stands = render_job_state(
+            self._filings,
+            now.steps,
+            now.own,
+            self._current,
+            now.forms,
+            now.notes,
+            max_length=min(MAX_LENGTH, room),
+        )
+        # Claude Code counts a character such as an emoji as two.
+        return _BEYOND_16_BITS.sub("\N{REPLACEMENT CHARACTER}", f"{begins}\n\n{stands}")
+
+    def _what_next(self, now: _Standing) -> str:
+        is_blocked = any(s.document_id == self._current and s.state == "blocked" for s in now.steps)
+        if self._has_asked and not is_blocked:
+            return (
+                "You have asked a person about it, and by now there is an answer. Stop, and you "
+                "get this filing again with that."
+            )
+        if is_blocked:
+            return (
+                "You have asked a person about it, so it waits for the answer. Don't propose or "
+                "submit anything for it now. Say in one sentence what you asked, and stop."
+            )
+        if self._current in now.submitted:
+            return (
+                "Your proposal for it is submitted. Call finish_filing if you haven't yet, say in "
+                "one sentence what you did, and stop."
+            )
+        return "It isn't done yet, so go on with it."
+
+    async def save_note(self, note: NewNote) -> str:
+        await self._loop.record.save_note(self._current, note)
+        return f"Saved as {note.key}. Go on."
 
     async def ask_person(self, document_id: str, question: Question) -> str:
         if document_id != self._current:

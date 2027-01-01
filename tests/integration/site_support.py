@@ -14,7 +14,7 @@ from loan_desk.api.app import serve_api
 from loan_desk.auth.oauth_apps import sign_ins_of
 from loan_desk.mcp_client import McpJobBook
 from loan_desk.settings import Settings
-from tests.integration.agent_support import FAKE_KEY
+from tests.integration.agent_support import COMPACT_WINDOW, FAKE_KEY
 from tests.integration.conftest import Desk
 from tests.integration.job_support import open_job_desk
 from tests.support import ALICE, both_scripts, free_port
@@ -63,7 +63,11 @@ class Site:
                 sign_ins = sign_ins_of(self.settings, "desk-agent", jobs.worker_engine).of
                 model = ModelConnection(base_url=api.url, api_key=FAKE_KEY)
                 jobs.agent = SdkAgentRunner(
-                    model, servers, sign_ins, working_folder=folder / "agent"
+                    model,
+                    servers,
+                    sign_ins,
+                    working_folder=folder / "agent",
+                    compact_window=COMPACT_WINDOW,
                 )
                 jobs.book = McpJobBook(servers.loan_book, sign_ins(ALICE))
                 await jobs.work()
