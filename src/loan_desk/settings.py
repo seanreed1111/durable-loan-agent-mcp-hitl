@@ -5,6 +5,7 @@ variables: ruff's banned-api rule and ``tests/unit/test_no_env_access.py`` fail 
 anything does. Tests build their own ``Settings`` with keyword arguments.
 """
 
+import datetime as dt
 from decimal import Decimal
 from pathlib import Path
 from typing import Annotated, Literal
@@ -15,7 +16,9 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from loan_desk.auth.scopes import ClientId
 
 ModelSource = Literal["scripted", "local", "claude"]
-FaultPoint = Literal["before_proposal", "after_proposal", "before_checkpoint", "between_filings"]
+FaultPoint = Literal[
+    "before_proposal", "after_proposal", "before_checkpoint", "between_filings", "after_decision"
+]
 Usd = Annotated[Decimal, Field(gt=0, max_digits=8, decimal_places=2)]
 TokensKey = Annotated[SecretStr, Field(min_length=32)]
 
@@ -51,6 +54,12 @@ class Settings(BaseSettings):
     allows_self_approval: bool = Field(
         default=False,
         description="Lets the person whose job proposed a change also approve it.",
+    )
+    approval_ttl_hours: int = Field(
+        default=72,
+        ge=1,
+        le=24 * 365,
+        description="How long a proposal waits for a decision before an approver has to renew it.",
     )
 
     agent_folder: Path = Field(
@@ -98,7 +107,7 @@ class Settings(BaseSettings):
     )
     loanbook_url: str = Field(
         default="http://127.0.0.1:8102/mcp",
-        description="Where the worker finds the loan book server.",
+        description="Where the job API and the worker find the loan book server.",
     )
 
     # Only rows of the real Claude count towards these. The free runs never reach them.
@@ -126,12 +135,15 @@ class Settings(BaseSettings):
         default=5, ge=1, description="Tries at one filing before the job fails."
     )
 
-    # For the tests that kill a worker. A fault holds it at one point, so the kill hits there.
+    # For the tests that kill a worker or the job API. A fault holds it at one point, so the kill
+    # hits there.
     allows_fault_injection: bool = Field(
         default=False, description="Lets a fault fire. Without it, the settings refuse one."
     )
     fault_point: FaultPoint | None = Field(
-        default=None, description="Where a job's first run is held, for a test to kill it there."
+        default=None,
+        description="Where a job's first run is held, for a test to kill it there. The job API has "
+        "one such point: after_decision.",
     )
     fault_document_id: str | None = Field(
         default=None, description="At which filing. By default the first one that gets there."
@@ -206,6 +218,10 @@ class Settings(BaseSettings):
         if value is not None and value == info.data.get("agent_tokens_key"):
             raise ValueError("has to differ from DESK_AGENT_TOKENS_KEY, which the worker has")
         return value
+
+    @property
+    def approval_ttl(self) -> dt.timedelta:
+        return dt.timedelta(hours=self.approval_ttl_hours)
 
     @property
     def desk_url(self) -> str:

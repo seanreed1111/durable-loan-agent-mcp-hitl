@@ -37,7 +37,7 @@ from tests.support import ALICE, BOB, LOAN, TINY_LOAN_SCRIPT, FixedClock
 
 pytestmark = pytest.mark.integration
 
-BOBS_LINES = read_script(TINY_LOAN_SCRIPT).filings[2].lines[:1]
+BOBS_FIRST, BOBS_LINES = (f.lines[:1] for f in read_script(TINY_LOAN_SCRIPT).filings[1:])
 FILINGS = ["credit-agreement", "amendment-1", "amendment-2"]
 
 
@@ -483,7 +483,8 @@ async def test_what_somebody_else_proposed_under_the_jobs_id_isnt_the_jobs(
     lets it stop a cancel."""
     job = await jobs.started()
     names = (BOB, id_of(job), LOAN)
-    await jobs.desk.loan_book.submit_change_set(*names, "amendment-1", has_no_changes=True)
+    await jobs.desk.loan_book.propose_changes(*names, "amendment-1", BOBS_FIRST)
+    await jobs.desk.loan_book.submit_change_set(*names, "amendment-1")
     await jobs.desk.loan_book.propose_changes(*names, "amendment-2", BOBS_LINES)
     agent.first = {"amendment-2": [AgentStopped("It can't go on.")]}
     await jobs.work()
@@ -494,7 +495,7 @@ async def test_what_somebody_else_proposed_under_the_jobs_id_isnt_the_jobs(
     assert {(s.proposed_by, s.document_id, s.status) for s in sets} == {
         (ALICE.subject, "credit-agreement", "withdrawn"),
         (ALICE.subject, "amendment-1", "withdrawn"),
-        (BOB.subject, "amendment-1", "no_changes"),
+        (BOB.subject, "amendment-1", "pending"),
         (BOB.subject, "amendment-2", "draft"),
     }
 

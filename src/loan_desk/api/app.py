@@ -8,6 +8,7 @@ whose script comes from another website. To a browser these are two sites, so th
 anything in the name of whoever is signed in. A program such as curl can use either.
 """
 
+import asyncio
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from urllib.parse import urlsplit
@@ -21,20 +22,24 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.responses import Response
 
 from loan_desk import __version__
-from loan_desk.api import jobs, pages
-from loan_desk.api.desk import Desk
+from loan_desk.api import change_sets, jobs, page_layout, pages, proposal_pages
+from loan_desk.api.desk import Approvals, Desk
 from loan_desk.api.reception import Reception
-from loan_desk.api.session import NotMeant, NotSignedIn, Sessions
+from loan_desk.api.session import NotMeant, NotSignedIn, Session, Sessions
 from loan_desk.auth.login import Login
-from loan_desk.auth.oauth_apps import sign_ins_of
+from loan_desk.auth.oauth_apps import StoredTokenSource, sign_ins_of
+from loan_desk.auth.scopes import READ_SCOPE, Scope
 from loan_desk.auth.verifier import KeycloakRefuses, KeycloakUnreachable, SigningKeys
 from loan_desk.clock import SystemClock
 from loan_desk.db import open_engine
 from loan_desk.jobs.control import KeyReused, LoanIsBusy, NotYours
+from loan_desk.jobs.decisions import Deliverer
+from loan_desk.jobs.faults import Faults
 from loan_desk.jobs.queue import ProcrastinateQueue
 from loan_desk.jobs.spend import SpendLimitReached, SpendLimits
 from loan_desk.jobs.states import MoveRefused, NoSuchJob
-from loan_desk.mcp_client import McpFilings, ToolCallFailed
+from loan_desk.loanbook.models import Refused
+from loan_desk.mcp_client import McpApprovalBook, McpFilings, ToolCallFailed
 from loan_desk.mcp_servers.serving import HOST, allowed_hosts, listen
 from loan_desk.ports import RoleMissing, SignInNeeded
 from loan_desk.settings import DESK_NAME, Settings
@@ -53,21 +58,24 @@ STATUS = {
     SpendLimitReached: 409,
 }
 DOCUMENTATION = ("/docs", "/redoc")
-FOR_EVERY_ADDRESS = ("/healthz", "/jobs", "/openapi.json")
+AS_JSON = ("/jobs", "/change-sets")
+FOR_EVERY_ADDRESS = ("/healthz", "/openapi.json", *AS_JSON)
 
 
 def create_app(desk: Desk, *, issuer: str, container_name: str | None = None) -> FastAPI:
     app = FastAPI(
         title="Loan amendment desk",
         version=__version__,
-        description="Start a job that reads a loan's filings and proposes changes. Nothing is "
-        f"written to the loan until a person approves it. Sign in at {desk.url} first: every "
-        "request here needs the cookie of that session.",
+        description="Start a job that reads a loan's filings and proposes changes, and decide on "
+        "what it proposes. Nothing is written to the loan until a person approves it. Sign in at "
+        f"{desk.url} first: every request here needs the cookie of that session.",
     )
     app.state.desk = desk
     app.include_router(jobs.router)
+    app.include_router(change_sets.router)
     app.include_router(pages.router)
-    page_headers = pages.page_headers(issuer)
+    app.include_router(proposal_pages.router)
+    page_headers = page_layout.page_headers(issuer)
 
     @app.middleware("http")
     async def keep_the_two_addresses_apart(
@@ -98,9 +106,9 @@ def create_app(desk: Desk, *, issuer: str, container_name: str | None = None) ->
 
     async def explain(request: Request, error: Exception) -> Response:
         status = next(status for kind, status in STATUS.items() if isinstance(error, kind))
-        if request.url.path.startswith("/jobs"):
+        if request.url.path.startswith(AS_JSON):
             return JSONResponse({"detail": str(error)}, status_code=status)
-        return pages.signed_out_page(error, status=status)
+        return page_layout.signed_out_page(error, status=status)
 
     for kind in STATUS:
         app.add_exception_handler(kind, explain)
@@ -114,11 +122,19 @@ def create_app(desk: Desk, *, issuer: str, container_name: str | None = None) ->
             headers={"Location": other},
         )
 
-    @app.exception_handler(ToolCallFailed)
-    async def server_is_down(_: Request, error: ToolCallFailed) -> JSONResponse:
-        logger.warning("filings_server_failed", problem=str(error))
+    @app.exception_handler(Refused)
+    async def refused(_: Request, error: Refused) -> JSONResponse:
         return JSONResponse(
-            {"detail": "The filings server doesn't answer. Try again in a moment."}, status_code=503
+            {"detail": str(error), "code": error.code}, status_code=change_sets.status_of(error)
+        )
+
+    @app.exception_handler(ToolCallFailed)
+    async def server_is_down(request: Request, error: ToolCallFailed) -> JSONResponse:
+        asked = "filings" if request.url.path.startswith("/jobs") else "loan book"
+        logger.warning("server_failed", server=asked, problem=str(error))
+        return JSONResponse(
+            {"detail": f"The {asked} server doesn't answer. Try again in a moment."},
+            status_code=503,
         )
 
     @app.exception_handler(KeycloakRefuses)
@@ -146,6 +162,28 @@ def open_desk(settings: Settings, engine: AsyncEngine) -> Desk:
         agent=agent.app,
         stores=(agent.store, web.store),
     )
+
+    def approvals(session: Session) -> Approvals:
+        def sign_in(needs: frozenset[Scope] | None = None) -> StoredTokenSource:
+            return StoredTokenSource(
+                web.app,
+                session.person,
+                "desk-web",
+                settings,
+                keys,
+                SystemClock(),
+                account=session.session_key,
+                needs=needs,
+            )
+
+        url = settings.loanbook_url
+        to_decide = sign_in()
+        return Approvals(
+            reads=McpApprovalBook(url, sign_in(frozenset({READ_SCOPE["loanbook"]}))),
+            decides=McpApprovalBook(url, to_decide),
+            to_decide=to_decide,
+        )
+
     return Desk(
         url=settings.desk_url,
         engine=engine,
@@ -156,6 +194,9 @@ def open_desk(settings: Settings, engine: AsyncEngine) -> Desk:
         is_still_known=reception.is_still_known,
         filings=lambda person: McpFilings(settings.filings_url, agent.of(person)),
         agent_sign_ins=agent.of,
+        approvals=approvals,
+        allows_self_approval=settings.allows_self_approval,
+        faults=Faults.of(settings),
     )
 
 
@@ -166,11 +207,13 @@ async def serve_api(
     async with open_engine(settings, "desk_api") as engine:
         async with engine.connect() as conn:  # a wrong password shows now, not at a request
             await conn.execute(text("SELECT FROM desk.web_sessions LIMIT 1"))
-        app = create_app(
-            open_desk(settings, engine),
-            issuer=settings.sign_in_issuer,
-            container_name=container_name,
-        )
+        desk = open_desk(settings, engine)
+        app = create_app(desk, issuer=settings.sign_in_issuer, container_name=container_name)
         port = settings.api_port if port is None else port
-        async with listen(app, port, container_name=container_name, path="") as url:
-            yield url
+        delivering = asyncio.create_task(Deliverer(engine, desk.queue, desk.book_for).run_forever())
+        try:
+            async with listen(app, port, container_name=container_name, path="") as url:
+                yield url
+        finally:
+            delivering.cancel()
+            await asyncio.gather(delivering, return_exceptions=True)

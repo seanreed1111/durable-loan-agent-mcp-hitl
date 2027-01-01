@@ -36,7 +36,10 @@ class NewJob(BaseModel):
 
 class FilingProgress(BaseModel):
     document_id: str
-    state: Literal["not_started", "started", "submitted"]
+    state: Literal["not_started", "started", "submitted", "again"] = Field(
+        description="`again` means that it was submitted once, and part of it has to be proposed "
+        "again: a person rejected it, or what it builds on has changed."
+    )
     changes: int | None = Field(description="How many changes the agent proposed.")
     attempts: int = Field(description="Tries so far. A worker that was killed used one up.")
     problem: str | None = Field(description="Why the last try didn't finish it.")
@@ -54,6 +57,15 @@ class Spend(BaseModel):
     usd_counted: Decimal = Field(description="The part that counts towards the spending limits.")
 
 
+class NotWritten(BaseModel):
+    """A change that a person rejected for good, or that came too late."""
+
+    document_id: str
+    term: str
+    value: str
+    why: str
+
+
 class JobView(BaseModel):
     job_id: UUID
     loan_id: str
@@ -68,6 +80,9 @@ class JobView(BaseModel):
     filings: list[FilingProgress] = Field(
         description="The filings that weren't settled before this job, in order. Empty until a "
         "worker has looked at the loan."
+    )
+    not_written: list[NotWritten] = Field(
+        description="What the agent proposed in vain, once the job has succeeded."
     )
     last_event_no: int
     spend: Spend
@@ -201,11 +216,21 @@ async def _reading(desk: Desk) -> AsyncGenerator[AsyncConnection]:
 async def _view_on(conn: AsyncConnection, desk: Desk, job_id: UUID) -> JobView:
     job = await find_job(conn, job_id)
     events = await events_after(conn, job_id)
+    was_done = {
+        event.details["document_id"]: event.kind == "filing_reopened"
+        for event in events
+        if event.kind in ("filing_submitted", "filing_reopened")
+    }
+    again = {document_id for document_id, is_open in was_done.items() if is_open}
     return JobView(
         **job.model_dump(include=_SHOWN),
         started_by=job.started_by_name,
         started_by_id=job.started_by,
-        filings=[progress(step) for step in await load_steps(conn, job_id)],
+        filings=[
+            progress(step, is_again=step.document_id in again)
+            for step in await load_steps(conn, job_id)
+        ],
+        not_written=events[-1].details.get("not_written", ()),
         last_event_no=events[-1].event_no,
         spend=await _spend(conn, desk, job),
     )
@@ -223,10 +248,10 @@ _SHOWN = {
 }
 
 
-def progress(step: Step) -> FilingProgress:
-    begun = "started" if step.attempts else "not_started"
+def progress(step: Step, *, is_again: bool = False) -> FilingProgress:
+    left = "again" if is_again else "started" if step.attempts else "not_started"
     return FilingProgress(
-        state="submitted" if step.state == "done" else begun, **step.model_dump(exclude={"state"})
+        state="submitted" if step.state == "done" else left, **step.model_dump(exclude={"state"})
     )
 
 

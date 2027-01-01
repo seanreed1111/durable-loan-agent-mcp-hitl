@@ -142,18 +142,27 @@ def test_the_person_who_started_the_job_cant_review_it(
     assert seeded("demo review --as ALICE", APPROVE_ALL)[0] == 0
 
 
-def test_rejecting_a_line_and_what_builds_on_it(seeded: Shell) -> None:
+def test_a_rejected_line_goes_back_to_the_agent(seeded: Shell) -> None:
+    """The scripted agent makes this mistake on purpose: it reads 5,000,000 as 50,000,000."""
     seeded("demo run")
-    code, shown = seeded(
-        "demo review --as Dana",
-        "a\na\na\ny\n" + "r\n\nNot signed.\na\ny\n" + "a\na\nr\nConditions not met.\ny\n",
-    )
+    code, shown = seeded("demo review --as Dana", "a\na\nr\n\nA zero too many.\ny\n")
     assert code == 0
+    assert "New value     USD 50,000,000" in shown
     assert "A rejection needs a reason." in shown
-    assert "so this line can't be written" in " ".join(shown.split())
-    assert "1 approved, 1 rejected." in shown
-    assert "Not written: Maturity date." in shown
-    assert "2027-01-16" in seeded("loan terms --as-of 2026-12-28")[1]
+    assert "2 approved, 1 rejected." in shown
+    assert "Done: 1 filing decided." in shown
+    assert "credit-agreement goes back to the agent, for what you rejected." in shown
+    assert "amendment-1 waits until credit-agreement is settled." in shown
+    assert "amendment-2 goes back to the agent, because what it builds on has changed." in shown
+    assert "a decision that you could make now" in seeded("demo review --as Dana")[1]
+
+    assert "1 proposed change, waiting for a person" in seeded("demo run")[1]
+    code, shown = seeded("demo review --as Dana", "a\ny\n" + "a\na\ny\n" + "a\na\nn\ny\n")
+    assert code == 0
+    assert "New value     USD 5,000,000" in shown
+    assert "never because its conditions won't be met" in shown
+    assert "Done: 3 filings decided." in shown
+    assert "USD 5,000,000" in seeded("loan terms --as-of 2026-12-28")[1]
 
 
 def test_a_date_that_is_too_early_is_asked_for_again(seeded: Shell) -> None:

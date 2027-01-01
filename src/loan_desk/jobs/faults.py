@@ -1,8 +1,9 @@
-"""Stops a worker at a chosen point, so that a test can kill it exactly there.
+"""Stops a worker or the job API at a chosen point, so that a test can kill it exactly there.
 
 A fault only holds the worker: it stays at that point and does nothing more. The kill comes from
-outside, with a real SIGKILL, and the worker can't tell that it is coming. A fault only fires in a
-job's first run, or the worker that takes over would be held as well.
+outside, with a real SIGKILL, and the program can't tell that it is coming. A fault only fires in a
+job's first run, or the worker that takes over would be held as well. In the job API it only fires
+in the request of whoever decides, and not when somebody else finishes the work.
 
 ``DESK_ALLOWS_FAULT_INJECTION`` has to be true, or the settings refuse to load with a fault in them.
 """
@@ -10,6 +11,7 @@ job's first run, or the worker that takes over would be held as well.
 import asyncio
 from collections.abc import Mapping
 from dataclasses import dataclass
+from uuid import UUID
 
 import structlog
 from claude_agent_sdk import HookMatcher
@@ -43,11 +45,13 @@ class Faults:
 
     async def reach(self, point: FaultPoint, run: JobRun, document_id: str) -> None:
         """Doesn't come back if this is where the worker should be held."""
-        if point != self.point or run.epoch != 1 or self.document_id not in (None, document_id):
+        if run.epoch == 1:
+            await self.hold(point, document_id, job_id=run.job_id)
+
+    async def hold(self, point: FaultPoint, document_id: str, *, job_id: UUID | None) -> None:
+        if point != self.point or self.document_id not in (None, document_id):
             return
-        logger.warning(
-            "held_by_a_fault", point=point, job_id=str(run.job_id), document_id=document_id
-        )
+        logger.warning("held_by_a_fault", point=point, job_id=str(job_id), document_id=document_id)
         await asyncio.sleep(_HELD_FOR_SECONDS)
 
 

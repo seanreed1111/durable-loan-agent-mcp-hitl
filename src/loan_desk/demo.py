@@ -6,13 +6,14 @@ a filing goes through ``printable``, so it can't send control codes to the appro
 
 import datetime as dt
 import textwrap
-import unicodedata
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable, Sequence
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 from loan_desk.clock import show_time
 from loan_desk.jobs.filing_loop import FilingLoop
+from loan_desk.loanbook import rules
 from loan_desk.loanbook.models import (
+    CONDITIONS_NOT_MET,
     Actor,
     ChangeLine,
     ChangeSet,
@@ -24,6 +25,7 @@ from loan_desk.loanbook.models import (
     Refused,
 )
 from loan_desk.ports import ApprovalBook, JobRun, LoanBook
+from loan_desk.printable import printable
 
 Ask = Callable[[str], str]
 Say = Callable[[str], None]
@@ -37,16 +39,6 @@ class ReviewStopped(Exception):
 def demo_job_id(loan_id: str) -> UUID:
     """The same for every demo run of a loan, so running it again repeats the job."""
     return uuid5(NAMESPACE_URL, f"loan-desk/demo/{loan_id}")
-
-
-def printable(raw: object) -> str:
-    """One line of visible text: no control codes and no invisible formatting characters."""
-    visible = (
-        " " if character.isspace() else character
-        for character in str(raw)
-        if character.isspace() or not unicodedata.category(character).startswith("C")
-    )
-    return " ".join("".join(visible).split())
 
 
 def _field(name: str, value: object) -> str:
@@ -86,14 +78,21 @@ async def run_agent(loop: FilingLoop, analyst: Actor, loan_id: str, say: Say) ->
         state = STATES.get(change_set.status, change_set.status)
         say(f"  {printable(change_set.document_id):<18}{changes}, {state}")
     if any(change_set.status == "pending" for change_set in change_sets):
-        say("Nothing is written until a person approves it: desk demo review --as NAME")
+        say(
+            "Nothing is written until a person approves it, in the browser or with "
+            "desk demo review --as NAME"
+        )
 
 
 # --- desk demo review -------------------------------------------------------------------
 
 
+Decide = Callable[[ChangeSet, Decision], Awaitable[DecisionResult]]
+
+
 async def review(
     loan_book: ApprovalBook,
+    decide: Decide,
     approver: Actor,
     loan_id: str,
     ask: Ask,
@@ -101,11 +100,15 @@ async def review(
     *,
     allows_self_approval: bool = False,
 ) -> None:
-    """Show each pending proposal, oldest filing first, and send in what the approver decides."""
+    """Show each proposal that can be decided on, oldest filing first, and send in the answers."""
     say(f"Reviewing as {printable(approver.name)}, who has signed in.")
     decided = 0
-    while pending := await loan_book.get_change_sets(loan_id, status="pending"):
-        change_set = pending[0]  # read again every time: a decision can change what comes next
+    # Read again every time: a decision can change what comes next.
+    while waiting := await _still_open(loan_book, loan_id):
+        ready = [s for s in waiting if s.status == "pending" and not rules.needs_redo(s)]
+        if not ready or ready[0].held_up_by:
+            break
+        change_set = ready[0]
         if change_set.proposed_by == approver.subject and not allows_self_approval:
             # The loan book refuses this too. Saying so now saves answering every line first.
             raise Refused(
@@ -113,7 +116,7 @@ async def review(
                 f"{approver.name} started the job that proposed this, so someone else has to "
                 "review it.",
             )
-        _show_proposal(change_set, len(pending), say)
+        _show_proposal(change_set, len(ready), say)
         answers = tuple(_ask_about(line, ask, say) for line in change_set.lines)
         say("")
         say(_summary(change_set, answers))
@@ -122,8 +125,8 @@ async def review(
             continue
         assert change_set.payload_sha256 is not None  # every pending set has one
         try:
-            result = await loan_book.decide_change_set(
-                approver,
+            result = await decide(
+                change_set,
                 Decision(
                     change_set_id=change_set.change_set_id,
                     payload_sha256=change_set.payload_sha256,
@@ -141,8 +144,28 @@ async def review(
     say(
         f"Done: {_count(decided, 'filing')} decided. See the result: desk loan terms"
         if decided
+        else "Nothing is waiting for a decision that you could make now."
+        if waiting
         else "Nothing is waiting for a decision."
     )
+    for change_set in waiting:
+        say(f"  {printable(change_set.document_id)} {_why_not_now(change_set)}.")
+
+
+async def _still_open(loan_book: ApprovalBook, loan_id: str) -> Sequence[ChangeSet]:
+    latest = rules.latest(await loan_book.get_change_sets(loan_id))
+    still_open = [s for s in latest if rules.is_undecided(s) or rules.needs_redo(s)]
+    return sorted(still_open, key=lambda s: s.document_order)
+
+
+def _why_not_now(change_set: ChangeSet) -> str:
+    if change_set.status == "decided":
+        return "goes back to the agent, for what you rejected"
+    if rules.needs_redo(change_set):
+        return "goes back to the agent, because what it builds on has changed"
+    if change_set.status == "expired":
+        return "ran out. An approver can renew it in the browser"
+    return f"waits until {printable(change_set.held_up_by[0])} is settled"
 
 
 def _show_proposal(change_set: ChangeSet, waiting: int, say: Say) -> None:
@@ -166,7 +189,16 @@ def _ask_about(line: ChangeLine, ask: Ask, say: Say) -> LineDecision:
     if line.quotes_deleted_text:
         say(_field("", "This is deleted text: the filing strikes out words in it."))
     say(_field("Agent says", line.agent_reason))
-    if _choose(ask, "  Approve or reject? [a/r, q to stop] ", ("a", "r")) == "r":
+    question, choices = "  Approve or reject? [a/r, q to stop] ", ("a", "r")
+    if line.is_conditional:
+        question = "  Approve, reject, or never because its conditions won't be met? [a/r/n, q] "
+        choices = ("a", "r", "n")
+    answer = _choose(ask, question, choices)
+    if answer == "n":
+        return LineDecision(
+            change_id=line.change_id, is_approved=False, reject_reason=CONDITIONS_NOT_MET
+        )
+    if answer == "r":
         while not (reason := printable(ask("  Why? "))):
             say("  A rejection needs a reason.")
         return LineDecision(change_id=line.change_id, is_approved=False, reject_reason=reason)

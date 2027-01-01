@@ -209,3 +209,14 @@ class McpApprovalBook(_McpChangeSets):
             decision=json.loads(decision.model_dump_json()),
         )
         return DecisionResult.model_validate(answer)
+
+    async def renew_change_set(self, actor: Actor, change_set_id: UUID) -> ChangeSet:
+        answer = await _call(
+            self._url,
+            "loanbook",
+            self._tokens,
+            "renew_change_set",
+            actor=actor,
+            change_set_id=str(change_set_id),
+        )
+        return ChangeSet.model_validate(answer)

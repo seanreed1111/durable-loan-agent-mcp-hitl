@@ -1,6 +1,10 @@
-"""A database from phase 4, with jobs from before anybody could sign in, after the upgrade."""
+"""Databases from earlier phases, after the upgrade: from phase 4, with jobs from before anybody
+could sign in, and from phase 7, with proposals from before they ran out.
+"""
 
+import datetime as dt
 from collections.abc import Generator
+from contextlib import contextmanager
 from uuid import UUID, uuid4
 
 import pytest
@@ -9,9 +13,10 @@ from psycopg import sql
 
 from loan_desk.db import _alembic_config, database_url, migrate, open_engine
 from loan_desk.filings.load import load_filings, read_filings
+from loan_desk.loanbook.models import LineDecision
 from loan_desk.loanbook.seed import seed_loan
 from loan_desk.settings import Settings
-from tests.integration.conftest import Desk, _connect
+from tests.integration.conftest import Desk, _connect, decision_on
 from tests.integration.job_support import open_job_desk
 from tests.support import LOAN, tiny_loan
 
@@ -21,11 +26,23 @@ pytestmark = pytest.mark.integration
 @pytest.fixture
 def phase_4(template: Settings) -> Generator[Settings]:
     """An empty database, as version 0004 left it."""
+    with _old_database(template, "0004") as settings:
+        yield settings
+
+
+@pytest.fixture
+def phase_7(template: Settings) -> Generator[Settings]:
+    with _old_database(template, "0006") as settings:
+        yield settings
+
+
+@contextmanager
+def _old_database(template: Settings, version: str) -> Generator[Settings]:
     name = f"desk_test_{uuid4().hex[:12]}"
     with _connect(template, "postgres") as admin:
         admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
     settings = template.model_copy(update={"db_name": name})
-    command.upgrade(_alembic_config(database_url(settings, "desk_owner")), "0004")
+    command.upgrade(_alembic_config(database_url(settings, "desk_owner")), version)
     yield settings
     with _connect(template, "postgres") as admin:
         admin.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(name)))
@@ -97,7 +114,9 @@ async def test_a_job_from_before_keeps_what_it_has_done(phase_4: Settings) -> No
             )
             assert step["change_set_id"] == again
             # Its proposals aren't in this loan book, so a new run makes them all again.
-            assert (await jobs.post(f"/jobs/{job}/resume")).status_code == 202
+            # It waited for an approver, who has nothing to approve, so it goes on by itself.
+            assert shown["state"] == "queued"
+            await jobs.reconciler().reconcile()
             await jobs.work()
             now = await jobs.get(f"/jobs/{job}")
             assert now["waiting_for"] == ["approval"]
@@ -133,3 +152,100 @@ async def test_a_job_of_a_typed_name_is_over(phase_4: Settings) -> None:
                 assert event["kind"] == "cancelled"
                 assert "typed name" in event["details"]["reason"]
             await jobs.started()  # the loan is free again
+
+
+# --- From phase 7 -----------------------------------------------------------------------
+
+JOB_OF_ALICE = OLD_JOB.replace("'typed:alice'", "'id-of-alice'")
+LOAN_BOOK = (
+    *("loans", "facilities", "term_definitions", "change_sets", "proposed_facilities"),
+    *("proposed_changes", "term_versions"),
+)
+
+
+def _copy_loan_book(now: Settings, old: Settings) -> None:
+    """Into tables that don't have the new columns yet, and without what only the new rules do."""
+    with _connect(now, now.db_name) as source, _connect(old, old.db_name) as target:
+        target.execute("SET session_replication_role = replica")  # no triggers
+        for table in LOAN_BOOK:
+            rows = target.execute(
+                "SELECT column_name FROM information_schema.columns WHERE table_schema = 'loanbook'"
+                " AND table_name = %s AND is_generated = 'NEVER' ORDER BY ordinal_position",
+                (table,),
+            )
+            columns = sql.SQL(", ").join(sql.Identifier(row[0]) for row in rows)
+            name = sql.Identifier("loanbook", table)
+            with (
+                source.cursor().copy(
+                    sql.SQL("COPY (SELECT {} FROM {}) TO STDOUT").format(columns, name)
+                ) as read,
+                target.cursor().copy(
+                    sql.SQL("COPY {} ({}) FROM STDIN").format(name, columns)
+                ) as write,
+            ):
+                for block in read:
+                    write.write(block)
+        target.execute("UPDATE loanbook.change_sets SET redo_status = 'none', expires_at = NULL")
+        target.execute(
+            "UPDATE loanbook.proposed_changes SET status = 'pending' WHERE status = 'stale'"
+        )
+
+
+@pytest.mark.parametrize("had_decided", ["nothing", "no to a whole filing", "everything"])
+async def test_proposals_from_before_they_ran_out(
+    desk: Desk, phase_7: Settings, had_decided: str
+) -> None:
+    agreement, first, second = await desk.run_agent()
+    if had_decided == "no to a whole filing":
+        no = [
+            LineDecision(change_id=x.change_id, is_approved=False, reject_reason="No.")
+            for x in agreement.lines
+        ]
+        await desk.decide(agreement, *no)
+    elif had_decided == "everything":
+        await desk.decide(agreement)
+        await desk.decide(first)
+        met = {"effective_from": dt.date(2026, 8, 15)}
+        lines = decision_on(second).lines
+        await desk.decide(second, *lines[:2], lines[2].model_copy(update=met))
+    _copy_loan_book(desk.settings, phase_7)
+    with _connect(phase_7, phase_7.db_name) as owner:
+        owner.execute(JOB_OF_ALICE, {"job": desk.job_id, **WAITS})
+        owner.execute(
+            "INSERT INTO desk.job_events (job_id, event_no, kind, details) "
+            "VALUES (%s, 1, 'waiting_for_person', '{}')",
+            (desk.job_id,),
+        )
+    await migrate(phase_7)
+    async with open_engine(phase_7, "desk_owner") as owner:
+        await load_filings(owner, LOAN, read_filings(tiny_loan()))
+        async with (
+            open_engine(phase_7, "loanbook_app") as app,
+            open_job_desk(Desk(phase_7, app, owner)) as jobs,
+        ):
+            job = f"/jobs/{desk.job_id}"
+            if had_decided == "nothing":
+                assert (await jobs.get(job))["state"] == "waiting_for_person"
+                for change_set in await jobs.desk.loan_book.get_change_sets(LOAN):
+                    assert change_set.expires_at is not None
+                    left = change_set.expires_at - dt.datetime.now(dt.UTC)
+                    assert dt.timedelta(hours=71) < left <= dt.timedelta(hours=72)
+                assert (await jobs.decide(agreement)).status_code == 200
+                return
+            assert (await jobs.get(job))["state"] == "queued"
+            assert (await jobs.kinds(job)) == ["waiting_for_person", "queued"]
+            await jobs.reconciler().reconcile()
+            await jobs.work()
+            now = await jobs.get(job)
+            if had_decided == "everything":
+                assert now["state"] == "succeeded"
+                return
+            # Those lines go back to the agent. It only has something better for one of them.
+            assert now["waiting_for"] == ["approval"]
+            again = await jobs.latest("credit-agreement")
+            assert [(x.term_key, x.status) for x in again.lines] == [
+                ("minimum_liquidity", "pending")
+            ]
+            for name in ("credit-agreement", "amendment-1", "amendment-2"):
+                answer = await jobs.decide(await jobs.latest(name))
+                assert answer.status_code == 200, answer.text

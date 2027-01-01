@@ -1,4 +1,5 @@
-"""Jobs on the whole Compose stack, as somebody with curl would use it after signing in.
+"""Jobs on the whole Compose stack, as somebody with curl would use it after signing in, and the
+pages on which bob decides.
 
 It needs a stack with the tiny loan and no job yet:
 
@@ -8,14 +9,17 @@ It needs a stack with the tiny loan and no job yet:
     uv run pytest -m compose
 """
 
+import asyncio
+
 import httpx2
 import pytest
 
-from tests.e2e.stack import client_of, follow, run, start
+from loan_desk.settings import Settings
+from tests.e2e.stack import follow, run, start
+from tests.support.browser import Browser
+from tests.support.desk_sign_in import sign_in_at_the_desk
 
 pytestmark = pytest.mark.compose
-
-APPROVE_ALL = "a\na\na\ny\n" + "a\na\ny\n" + "a\na\na\n2026-08-15\ny\n"
 
 
 def test_start_poll_cancel_and_approve(client: httpx2.Client) -> None:
@@ -34,10 +38,38 @@ def test_start_poll_cancel_and_approve(client: httpx2.Client) -> None:
     assert len(withdrawn["details"]["document_ids"]) == 3
 
     job = start(client).headers["Location"]
-    follow(client, job, "waiting_for_person")
-    client_of("bob").close()  # so that the review has his sign-in
-    review = run("desk", "demo", "review", "--as", "bob", typed=APPROVE_ALL)
-    assert "Done: 3 filings decided." in review
-    assert client.post(f"{job}/resume").status_code == 202
-    follow(client, job, "succeeded")
+    seen = len(follow(client, job, "waiting_for_person"))
+    asyncio.run(_approve_all_but_the_mistake(Settings()))
+    seen += len(follow(client, job, "waiting_for_person", after=seen))  # nobody resumed it
+    (again,) = client.get("/change-sets", params={"status": "pending"}).json()[:1]
+    assert (again["job_id"], again["rework_no"]) == (job.removeprefix("/jobs/"), 1)
+    assert again["lines"][0]["new_value"]["amount"] == "5000000"
+    asyncio.run(_approve_everything(Settings()))
+    follow(client, job, "succeeded", after=seen)
+    assert client.get(job).json()["not_written"] == []
     assert "by bob, " in run("desk", "loan", "terms")
+
+
+async def _approve_all_but_the_mistake(settings: Settings) -> None:
+    """As bob, in the browser. The third line of the agreement has a zero too many."""
+    async with Browser.for_desk(settings) as bob:
+        await sign_in_at_the_desk(bob, settings, "bob")
+        await bob.open(f"{settings.desk_url}/proposals")
+        await bob.follow("credit-agreement")
+        assert "USD 50,000,000" in bob.shows()
+        answers = bob.choices("approve")
+        *_, wrong = answers
+        answers |= {wrong: "reject", wrong.replace("answer", "reason"): "A zero too many."}
+        await bob.press("Record my decision", **answers)
+        assert "2 written, 1 rejected, decided by bob" in bob.shows()
+
+
+async def _approve_everything(settings: Settings) -> None:
+    async with Browser.for_desk(settings) as bob:
+        await sign_in_at_the_desk(bob, settings, "bob")
+        for filing in ("credit-agreement", "amendment-1", "amendment-2"):
+            await bob.open(f"{settings.desk_url}/proposals")
+            await bob.follow(filing)
+            dates = dict.fromkeys(bob.fields("date"), "2026-08-15")
+            await bob.press("Record my decision", **bob.choices("approve"), **dates)
+            assert "written, decided by bob" in bob.shows()

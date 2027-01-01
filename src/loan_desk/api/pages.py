@@ -1,12 +1,9 @@
-"""The desk in a browser: one page, and the way in and out.
+"""The desk in a browser: the way in and out, and the page with the jobs.
 
-The page is plain HTML with forms, and has no script. Everything that varies goes through
-``Markup.format``, which escapes it. A form changes something and then sends the browser back to
-the page, so that loading it again repeats nothing.
+A form changes something and then sends the browser back to the page, so that loading it again
+repeats nothing. The proposals have pages of their own, in ``proposal_pages.py``.
 """
 
-import base64
-import hashlib
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Annotated
 from uuid import UUID, uuid4
@@ -20,6 +17,7 @@ from starlette.responses import Response
 
 from loan_desk.api.desk import Desk
 from loan_desk.api.jobs import JobView, cancel_for, newest_jobs, resume_for, start_for
+from loan_desk.api.page_layout import button, notice, page, signed_out_page, who
 from loan_desk.api.reception import AskAgain
 from loan_desk.api.session import CSRF_FIELD, SESSION_COOKIE, Session, SignedIn
 from loan_desk.auth.login import PENDING_LASTS, SignInRefused
@@ -31,6 +29,7 @@ from loan_desk.jobs.states import MoveRefused, NoSuchJob
 from loan_desk.loanbook.models import Id
 from loan_desk.mcp_client import ToolCallFailed
 from loan_desk.ports import RoleMissing, SignInNeeded
+from loan_desk.printable import printable
 
 logger = structlog.get_logger()
 router = APIRouter(include_in_schema=False)
@@ -38,7 +37,6 @@ router = APIRouter(include_in_schema=False)
 PENDING_COOKIE = "desk_sign_in"
 PENDING_PATH = "/oauth"  # so that no other request carries it
 JOBS_SHOWN = 20
-LOOK_AGAIN_SECONDS = 3
 
 # What a form can run into that the person can read and do something about.
 PROBLEMS: dict[type[Exception], int] = {
@@ -55,79 +53,14 @@ PROBLEMS: dict[type[Exception], int] = {
     ToolCallFailed: 503,
 }
 
-STYLE = """
-body { font: 16px/1.5 system-ui, sans-serif; max-width: 46rem; margin: 2rem auto; padding: 0 1rem;
-       color: #1d2530; background: #fff; }
-h1 { font-size: 1.5rem; } h2 { font-size: 1.15rem; margin-top: 2rem; }
-form { display: inline; } input { font: inherit; padding: .3rem .5rem; }
-button, .button { font: inherit; padding: .35rem .8rem; border: 1px solid #2a5bd7; color: #2a5bd7;
-       background: #fff; border-radius: .3rem; cursor: pointer; text-decoration: none; }
-.first { background: #2a5bd7; color: #fff; }
-.job { border-top: 1px solid #d5dbe3; padding: .8rem 0; } .job p { margin: .2rem 0; }
-.quiet { color: #55606e; font-size: .9rem; }
-.notice { border-left: .3rem solid #c77700; background: #fff7e8; padding: .6rem .9rem; }
-@media (prefers-color-scheme: dark) {
-  body { color: #e4e8ee; background: #14181e; } button, .button { background: #14181e;
-  color: #8fb0ff; border-color: #8fb0ff; } .first { background: #2a5bd7; color: #fff; }
-  .job { border-color: #333c48; } .quiet { color: #a3adba; } .notice { background: #2b2414; }
-  input { background: #1d232b; color: inherit; border: 1px solid #4a5563; } }
-"""
-STYLE_HASH = base64.b64encode(hashlib.sha256(STYLE.encode()).digest()).decode()
-
-_PAGE = Markup(
-    """<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><title>Loan amendment desk</title>
-<meta name="viewport" content="width=device-width">{again}<style>{style}</style></head>
-<body><h1>Loan amendment desk</h1>
-{body}
-</body></html>
-"""
+_SIGNING_OUT = Markup(
+    '<p class="quiet">Signing out also ends what you let the agent do. A job of yours that '
+    "isn't finished then waits until you are back.</p>\n"
 )
-
-
-def page_headers(issuer: str) -> dict[str, str]:
-    """No script, no picture and nothing from elsewhere, and nobody can put the page in a frame. A
-    form may only go to the desk, which can send the browser on to Keycloak."""
-    keycloak = "/".join(issuer.split("/")[:3])
-    return {
-        "Content-Security-Policy": f"default-src 'none'; style-src 'sha256-{STYLE_HASH}'; "
-        f"form-action 'self' {keycloak}; frame-ancestors 'none'; base-uri 'none'",
-        # Not no-referrer: with that, the browser wouldn't say either where a form came from.
-        "Referrer-Policy": "same-origin",
-        "Cache-Control": "no-store",
-    }
 
 
 def _desk(request: Request) -> Desk:
     return request.app.state.desk
-
-
-def _page(body: Markup, *, status: int = 200, looks_again: bool = False) -> HTMLResponse:
-    again = Markup('<meta http-equiv="refresh" content="{}">').format(LOOK_AGAIN_SECONDS)
-    return HTMLResponse(
-        _PAGE.format(again=again if looks_again else "", style=Markup(STYLE), body=body),
-        status_code=status,
-    )
-
-
-def _notice(words: object) -> Markup:
-    return Markup('<p class="notice">{}</p>\n').format(words)
-
-
-def signed_out_page(problem: object = None, *, status: int = 200) -> HTMLResponse:
-    return _page(
-        Markup("{}{}").format(
-            _notice(problem) if problem else "",
-            Markup(
-                "<p>An agent reads a loan's filings and proposes changes. Nothing is written to "
-                "the loan until a person approves it.</p>\n"
-                '<p><a class="button first" href="/sign-in">Sign in</a></p>\n'
-                '<p class="quiet">You go to Keycloak for this, and it asks for your password. The '
-                "desk never sees it.</p>"
-            ),
-        ),
-        status=status,
-    )
 
 
 # --- In and out -------------------------------------------------------------------------
@@ -281,34 +214,14 @@ async def _home(
     token = desk.sessions.csrf_token(request.cookies.get(SESSION_COOKIE, ""))
     jobs = await newest_jobs(desk, JOBS_SHOWN)
     body = Markup("{}{}{}<h2>Jobs</h2>\n{}").format(
-        _who(session, token),
-        _notice(problem) if problem else "",
+        who(session, token) + _SIGNING_OUT,
+        notice(problem) if problem else "",
         await _start_form(desk, session, token),
         _job_list(jobs, session, token),
     )
     is_moving = any(job.state in ("queued", "running") for job in jobs)
     # Not after a problem: the page that comes next wouldn't say it any more.
-    return _page(body, status=status or 200, looks_again=is_moving and not problem)
-
-
-def _button(
-    action: str, label: str, token: str, *, first: bool = False, **fields: object
-) -> Markup:
-    hidden = Markup("").join(
-        Markup('<input type="hidden" name="{}" value="{}">').format(name, value)
-        for name, value in {CSRF_FIELD: token, **fields}.items()
-    )
-    return Markup('<form method="post" action="{}">{}<button{}>{}</button></form>\n').format(
-        action, hidden, Markup(' class="first"') if first else "", label
-    )
-
-
-def _who(session: Session, token: str) -> Markup:
-    return Markup(
-        "<p>Signed in as <strong>{}</strong> until {}. {}</p>\n"
-        '<p class="quiet">Signing out also ends what you let the agent do. A job of yours that '
-        "isn't finished then waits until you are back.</p>\n"
-    ).format(session.name, show_time(session.expires_at), _button("/sign-out", "Sign out", token))
+    return page(body, status=status or 200, looks_again=is_moving and not problem)
 
 
 async def _start_form(desk: Desk, session: Session, token: str) -> Markup:
@@ -318,11 +231,11 @@ async def _start_form(desk: Desk, session: Session, token: str) -> Markup:
         return Markup("<p>{}</p>\n").format(missing)
     except SignInNeeded as needed:
         return Markup("{}<p>{}</p>\n").format(
-            _notice(f"The agent can't work for you now. {needed}"),
-            _button("/sign-in-again", "Sign in again", token, first=True),
+            notice(f"The agent can't work for you now. {needed}"),
+            button("/sign-in-again", "Sign in again", token, first=True),
         )
     except (KeycloakRefuses, KeycloakUnreachable) as error:
-        return _notice(error)
+        return notice(error)
     return Markup(
         "<h2>Start a job</h2>\n"
         '<form method="post" action="/start-job">'
@@ -344,9 +257,9 @@ def _job(job: JobView, session: Session, token: str) -> Markup:
     is_theirs = job.started_by_id == session.subject
     buttons = Markup("")
     if is_theirs and job.state in ("waiting_for_person", "failed"):
-        buttons += _button("/resume-job", "Resume", token, job_id=job.job_id)
+        buttons += button("/resume-job", "Resume", token, job_id=job.job_id)
     if is_theirs and job.state not in ("succeeded", "cancelled"):
-        buttons += _button("/cancel-job", "Cancel", token, job_id=job.job_id)
+        buttons += button("/cancel-job", "Cancel", token, job_id=job.job_id)
     done = sum(filing.state == "submitted" for filing in job.filings)
     return Markup(
         '<div class="job"><p><strong>{}</strong>: {}</p>\n{}'
@@ -355,7 +268,7 @@ def _job(job: JobView, session: Session, token: str) -> Markup:
     ).format(
         job.loan_id,
         _standing(job, session),
-        Markup("<p>{}</p>\n").format(job.problem) if job.problem else "",
+        Markup("<p>{}</p>\n").format(job.problem) if job.problem else _not_written(job),
         job.started_by,
         show_time(job.created_at),
         done,
@@ -365,13 +278,22 @@ def _job(job: JobView, session: Session, token: str) -> Markup:
     )
 
 
+def _not_written(job: JobView) -> Markup:
+    return Markup("").join(
+        Markup("<p>Not written: {}, {}. {}: {}.</p>\n").format(
+            *(printable(words) for words in (each.term, each.value, each.document_id, each.why))
+        )
+        for each in job.not_written
+    )
+
+
 def _standing(job: JobView, session: Session) -> str:
     is_theirs = job.started_by_id == session.subject
     if is_theirs and session.is_analyst is False and "sign_in" in job.waiting_for:
         return "waits for you to sign in with the role analyst. You don't have it any more"
     who = "you" if is_theirs else job.started_by
     waits_for = {
-        "approval": "for an approver, in a terminal: uv run desk demo review --as bob",
+        "approval": "for an approver",
         "question": "for an answer",
         "sign_in": f"for {who} to sign in again. Then it goes on by itself",
         "spend_limit": "at a spending limit",

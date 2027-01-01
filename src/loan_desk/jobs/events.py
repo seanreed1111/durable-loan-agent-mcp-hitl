@@ -23,6 +23,8 @@ EventKind = Literal[
     "cancelled",
     "filing_started",
     "filing_submitted",
+    "filing_reopened",
+    "filing_decided",
     "proposals_withdrawn",
     "proposals_still_open",
     "conversation_lost",

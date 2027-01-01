@@ -26,6 +26,7 @@ from loan_desk.auth.scopes import CLIENT_SCOPES, RESOURCES, ClientId, Scope, Ser
 from loan_desk.auth.verifier import KeycloakVerifier, SigningKeys
 from loan_desk.clock import SystemClock
 from loan_desk.db import open_engine
+from loan_desk.jobs.states import create_job
 from loan_desk.loanbook.models import Actor
 from loan_desk.mcp_servers.serving import serve_filings, serve_loan_book
 from loan_desk.ports import SignInNeeded
@@ -38,7 +39,7 @@ from tests.integration.test_access import (
     question,
     tools_with,
 )
-from tests.support import ROOT, free_port
+from tests.support import LOAN, ROOT, ZOE, free_port
 from tests.support.browser import Browser
 from tests.support.desk_sign_in import main as at_the_desk
 from tests.support.desk_sign_in import sign_in_at_the_desk
@@ -108,8 +109,8 @@ async def site(desk: Desk, running: Settings) -> AsyncGenerator[Settings]:
         include={"keycloak_port", "api_port", "demo_password"}  # the secrets are the same
     )
     settings = desk.settings.model_copy(update=changes)
-    async with serve_filings(settings) as filings:
-        settings = settings.model_copy(update={"filings_url": filings})
+    async with serve_filings(settings) as filings, serve_loan_book(settings) as loan_book:
+        settings = settings.model_copy(update={"filings_url": filings, "loanbook_url": loan_book})
         async with serve_api(settings, settings.api_port):
             yield settings
 
@@ -324,6 +325,27 @@ async def test_bob_signs_in_to_decide_and_gets_nothing_for_the_agent(
             "loanbook:read",
             "openid",
         }
+
+
+async def test_bob_decides_in_the_browser_and_alice_cant(site: Settings, desk: Desk) -> None:
+    agreement, *_ = await desk.run_agent()
+    async with desk.owner.begin() as conn:  # the desk knows a loan by its jobs
+        await create_job(conn, ZOE, LOAN, "another")
+    page = f"{site.desk_url}/proposals/{agreement.change_set_id}"
+    async with Browser.for_desk(site) as alice, Browser.for_desk(site) as bob:
+        await sign_in_at_the_desk(alice, site, "alice")
+        await alice.open(page)
+        assert "Deciding takes the role approver, which alice doesn't have." in alice.shows()
+        assert alice.buttons() == ["Sign out"]
+        await sign_in_at_the_desk(bob, site, "bob")
+        await bob.open(page)
+        answers = {f"answer-{line.change_id}": "approve" for line in agreement.lines}
+        wrong = agreement.lines[2].change_id
+        answers |= {f"answer-{wrong}": "reject", f"reason-{wrong}": "A zero too many."}
+        await bob.press("Record my decision", **answers)
+        assert "2 written, 1 rejected, decided by bob" in bob.shows()
+    rows = await desk.rows("SELECT DISTINCT approved_by_name FROM loanbook.term_versions")
+    assert [row["approved_by_name"] for row in rows] == ["bob"]
 
 
 async def test_somebody_else_at_keycloak_doesnt_become_the_agents_person(

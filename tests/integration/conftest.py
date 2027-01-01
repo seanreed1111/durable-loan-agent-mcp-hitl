@@ -118,6 +118,12 @@ class Desk:
         """Dana decides. With no lines given, approves everything."""
         return await self.loan_book.decide_change_set(DANA, decision_on(change_set, *lines))
 
+    async def settle(self, document_id: str) -> None:
+        """Another job finds that this filing changes nothing."""
+        await self.loan_book.submit_change_set(
+            ALICE, uuid4(), LOAN, document_id, has_no_changes=True
+        )
+
     async def rows(self, query: str, **values: object) -> Sequence[Mapping[str, Any]]:
         """Read as the owner, straight from the tables."""
         async with self.owner.connect() as conn:

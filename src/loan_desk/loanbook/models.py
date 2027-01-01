@@ -4,7 +4,7 @@ import datetime as dt
 from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
 from loan_desk.loanbook.values import TermValue, ValueKind
 
@@ -13,19 +13,31 @@ WHOLE_LOAN = "all"  # the facility id for terms that aren't per facility
 Id = Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,63}$")]
 Text = Annotated[str, Field(min_length=1, max_length=5000)]
 Quote = Annotated[str, Field(min_length=10, max_length=5000)]  # long enough to mean something
+# A person's words. Postgres can't store a NUL.
+Reason = Annotated[str, Field(max_length=2000, pattern=r"^[^\x00]*$")]
 Sha256 = Annotated[str, Field(pattern="^[0-9a-f]{64}$")]
 SetStatus = Literal["draft", "pending", "decided", "no_changes", "expired", "withdrawn"]
 # What a line would replace: nothing, a written value, a value still waiting for a decision, or
 # a value that has been rejected or replaced since, so that the line can't be written.
 OldValueStatus = Literal["none", "written", "pending", "out_of_date"]
 LineStatus = Literal["pending", "applied", "rejected", "stale", "expired", "withdrawn"]
+# Whether part of a decided set has to be proposed again. It closes when what the agent answers is
+# decided too, or is that there is nothing better.
+RedoStatus = Literal["none", "open", "closed"]
+# The one reason that settles a rejected line at once. It is for conditions that won't be met.
+CONDITIONS_NOT_MET = "conditions_not_met"
+MOST_REWORKS = 2  # after that, a rejected line isn't proposed again
 RefusalCode = Literal[
     "already_decided",
+    "already_settled",
     "already_submitted",
     "already_written",
     "decision_incomplete",
+    "earlier_filing_open",
+    "expired",
     "has_lines",
     "is_built_on",
+    "job_ended",
     "needs_redo",
     "no_lines",
     "not_found",
@@ -35,6 +47,7 @@ RefusalCode = Literal[
     "payload_changed",
     "quote_is_deleted",
     "quote_not_found",
+    "rejected_for_good",
     "self_approval",
     "superseded",
     "unknown_facility",
@@ -122,6 +135,9 @@ class ChangeLine(_Frozen):
 
 
 class ChangeSet(_Frozen):
+    """What one job proposes for one filing. It is ``expired`` once ``expires_at`` has passed
+    without a decision, until an approver renews it."""
+
     change_set_id: UUID
     loan_id: str
     document_id: str
@@ -131,6 +147,12 @@ class ChangeSet(_Frozen):
     proposed_by: str
     proposed_by_name: str
     status: SetStatus
+    redo_status: RedoStatus = "none"
+    rework_no: int = 0  # how often a person has sent it back
+    expires_at: dt.datetime | None = None
+    held_up_by: tuple[str, ...] = ()  # earlier filings that have to be settled first
+    decided_by_name: str | None = None
+    decided_at: dt.datetime | None = None
     payload_sha256: Sha256 | None
     facilities: tuple[ProposedFacility, ...]
     lines: tuple[ChangeLine, ...]
@@ -140,13 +162,15 @@ class LineDecision(_Frozen):
     change_id: UUID
     is_approved: bool
     effective_from: dt.date | None = None  # only for an approved conditional line
-    reject_reason: str | None = None  # only for a rejected line
+    reject_reason: Reason | None = None  # only for a rejected line
 
 
 class Decision(_Frozen):
     change_set_id: UUID
     payload_sha256: str  # from the form, so the approver decides on what they saw
     lines: tuple[LineDecision, ...]
+    # When the desk stored it. Delivering it may take longer, and the proposal expire meanwhile.
+    stored_at: AwareDatetime | None = None
 
 
 class LineOutcome(_Frozen):
@@ -160,6 +184,10 @@ class DecisionResult(_Frozen):
     decided_by_name: str
     decided_at: dt.datetime
     lines: tuple[LineOutcome, ...]
+    # Where the job stands now: the filings that its agent has to do again, and those that still
+    # wait for a person.
+    filings_to_redo: tuple[str, ...] = ()
+    filings_undecided: tuple[str, ...] = ()
 
 
 # --- The record ---------------------------------------------------------------------------

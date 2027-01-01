@@ -8,8 +8,6 @@ import asyncio
 import contextlib
 import json
 import signal
-import sys
-from asyncio.subprocess import PIPE, STDOUT, Process
 from collections.abc import AsyncGenerator, Callable
 from pathlib import Path
 from typing import Any
@@ -24,33 +22,11 @@ from loan_desk.settings import FaultPoint
 from tests.integration.agent_support import begins_with, blocks, tool_results
 from tests.integration.conftest import Desk
 from tests.integration.job_support import JobDesk, open_job_desk
-from tests.support import LOAN, ROOT, TINY_LOAN_SCRIPT
+from tests.integration.running import Running, start_module
+from tests.support import LOAN, TINY_LOAN_SCRIPT
 from tests.support.sign_ins import let_agent_work_for
 
 pytestmark = pytest.mark.integration
-
-
-class Worker:
-    """One process, and what it has said so far."""
-
-    def __init__(self, process: Process) -> None:
-        self.process = process
-        self.log: list[str] = []
-        self._reading = asyncio.create_task(self._read())
-
-    async def _read(self) -> None:
-        assert self.process.stdout is not None
-        async for line in self.process.stdout:
-            self.log.append(line.decode())
-
-    def has_said(self, words: str) -> bool:
-        return any(words in line for line in self.log)
-
-    async def kill(self) -> None:
-        with contextlib.suppress(ProcessLookupError):
-            self.process.kill()
-        await self.process.wait()
-        await self._reading
 
 
 class Workers:
@@ -72,27 +48,21 @@ class Workers:
             "agent_folder": str(self.agent_folder),
             "worker_heartbeat_seconds": 1,
         }
-        self.running: list[Worker] = []
+        self.running: list[Running] = []
 
-    async def start_first(self, **settings: Any) -> Worker:
+    async def start_first(self, **settings: Any) -> Running:
         return await self._start(settings)
 
-    async def start_second(self, **settings: Any) -> Worker:
+    async def start_second(self, **settings: Any) -> Running:
         """It takes a worker for dead after four seconds of silence, and not after a minute."""
         return await self._start({"worker_stalled_after_seconds": 4} | settings)
 
-    async def start_first_and_hold_it(self, point: FaultPoint, **settings: Any) -> Worker:
+    async def start_first_and_hold_it(self, point: FaultPoint, **settings: Any) -> Running:
         return await self.start_first(allows_fault_injection=True, fault_point=point, **settings)
 
-    async def _start(self, settings: dict[str, Any]) -> Worker:
+    async def _start(self, settings: dict[str, Any]) -> Running:
         arguments = {"model_url": self.api.url, "settings": self._settings | settings}
-        process = await asyncio.create_subprocess_exec(
-            *(sys.executable, "-m", "tests.integration.worker_process", json.dumps(arguments)),
-            cwd=ROOT,
-            stdout=PIPE,
-            stderr=STDOUT,
-        )
-        worker = Worker(process)
+        worker = await start_module("worker_process", arguments)
         self.running.append(worker)
         await self.until(lambda: worker.has_said("Waiting"))
         return worker
@@ -152,13 +122,14 @@ async def workers(
 
 
 def _content(change_set: ChangeSet) -> dict:
-    """Without the ids, which are new each time."""
+    """Without the ids and the times, which are new each time."""
     ids = {"change_id", "base_change_id"}
     return change_set.model_dump(
         exclude={
             "change_set_id": True,
             "job_id": True,
             "payload_sha256": True,
+            "expires_at": True,
             "lines": {"__all__": ids},
         }
     )

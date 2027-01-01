@@ -112,6 +112,7 @@ async def open_loan_book(settings: Settings) -> AsyncGenerator[PostgresLoanBook]
             PostgresFilingStore(filings_engine),
             SystemClock(),
             allows_self_approval=settings.allows_self_approval,
+            approval_ttl=settings.approval_ttl,
         )
 
 

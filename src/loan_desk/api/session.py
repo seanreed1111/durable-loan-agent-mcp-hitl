@@ -93,6 +93,14 @@ class Sessions:
             return None
         return await self._find("session_key = :value", self.key_of(cookie))
 
+    async def find_for(self, subject: str, session_key: str) -> Session | None:
+        """A sign-in of this person to finish something with that they began in this session. If it
+        has ended, their newest one will do."""
+        same = await self._find("session_key = :value", session_key)
+        if same is not None and same.subject == subject:
+            return same
+        return await self._find("subject = :value", subject)
+
     async def newest_of(self, name: str) -> Session | None:
         """For the commands on this computer, which have the database's password anyway."""
         return await self._find("lower(name) = lower(:value)", name)

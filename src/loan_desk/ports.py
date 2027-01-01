@@ -151,7 +151,10 @@ class ProposalBook(Protocol):
         *,
         epoch: int = 0,
     ) -> ChangeSet:
-        """Save lines in the draft for one filing. Safe to repeat."""
+        """Save lines in the draft for one filing. Safe to repeat.
+
+        Where part of an earlier proposal has to be done again, this begins a new one, with the
+        lines that are still good."""
         ...
 
     async def submit_change_set(
@@ -164,7 +167,10 @@ class ProposalBook(Protocol):
         has_no_changes: bool = False,
         epoch: int = 0,
     ) -> ChangeSet:
-        """Freeze the draft so a person can decide on it. Safe to repeat."""
+        """Freeze the draft so a person can decide on it. Safe to repeat.
+
+        With ``has_no_changes``, the filing changes nothing, or there is nothing better to propose
+        for what has to be done again."""
         ...
 
     async def withdraw_change_set(
@@ -186,6 +192,10 @@ class ApprovalBook(Protocol):
 
     async def decide_change_set(self, actor: Actor, decision: Decision) -> DecisionResult:
         """The only way to write a loan term. Safe to repeat."""
+        ...
+
+    async def renew_change_set(self, actor: Actor, change_set_id: UUID) -> ChangeSet:
+        """Give a proposal that has run out new time for a decision. Safe to repeat."""
         ...
 
 
@@ -285,6 +295,7 @@ class FilingTask:
     job_state: str  # where the job stands, in words
     problem: str | None = None  # why the last try at this filing didn't finish
     is_first_try: bool = True
+    redo: str | None = None  # what to do again, in words, if it was done before
 
 
 class NotFinished(Exception):
@@ -336,6 +347,11 @@ class JobRecord(RunLog, Protocol):
 
     async def begin(self, document_id: str, attempt: int) -> Session:
         """Begin a try, and say which conversation to hold it in."""
+        ...
+
+    async def reopen(self, document_id: str, reason: str) -> None:
+        """This filing was done, and has to be done again for a good reason. So it gets all of its
+        tries back."""
         ...
 
     async def note_problem(self, document_id: str, problem: str) -> None:

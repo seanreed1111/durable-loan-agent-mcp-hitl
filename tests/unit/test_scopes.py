@@ -20,7 +20,10 @@ SCOPES = {scope["name"]: scope for scope in REALM["clientScopes"]}
 
 def test_only_the_approve_scope_can_decide_and_the_agent_cant_have_it() -> None:
     needs = {tool: scope for tools in TOOL_SCOPES.values() for tool, scope in tools.items()}
-    assert [t for t, scope in needs.items() if scope == "loanbook:approve"] == ["decide_change_set"]
+    assert [t for t, scope in needs.items() if scope == "loanbook:approve"] == [
+        "decide_change_set",
+        "renew_change_set",
+    ]
     assert [c for c, scopes in CLIENT_SCOPES.items() if "loanbook:approve" in scopes] == [
         "desk-web"
     ]

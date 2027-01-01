@@ -40,7 +40,11 @@ ALLOWED_TOOLS = (
 )
 # The servers offer these too, and leaving them off the list above isn't enough: the model would
 # still see them. A test compares both lists with what the servers offer.
-HIDDEN_TOOLS = ("mcp__loanbook__decide_change_set", "mcp__loanbook__start_run")
+HIDDEN_TOOLS = (
+    "mcp__loanbook__decide_change_set",
+    "mcp__loanbook__renew_change_set",
+    "mcp__loanbook__start_run",
+)
 
 
 @dataclass(frozen=True)

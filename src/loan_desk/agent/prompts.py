@@ -31,6 +31,13 @@ Each message also says where the job stands. The database is right about that, n
 the conversation: a filing can have been worked on by a run that was cut off. If you don't know \
 what was saved, call get_job_state. Proposing or submitting the same again is safe.
 
+Doing a filing again: a message can say that part of a filing has to be done again, because a \
+person rejected a line or because something before it has changed. Read the reason and look at the \
+filing again. Then propose only the lines that are listed to do again, corrected. Leave out the \
+lines that are not to be proposed again. If you have nothing better for a line, or the server says \
+that it can't be written any more, leave it out too. If nothing is left to propose, call \
+submit_change_set with has_no_changes set to true.
+
 Quotes:
 - Each line needs a quote that shows the change, copied word for word from one section. The server \
 refuses a quote that it can't find there.
@@ -74,5 +81,7 @@ def filing_prompt(task: FilingTask) -> str:
             f"{_in_one_line(task.problem or 'That run was cut off.')}\n"
             "Go through the steps again. What is saved already stays saved."
         )
+    if task.redo:
+        parts.append(f"Part of this filing has to be done again.\n{task.redo}")
     parts.append(task.job_state)
     return "\n\n".join(parts)

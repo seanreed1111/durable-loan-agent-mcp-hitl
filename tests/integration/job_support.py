@@ -10,10 +10,13 @@ from typing import Any
 from uuid import UUID, uuid4
 
 import httpx2
+from pydantic import SecretStr
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from loan_desk.api.app import create_app, open_desk
+from loan_desk.api.desk import Approvals
 from loan_desk.api.session import CSRF_HEADER, SESSION_COOKIE, Session
+from loan_desk.auth.scopes import ServerName
 from loan_desk.clock import SystemClock
 from loan_desk.db import database_url, open_engine
 from loan_desk.filings.load import load_filings, read_filings
@@ -21,11 +24,12 @@ from loan_desk.jobs.queue import ProcrastinateQueue, work
 from loan_desk.jobs.reconciler import Reconciler
 from loan_desk.jobs.spend import SpendLimits
 from loan_desk.jobs.worker import JobWorker
-from loan_desk.loanbook.models import Actor
+from loan_desk.loanbook.models import Actor, ChangeSet
 from loan_desk.loanbook.seed import seed_loan
-from loan_desk.ports import AgentRunner, JobBook, JobQueue
+from loan_desk.ports import AgentRunner, JobBook, JobQueue, RoleMissing, Token
 from tests.integration.conftest import Desk
 from tests.support import LOAN, tiny_loan
+from tests.support.fake_keycloak import PEOPLE
 from tests.support.tokens import sign_ins
 
 NEVER_REACHED = SpendLimits(
@@ -35,6 +39,21 @@ NEVER_REACHED = SpendLimits(
 
 async def _always(_: Session) -> bool:
     return True
+
+
+class _Role:
+    """Says what Keycloak would say about somebody who wants to approve."""
+
+    def __init__(self, session: Session) -> None:
+        self._session = session
+
+    async def token(self, server: ServerName, **_: object) -> Token:
+        if "approver" not in PEOPLE[self._session.name.casefold()][2]:
+            raise RoleMissing(f"{self._session.name} can't approve.")
+        return Token(SecretStr("FAKEFAKEFAKE"), self._session.person, self._session.expires_at)
+
+    def drop(self, server: ServerName, token: Token) -> None:
+        pass
 
 
 class JobDesk:
@@ -66,6 +85,7 @@ class JobDesk:
             filings=lambda _: self.desk.filings,
             agent_sign_ins=sign_ins,
             is_still_known=_always,  # these sessions don't come from Keycloak
+            approvals=self._approvals,
         )
         if person not in self._cookies:
             subject = f"id-of-{person.casefold()}"
@@ -82,6 +102,40 @@ class JobDesk:
         transport = httpx2.ASGITransport(app=app)
         async with httpx2.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
             return await client.request(method, path, **options)
+
+    def _approvals(self, session: Session) -> Approvals:
+        """The loan book without a server in between."""
+        return Approvals(self.desk.loan_book, self.desk.loan_book, _Role(session))
+
+    async def decide(
+        self, change_set: ChangeSet, *rejected: int, person: str = "Bob", reason: str = "No."
+    ) -> httpx2.Response:
+        """In the API. Approves every line but those with these numbers."""
+        lines = [
+            {"change_id": str(line.change_id), "is_approved": False, "reject_reason": reason}
+            if number in rejected
+            else {
+                "change_id": str(line.change_id),
+                "is_approved": True,
+                "effective_from": "2026-08-15" if line.is_conditional else None,
+            }
+            for number, line in enumerate(change_set.lines)
+        ]
+        return await self.request(
+            "POST",
+            f"/change-sets/{change_set.change_set_id}/decision",
+            person=person,
+            json={"payload_sha256": change_set.payload_sha256, "lines": lines},
+        )
+
+    async def latest(self, document_id: str) -> ChangeSet:
+        """The newest proposal for a filing that wasn't withdrawn."""
+        *_, newest = [
+            s
+            for s in await self.desk.loan_book.get_change_sets(LOAN)
+            if s.document_id == document_id and s.status != "withdrawn"
+        ]
+        return newest
 
     async def start(self, key: str | None = None, loan_id: str = LOAN) -> httpx2.Response:
         return await self.request(
