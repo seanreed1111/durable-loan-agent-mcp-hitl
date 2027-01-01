@@ -3,6 +3,7 @@ could sign in, and from phase 7, with proposals from before they ran out.
 """
 
 import datetime as dt
+import importlib
 from collections.abc import Generator
 from contextlib import contextmanager
 from uuid import UUID, uuid4
@@ -249,3 +250,51 @@ async def test_proposals_from_before_they_ran_out(
             for name in ("credit-agreement", "amendment-1", "amendment-2"):
                 answer = await jobs.decide(await jobs.latest(name))
                 assert answer.status_code == 200, answer.text
+
+
+async def test_a_filing_is_done_again_if_only_a_part_of_it_was_overtaken(desk: Desk) -> None:
+    """Until now a person could approve amendment 1 before the agreement, which was then rejected.
+    The agreement's date is too late for good. Its other lines aren't."""
+    agreement, first, _ = await desk.run_agent()
+    no = [
+        LineDecision(change_id=x.change_id, is_approved=False, reject_reason="No.")
+        for x in agreement.lines
+    ]
+    await desk.decide(agreement, *no)
+    line = first.lines[0]
+    assert line.term_key == agreement.lines[0].term_key
+    migration = importlib.import_module("loan_desk.migrations.versions.0007_decisions")
+
+    async def reopened() -> list[str]:
+        async with desk.owner.begin() as conn:
+            await conn.exec_driver_sql("UPDATE loanbook.change_sets SET redo_status = 'none'")
+            await conn.exec_driver_sql(migration.REJECTED_FILINGS)
+        found = await desk.rows(
+            "SELECT document_id FROM loanbook.change_sets WHERE redo_status = 'open'"
+        )
+        return [row["document_id"] for row in found]
+
+    async with desk.owner.begin() as conn:
+        await conn.exec_driver_sql("SET LOCAL session_replication_role = replica")
+        await conn.exec_driver_sql(
+            "UPDATE loanbook.change_sets SET status = 'decided' "
+            f"WHERE change_set_id = '{first.change_set_id}'"
+        )
+        await conn.exec_driver_sql(
+            "UPDATE loanbook.proposed_changes SET status = 'applied' "
+            f"WHERE change_id = '{line.change_id}'"
+        )
+        await conn.exec_driver_sql(
+            "INSERT INTO loanbook.term_versions (loan_id, facility_id, term_key, value, valid, "
+            "change_id, approved_by, approved_by_name, approved_at) "
+            "SELECT 'tiny-loan', facility_id, term_key, new_value, '[2025-03-14,)', change_id, "
+            f"'x', 'x', now() FROM loanbook.proposed_changes WHERE change_id = '{line.change_id}'"
+        )
+    assert await reopened() == ["credit-agreement"]
+    async with desk.owner.begin() as conn:  # now nothing is left of it but that date
+        await conn.exec_driver_sql("SET LOCAL session_replication_role = replica")
+        await conn.exec_driver_sql(
+            "DELETE FROM loanbook.proposed_changes WHERE term_key <> 'maturity_date' "
+            f"AND change_set_id = '{agreement.change_set_id}'"
+        )
+    assert await reopened() == []

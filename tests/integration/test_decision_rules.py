@@ -100,7 +100,8 @@ async def propose_maturity(
 
 
 async def test_a_filing_waits_until_every_earlier_one_is_settled(desk: Desk) -> None:
-    agreement, first, second = await desk.run_agent()
+    await desk.run_agent()
+    agreement, first, second = await desk.loan_book.get_change_sets(LOAN)
     assert [s.held_up_by for s in (agreement, first, second)] == [
         (),
         (AGREEMENT,),
@@ -111,9 +112,14 @@ async def test_a_filing_waits_until_every_earlier_one_is_settled(desk: Desk) -> 
     await decide(desk, agreement, MARGIN)  # decided, but the agent has to do a part again
     assert await refusal(desk, second) == "earlier_filing_open"
     untouched = await propose_maturity(desk, 2030, job_id=uuid4(), filing=FIRST)
-    assert untouched.held_up_by == (AGREEMENT,)
+    (now,) = [s for s in await desk.loan_book.get_change_sets(LOAN) if _is_same(s, untouched)]
+    assert now.held_up_by == (AGREEMENT,)
     assert await refusal(desk, untouched) == "earlier_filing_open"
     assert {v["document_id"] for v in await _written(desk)} == {AGREEMENT}
+
+
+def _is_same(one: ChangeSet, other: ChangeSet) -> bool:
+    return one.change_set_id == other.change_set_id
 
 
 async def _written(desk: Desk):
@@ -228,6 +234,29 @@ async def test_what_can_and_cant_be_renewed(desk: Desk, clock: FixedClock) -> No
         assert refused.value.code == code
 
 
+async def test_what_another_job_has_settled_cant_be_renewed(desk: Desk, clock: FixedClock) -> None:
+    other = await propose_maturity(desk, 2027, job_id=uuid4())
+    clock.moment += 73 * HOUR
+    await desk.settle(AGREEMENT)
+    with pytest.raises(Refused) as refused:
+        await desk.loan_book.renew_change_set(BOB, other.change_set_id)
+    assert refused.value.code == "already_settled"
+
+
+async def test_conditions_cant_have_been_met_on_a_day_to_come(
+    desk: Desk, clock: FixedClock
+) -> None:
+    """It is midday in New York on January 4."""
+    for change_set in (await desk.run_agent())[:2]:
+        await decide(desk, change_set)
+    second = (await latest(desk))[SECOND]
+    tomorrow = dt.date(2027, 1, 5)
+    with pytest.raises(Refused, match="That day is still to come") as refused:
+        await desk.decide(second, *answers(second, met=tomorrow))
+    assert refused.value.code == "decision_incomplete"
+    await desk.decide(second, *answers(second, met=tomorrow - dt.timedelta(days=1)))
+
+
 # --- What is done again -----------------------------------------------------------------
 
 
@@ -313,6 +342,23 @@ async def test_good_lines_are_carried_over_when_a_proposal_is_replaced(desk: Des
     await decide(desk, (await latest(desk))[FIRST])
     await decide(desk, (await latest(desk))[SECOND])
     assert len(await _written(desk)) == 8
+
+
+async def test_what_builds_on_a_line_that_was_carried_over_stays_good(desk: Desk) -> None:
+    """Amendment 1 changes the margin and the maturity date. Only its margin has to be done again,
+    and amendment 2 builds on its maturity date."""
+    agreement, first, _ = await desk.run_agent()
+    await decide(desk, agreement, MARGIN)
+    assert sorted(statuses((await latest(desk))[FIRST])) == ["pending", "stale"]
+    await desk.run_agent()
+    now = await latest(desk)
+    assert now[FIRST].revision == 2
+    assert now[FIRST].change_set_id != first.change_set_id
+    assert set(statuses(now[SECOND])) == {"pending"}
+    assert now[SECOND].revision == 1
+    for name in (FIRST, SECOND):
+        await decide(desk, (await latest(desk))[name])
+    assert set(statuses((await latest(desk))[SECOND])) == {"applied"}
 
 
 async def test_having_nothing_better_settles_the_filing(desk: Desk) -> None:

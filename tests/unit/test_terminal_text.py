@@ -7,6 +7,7 @@ from loan_desk.clock import SystemClock, show_time
 from loan_desk.demo import _ask_about, _field, demo_job_id, printable
 from loan_desk.loanbook.models import ChangeLine
 from loan_desk.loanbook.values import MaturityValue, RemovedValue
+from loan_desk.printable import looks_of
 from tests.contracts import check_clock
 
 
@@ -32,12 +33,24 @@ def test_times_are_shown_in_us_eastern(utc: tuple[int, ...], shown: str) -> None
         ("\x1b[2J\x1b[1;1HApproved", "[2J[1;1HApproved"),  # clears the screen
         ("June 30\rJuly 31", "June 30 July 31"),  # writes over the line
         ("a\u202eb\u200bc", "abc"),  # reversed and invisible text
+        ("5\u3164,\u2800000\ufe0f\u034f", "5,000"),  # these show nothing, and aren't spaces
         ("  Zoë\n  O'Neil ", "Zoë O'Neil"),
     ],
 )
 def test_text_from_a_filing_cant_control_the_terminal(raw: str, shown: str) -> None:
     assert printable(raw) == shown
     assert _field("Quote", raw) == f"    {'Quote':<14}{shown}"
+
+
+def test_names_that_look_the_same_count_as_the_same() -> None:
+    name = "Incremental Term Loan"
+    for other in (
+        "incremental  term loan",
+        "Incremental\u200b Term Loan",
+        "\uff29ncremental Term Loan",
+    ):
+        assert looks_of(other) == looks_of(name)
+    assert looks_of("Second Incremental Term Loan") != looks_of(name)
 
 
 @pytest.mark.parametrize("is_deleted", [True, False])

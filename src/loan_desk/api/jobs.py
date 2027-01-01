@@ -22,7 +22,7 @@ from loan_desk.jobs.control import cancel_job, check_is_theirs, resume_job, star
 from loan_desk.jobs.events import JobEvent, events_after
 from loan_desk.jobs.states import Job, JobState, NoSuchJob, WaitingFor, find_job
 from loan_desk.jobs.steps import load_steps
-from loan_desk.loanbook.models import Id
+from loan_desk.loanbook.models import Id, NotWritten
 from loan_desk.ports import Step
 
 router = APIRouter(prefix="/jobs", tags=["jobs"], dependencies=[Depends(signed_in)])
@@ -57,15 +57,6 @@ class Spend(BaseModel):
     usd_counted: Decimal = Field(description="The part that counts towards the spending limits.")
 
 
-class NotWritten(BaseModel):
-    """A change that a person rejected for good, or that came too late."""
-
-    document_id: str
-    term: str
-    value: str
-    why: str
-
-
 class JobView(BaseModel):
     job_id: UUID
     loan_id: str
@@ -82,7 +73,7 @@ class JobView(BaseModel):
         "worker has looked at the loan."
     )
     not_written: list[NotWritten] = Field(
-        description="What the agent proposed in vain, once the job has succeeded."
+        description="What the filings change and isn't a loan term, once the job has succeeded."
     )
     last_event_no: int
     spend: Spend

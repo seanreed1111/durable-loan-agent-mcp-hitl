@@ -22,6 +22,7 @@ from loan_desk.jobs.decisions import (
     StoredDecision,
     check_job_goes_on,
     deliver,
+    in_words,
     last_refusal,
     lock_job_of,
     on_their_way,
@@ -36,6 +37,7 @@ from loan_desk.loanbook.models import (
     RefusalCode,
     Refused,
     SetStatus,
+    Sha256,
 )
 from loan_desk.loanbook.values import TermValue
 
@@ -60,8 +62,7 @@ class NotRecordedYet(Exception):
 class NewDecision(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    payload_sha256: str = Field(
-        max_length=64,
+    payload_sha256: Sha256 = Field(
         description="From the proposal as you saw it. If it isn't the same one any more, the "
         "decision is refused.",
     )
@@ -156,12 +157,20 @@ async def look_closer(
             OpenDecision(decided_by=w.name, decided_by_id=w.subject, problem=w.problem)
             for w in waiting
         ],
-        not_recorded=await last_refusal(desk.engine, change_set_id, session.subject)
-        if rules.is_undecided(change_set)
-        else None,
+        not_recorded=await _not_recorded(desk, session, change_set),
         earlier_tries=_earlier_tries(change_set, of_the_job),
         newer=max(newer, key=lambda s: s.revision).change_set_id if newer else None,
     )
+
+
+async def _not_recorded(desk: Desk, session: Session, change_set: ChangeSet) -> str | None:
+    """Not once somebody has decided, and not that it had run out if it has been renewed since."""
+    if not rules.is_undecided(change_set) and change_set.status != "withdrawn":
+        return None
+    last = await last_refusal(desk.engine, change_set.change_set_id, session.subject)
+    if last is None or (last.code == "expired" and change_set.status == "pending"):
+        return None
+    return last.problem
 
 
 def _job_and_filing(change_set: ChangeSet) -> tuple[str, UUID, str]:
@@ -203,16 +212,16 @@ async def _why_not(
     waiting: Sequence[StoredDecision],
 ) -> str | None:
     if not rules.is_undecided(change_set):
-        return f"It is {change_set.status.replace('_', ' ')}."
+        return _what_it_is(change_set)
     if is_settled:
         return f"Another job has settled {change_set.document_id}."
-    if rules.needs_redo(change_set):
-        return "Part of it is out of date. The agent is asked to do that part again."
     async with desk.engine.begin() as conn:
         try:
             check_job_goes_on(await lock_job_of(conn, change_set))
         except Refused as refused:
             return str(refused)
+    if rules.needs_redo(change_set):
+        return "Part of it is out of date. The agent is asked to do that part again."
     if change_set.status == "expired":
         return RAN_OUT
     if not may_approve:
@@ -226,6 +235,20 @@ async def _why_not(
     if any(stored.subject == session.subject for stored in waiting):
         return "You have decided. The loan book still has to record it."
     return None
+
+
+def _what_it_is(change_set: ChangeSet) -> str:
+    if change_set.status == "no_changes":
+        return (
+            "The agent found nothing to change in this filing."
+            if change_set.revision == 1
+            else "The agent has nothing better to propose for what was rejected or out of date."
+        )
+    if change_set.status == "draft":
+        return "The agent is still working on it."
+    if change_set.status == "withdrawn":
+        return "It was taken back."
+    return "It is decided."
 
 
 async def decide_for(
@@ -245,7 +268,8 @@ async def decide_for(
         return await deliver(desk.engine, desk.queue, stored, approvals.decides, faults=desk.faults)
     except NOT_YET as error:
         raise NotRecordedYet(
-            f"Your decision is stored, and will be recorded as soon as that is possible. {error}"
+            f"Your decision is stored, and will be recorded as soon as that is possible. "
+            f"{in_words(error)}"
         ) from error
 
 

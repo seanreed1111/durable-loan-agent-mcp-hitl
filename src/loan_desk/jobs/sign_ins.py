@@ -49,13 +49,15 @@ async def welcome_back(engine: AsyncEngine, queue: JobQueue, person: Actor) -> S
         for job_id in waiting:
             await change_state(conn, job_id, "queued", reason="signed in again")
             await queue.put_run(conn, job_id)
-        # What a cancelled job proposed can only be taken back with its person's sign-in.
+        # What a cancelled job proposed can only be taken back with its person's sign-in. A decision
+        # from before the cancel can still have come in after that.
         still_open = await conn.scalars(
             text(
                 """
                 SELECT job_id FROM desk.jobs j
                 WHERE started_by = :subject AND state = 'cancelled' AND 'proposals_still_open' = (
-                  SELECT kind FROM desk.job_events e WHERE e.job_id = j.job_id
+                  SELECT kind FROM desk.job_events e
+                  WHERE e.job_id = j.job_id AND kind <> 'filing_decided'
                   ORDER BY event_no DESC LIMIT 1
                 )
                 """

@@ -53,6 +53,15 @@ PROBLEMS: dict[type[Exception], int] = {
     ToolCallFailed: 503,
 }
 
+
+def in_words(problem: object, *, server: str = "loan book") -> str:
+    """For a person. What a server said that failed is only for the log."""
+    if isinstance(problem, ToolCallFailed):
+        logger.warning("server_failed", server=server, problem=str(problem))
+        return f"The {server} server doesn't answer. Try again in a moment."
+    return str(problem)
+
+
 _SIGNING_OUT = Markup(
     '<p class="quiet">Signing out also ends what you let the agent do. A job of yours that '
     "isn't finished then waits until you are back.</p>\n"
@@ -215,7 +224,7 @@ async def _home(
     jobs = await newest_jobs(desk, JOBS_SHOWN)
     body = Markup("{}{}{}<h2>Jobs</h2>\n{}").format(
         who(session, token) + _SIGNING_OUT,
-        notice(problem) if problem else "",
+        notice(in_words(problem, server="filings")) if problem else "",
         await _start_form(desk, session, token),
         _job_list(jobs, session, token),
     )
@@ -257,9 +266,9 @@ def _job(job: JobView, session: Session, token: str) -> Markup:
     is_theirs = job.started_by_id == session.subject
     buttons = Markup("")
     if is_theirs and job.state in ("waiting_for_person", "failed"):
-        buttons += button("/resume-job", "Resume", token, job_id=job.job_id)
+        buttons += button("/resume-job", "Resume", token, fields={"job_id": str(job.job_id)})
     if is_theirs and job.state not in ("succeeded", "cancelled"):
-        buttons += button("/cancel-job", "Cancel", token, job_id=job.job_id)
+        buttons += button("/cancel-job", "Cancel", token, fields={"job_id": str(job.job_id)})
     done = sum(filing.state == "submitted" for filing in job.filings)
     return Markup(
         '<div class="job"><p><strong>{}</strong>: {}</p>\n{}'
@@ -268,8 +277,8 @@ def _job(job: JobView, session: Session, token: str) -> Markup:
     ).format(
         job.loan_id,
         _standing(job, session),
-        Markup("<p>{}</p>\n").format(job.problem) if job.problem else _not_written(job),
-        job.started_by,
+        Markup("<p>{}</p>\n").format(printable(job.problem)) if job.problem else _not_written(job),
+        printable(job.started_by),
         show_time(job.created_at),
         done,
         len(job.filings) or "?",
@@ -291,7 +300,7 @@ def _standing(job: JobView, session: Session) -> str:
     is_theirs = job.started_by_id == session.subject
     if is_theirs and session.is_analyst is False and "sign_in" in job.waiting_for:
         return "waits for you to sign in with the role analyst. You don't have it any more"
-    who = "you" if is_theirs else job.started_by
+    who = "you" if is_theirs else printable(job.started_by)
     waits_for = {
         "approval": "for an approver",
         "question": "for an answer",

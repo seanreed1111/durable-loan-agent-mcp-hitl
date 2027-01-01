@@ -15,9 +15,11 @@ from urllib.parse import urlsplit
 
 import structlog
 from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, RedirectResponse
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
+from starlette.exceptions import HTTPException
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.responses import Response
 
@@ -60,6 +62,7 @@ STATUS = {
 DOCUMENTATION = ("/docs", "/redoc")
 AS_JSON = ("/jobs", "/change-sets")
 FOR_EVERY_ADDRESS = ("/healthz", "/openapi.json", *AS_JSON)
+NOT_A_PAGE = (*DOCUMENTATION, *FOR_EVERY_ADDRESS)
 
 
 def create_app(desk: Desk, *, issuer: str, container_name: str | None = None) -> FastAPI:
@@ -104,14 +107,37 @@ def create_app(desk: Desk, *, issuer: str, container_name: str | None = None) ->
             await conn.execute(text("SELECT FROM desk.jobs LIMIT 1"))
         return {"status": "ok"}
 
+    def answer_with(
+        request: Request, status: int, detail: str, headers: dict[str, str] | None = None
+    ) -> Response:
+        """A program gets JSON, and a browser a page."""
+        if request.url.path.startswith(NOT_A_PAGE) or request.url.hostname != DESK_NAME:
+            return JSONResponse({"detail": detail}, status_code=status, headers=headers)
+        answer = page_layout.problem_page(detail, status=status)
+        answer.headers.update(headers or {})
+        return answer
+
     async def explain(request: Request, error: Exception) -> Response:
         status = next(status for kind, status in STATUS.items() if isinstance(error, kind))
-        if request.url.path.startswith(AS_JSON):
-            return JSONResponse({"detail": str(error)}, status_code=status)
-        return page_layout.signed_out_page(error, status=status)
+        if status == 401 and not request.url.path.startswith(AS_JSON):
+            return page_layout.signed_out_page(error, status=status)
+        return answer_with(request, status, str(error))
 
     for kind in STATUS:
         app.add_exception_handler(kind, explain)
+
+    @app.exception_handler(HTTPException)
+    async def no_such_address(request: Request, error: HTTPException) -> Response:
+        headers = dict(error.headers) if error.headers else None
+        return answer_with(request, error.status_code, error.detail, headers)
+
+    @app.exception_handler(RequestValidationError)
+    async def not_understood(request: Request, error: RequestValidationError) -> Response:
+        """Doesn't say what was sent, which needn't be something that JSON can hold."""
+        if not request.url.path.startswith(NOT_A_PAGE):
+            return answer_with(request, 404, "There is nothing at this address.")
+        wrong = [{key: each[key] for key in ("type", "loc", "msg")} for each in error.errors()]
+        return JSONResponse({"detail": wrong}, status_code=422)
 
     @app.exception_handler(LoanIsBusy)
     async def point_to_the_other_job(_: Request, error: LoanIsBusy) -> JSONResponse:
@@ -129,19 +155,18 @@ def create_app(desk: Desk, *, issuer: str, container_name: str | None = None) ->
         )
 
     @app.exception_handler(ToolCallFailed)
-    async def server_is_down(request: Request, error: ToolCallFailed) -> JSONResponse:
+    async def server_is_down(request: Request, error: ToolCallFailed) -> Response:
         asked = "filings" if request.url.path.startswith("/jobs") else "loan book"
         logger.warning("server_failed", server=asked, problem=str(error))
-        return JSONResponse(
-            {"detail": f"The {asked} server doesn't answer. Try again in a moment."},
-            status_code=503,
+        return answer_with(
+            request, 503, f"The {asked} server doesn't answer. Try again in a moment."
         )
 
     @app.exception_handler(KeycloakRefuses)
     @app.exception_handler(KeycloakUnreachable)
-    async def no_token(_: Request, error: Exception) -> JSONResponse:
+    async def no_token(request: Request, error: Exception) -> Response:
         logger.warning("no_token", problem=str(error))
-        return JSONResponse({"detail": str(error)}, status_code=503)
+        return answer_with(request, 503, str(error))
 
     return app
 

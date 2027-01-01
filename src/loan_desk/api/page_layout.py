@@ -7,12 +7,14 @@ become a part of the page.
 
 import base64
 import hashlib
+from collections.abc import Mapping
 
 from fastapi.responses import HTMLResponse
 from markupsafe import Markup
 
 from loan_desk.api.session import CSRF_FIELD, Session
 from loan_desk.clock import show_time
+from loan_desk.printable import printable
 
 LOOK_AGAIN_SECONDS = 3
 
@@ -75,7 +77,16 @@ def page(body: Markup, *, status: int = 200, looks_again: bool = False) -> HTMLR
 
 
 def notice(words: object) -> Markup:
-    return Markup('<p class="notice">{}</p>\n').format(words)
+    return Markup('<p class="notice">{}</p>\n').format(printable(words))
+
+
+def problem_page(problem: str, *, status: int) -> HTMLResponse:
+    """For a request that led nowhere. Whoever sent it may well be signed in."""
+    return page(
+        notice(problem)
+        + Markup('<p><a href="/">Jobs</a> | <a href="/proposals">Proposals</a></p>\n'),
+        status=status,
+    )
 
 
 def signed_out_page(problem: object = None, *, status: int = 200) -> HTMLResponse:
@@ -94,14 +105,24 @@ def signed_out_page(problem: object = None, *, status: int = 200) -> HTMLRespons
     )
 
 
-def button(action: str, label: str, token: str, *, first: bool = False, **fields: object) -> Markup:
-    hidden = Markup("").join(
-        Markup('<input type="hidden" name="{}" value="{}">').format(name, value)
-        for name, value in {CSRF_FIELD: token, **fields}.items()
+def button(
+    action: str,
+    label: str,
+    token: str,
+    *,
+    first: bool = False,
+    fields: Mapping[str, str] | None = None,
+) -> Markup:
+    sent = Markup("").join(
+        hidden(name, value) for name, value in {CSRF_FIELD: token, **(fields or {})}.items()
     )
     return Markup('<form method="post" action="{}">{}<button{}>{}</button></form>\n').format(
-        action, hidden, Markup(' class="first"') if first else "", label
+        action, sent, Markup(' class="first"') if first else "", label
     )
+
+
+def hidden(name: str, value: str) -> Markup:
+    return Markup('<input type="hidden" name="{}" value="{}">').format(name, value)
 
 
 def who(session: Session, token: str) -> Markup:
@@ -109,4 +130,8 @@ def who(session: Session, token: str) -> Markup:
     return Markup(
         "<p>Signed in as <strong>{}</strong> until {}. {}</p>\n"
         '<p><a href="/">Jobs</a> | <a href="/proposals">Proposals</a></p>\n'
-    ).format(session.name, show_time(session.expires_at), button("/sign-out", "Sign out", token))
+    ).format(
+        printable(session.name),
+        show_time(session.expires_at),
+        button("/sign-out", "Sign out", token),
+    )

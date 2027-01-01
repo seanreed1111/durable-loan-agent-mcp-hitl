@@ -6,7 +6,7 @@ a filing goes through ``printable``, so it can't send control codes to the appro
 
 import datetime as dt
 import textwrap
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Collection, Sequence
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 from loan_desk.clock import show_time
@@ -78,21 +78,20 @@ async def run_agent(loop: FilingLoop, analyst: Actor, loan_id: str, say: Say) ->
         state = STATES.get(change_set.status, change_set.status)
         say(f"  {printable(change_set.document_id):<18}{changes}, {state}")
     if any(change_set.status == "pending" for change_set in change_sets):
-        say(
-            "Nothing is written until a person approves it, in the browser or with "
-            "desk demo review --as NAME"
-        )
+        say("Nothing is written until a person approves it: desk demo review --as NAME")
 
 
 # --- desk demo review -------------------------------------------------------------------
 
 
 Decide = Callable[[ChangeSet, Decision], Awaitable[DecisionResult]]
+OfEndedJobs = Callable[[Sequence[ChangeSet]], Awaitable[Collection[UUID]]]
 
 
 async def review(
     loan_book: ApprovalBook,
     decide: Decide,
+    of_ended_jobs: OfEndedJobs,
     approver: Actor,
     loan_id: str,
     ask: Ask,
@@ -104,7 +103,7 @@ async def review(
     say(f"Reviewing as {printable(approver.name)}, who has signed in.")
     decided = 0
     # Read again every time: a decision can change what comes next.
-    while waiting := await _still_open(loan_book, loan_id):
+    while waiting := await _still_open(loan_book, of_ended_jobs, loan_id):
         ready = [s for s in waiting if s.status == "pending" and not rules.needs_redo(s)]
         if not ready or ready[0].held_up_by:
             break
@@ -134,7 +133,7 @@ async def review(
                 ),
             )
         except Refused as refused:
-            if refused.code != "out_of_order":
+            if refused.code not in ("decision_incomplete", "out_of_order"):
                 raise
             say(f"Refused: {printable(refused)} Decide this filing again.")
             continue
@@ -152,9 +151,19 @@ async def review(
         say(f"  {printable(change_set.document_id)} {_why_not_now(change_set)}.")
 
 
-async def _still_open(loan_book: ApprovalBook, loan_id: str) -> Sequence[ChangeSet]:
-    latest = rules.latest(await loan_book.get_change_sets(loan_id))
-    still_open = [s for s in latest if rules.is_undecided(s) or rules.needs_redo(s)]
+async def _still_open(
+    loan_book: ApprovalBook, of_ended_jobs: OfEndedJobs, loan_id: str
+) -> Sequence[ChangeSet]:
+    """Without what another job has settled, or what belongs to a job that has ended."""
+    everything = await loan_book.get_change_sets(loan_id)
+    settled, ended = rules.settled_filings(everything), await of_ended_jobs(everything)
+    still_open = [
+        s
+        for s in rules.latest(everything)
+        if (rules.is_undecided(s) or rules.needs_redo(s))
+        and s.document_id not in settled
+        and s.change_set_id not in ended
+    ]
     return sorted(still_open, key=lambda s: s.document_order)
 
 

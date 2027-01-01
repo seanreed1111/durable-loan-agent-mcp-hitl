@@ -13,6 +13,8 @@ from loan_desk.loanbook.models import (
     MOST_REWORKS,
     ChangeLine,
     ChangeSet,
+    LeftOut,
+    NotWritten,
     RedoStatus,
     SetStatus,
 )
@@ -77,12 +79,45 @@ def is_rejected_for_good(change_set: ChangeSet, line: ChangeLine) -> bool:
     )
 
 
-def not_written(change_sets: Sequence[ChangeSet]) -> Sequence[tuple[ChangeSet, ChangeLine]]:
-    """The changes of one job that didn't become a loan term and won't, oldest filing first. For
-    each term of a filing it is the last try, and only if none was written."""
-    last: dict[tuple[str, str, str], tuple[ChangeSet, ChangeLine]] = {}
-    for change_set in sorted(change_sets, key=lambda s: (s.document_order, s.revision)):
+def not_written(
+    everything: Sequence[ChangeSet], job_id: UUID, proposed_by: str
+) -> Sequence[NotWritten]:
+    """What a job has to report once it is done: the changes in its filings that didn't become a
+    loan term and won't, oldest filing first. For each term of a filing it is the last try, and
+    only if none was written by any job. What a person said no to in a job before this one counts
+    as well, and so does what the loan book couldn't take any more."""
+    mine = [s for s in everything if (s.job_id, s.proposed_by) == (job_id, proposed_by)]
+    filings = {s.document_id for s in latest(mine) if settles(s)}
+    last: dict[tuple[int, str, str], NotWritten] = {}
+    written: set[tuple[int, str, str]] = set()
+    for change_set in sorted(everything, key=lambda s: (s.document_order, s.change_set_id)):
+        if change_set.document_id not in filings:
+            continue
+        counts = change_set.status == "decided" or change_set in mine
+        for left_out in change_set.left_out if counts else ():
+            key = (change_set.document_order, left_out.facility_id, left_out.term_key)
+            last[key] = _not_written(change_set, left_out, "it came too late")
         for line in change_set.lines:
-            if line.status in ("applied", "rejected", "stale"):
-                last[change_set.document_id, line.facility_id, line.term_key] = (change_set, line)
-    return [(s, line) for s, line in last.values() if line.status != "applied"]
+            key = (change_set.document_order, line.facility_id, line.term_key)
+            if line.status == "applied":
+                written.add(key)
+            elif line.status in ("rejected", "stale") and counts:
+                last[key] = _not_written(change_set, line, _why_not(line))
+    return [last[key] for key in sorted(last.keys() - written)]
+
+
+def _not_written(change_set: ChangeSet, line: ChangeLine | LeftOut, why: str) -> NotWritten:
+    return NotWritten(
+        document_id=change_set.document_id,
+        term=f"{line.term_label}, {line.facility_name}",
+        value=str(line.new_value),
+        why=why,
+    )
+
+
+def _why_not(line: ChangeLine) -> str:
+    if line.status == "stale":
+        return "what it builds on has changed"
+    if line.reject_reason == CONDITIONS_NOT_MET:
+        return "its conditions won't be met"
+    return "rejected"

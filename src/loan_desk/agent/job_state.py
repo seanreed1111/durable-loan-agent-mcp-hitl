@@ -59,34 +59,44 @@ def render_job_state(
 
 def render_redo(run: JobRun, document_id: str, everything: Sequence[ChangeSet]) -> str | None:
     """What is left to do for a filing that was proposed before, by this job or by one that ended
-    too early. None for a filing that nobody has decided on yet."""
-    sets = sorted((s for s in everything if s.document_id == document_id), key=lambda s: s.revision)
+    too early. None for a filing that nobody has decided on yet, which is gone through as a whole.
+
+    What another job proposed and nobody decided on doesn't count: it will be taken back, so this
+    job has to propose it itself.
+    """
+    sets = sorted(
+        (s for s in everything if s.document_id == document_id), key=lambda s: s.change_set_id
+    )
     own = [s for s in sets if (s.job_id, s.proposed_by) == (run.job_id, run.actor.subject)]
-    begun = [s for s in own if _leaves_something_to_do(s)]
-    left_by_others = [s for s in rules.latest(sets) if s not in own and rules.needs_redo(s)]
-    basis = begun[-1:] or left_by_others
-    again = [
-        line
-        for s in basis
-        for line in s.lines
-        if line.status == "stale"
-        or (line.status == "rejected" and not rules.is_rejected_for_good(s, line))
-    ]
+    now = next(iter(rules.latest(own)), None)
+    if now is not None and now.status == "draft":  # begun already, in place of one of these
+        basis = [s for s in own if _was_to_be_done_again(s)][-1:]
+    else:
+        basis = [now] if now is not None and rules.needs_redo(now) else []
+    basis = basis or [s for s in sets if s.status == "decided" and s.redo_status == "open"]
     alone: dict[tuple[str, str], str] = {}
     for s in sets:
         for line in s.lines:
-            term = (line.term_key, line.facility_id)
             if line.status == "applied":
-                alone[term] = "written"
+                alone[_term(line)] = "written"
             elif rules.is_rejected_for_good(s, line):
-                alone[term] = "rejected for good"
-    for s in basis:
-        if s.status != "decided":
-            good = [line for line in s.lines if line.status in ("pending", "withdrawn")]
-            alone |= {(line.term_key, line.facility_id): "kept as it is" for line in good}
+                alone[_term(line)] = "rejected for good"
+    again = {
+        _term(line): line
+        for s in basis
+        for line in s.lines
+        if line.status in ("stale", "rejected") and _term(line) not in alone
+    }
+    if now is not None and now.status in ("draft", "pending", "expired"):
+        for line in now.lines:
+            if line.status == "pending" and _term(line) not in again:
+                alone[_term(line)] = "kept as it is"
     if not again and not alone:
         return None
-    lines = [DO_AGAIN, *(f"- {_words(line, _LONGEST_REASON_TO_ACT_ON)}" for line in again)]
+    lines = [
+        DO_AGAIN,
+        *(f"- {_words(line, _LONGEST_REASON_TO_ACT_ON)}" for line in again.values()),
+    ]
     if not again:
         lines.append("- nothing that is known")
     if alone:
@@ -97,8 +107,12 @@ def render_redo(run: JobRun, document_id: str, everything: Sequence[ChangeSet]) 
     return "\n".join(lines)
 
 
-def _leaves_something_to_do(change_set: ChangeSet) -> bool:
-    """Also true for one that was replaced by a draft that isn't submitted yet."""
+def _term(line: ChangeLine) -> tuple[str, str]:
+    return line.term_key, line.facility_id
+
+
+def _was_to_be_done_again(change_set: ChangeSet) -> bool:
+    """Also true for one that was replaced, which left its stale lines behind."""
     return rules.needs_redo(change_set) or (
         change_set.status == "withdrawn" and any(x.status == "stale" for x in change_set.lines)
     )

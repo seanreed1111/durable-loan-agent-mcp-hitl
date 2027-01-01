@@ -17,7 +17,7 @@ one with a rejected line, up to twice. ``rules.py`` says when a filing is settle
 import datetime as dt
 import hashlib
 import json
-from collections.abc import AsyncGenerator, Sequence
+from collections.abc import AsyncGenerator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
@@ -27,6 +27,7 @@ from pydantic import BaseModel
 from sqlalchemy import RowMapping, text
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
+from loan_desk.clock import EASTERN
 from loan_desk.filings.quotes import find_quote
 from loan_desk.loanbook import redo, rules
 from loan_desk.loanbook.models import (
@@ -51,6 +52,7 @@ from loan_desk.loanbook.models import (
 )
 from loan_desk.loanbook.values import TermValue
 from loan_desk.ports import Clock, Filing, FilingStore, Section
+from loan_desk.printable import looks_of
 
 SERVER = "loanbook"  # how the audit log names this part of the system
 APPROVAL_TTL = dt.timedelta(hours=72)  # how long a proposal waits for a decision
@@ -75,7 +77,7 @@ def payload_sha256(change_set: ChangeSet) -> str:
     }
     of_the_set = (
         *("status", "redo_status", "rework_no", "expires_at", "held_up_by"),
-        *("decided_by_name", "decided_at"),
+        *("decided_by_name", "decided_at", "left_out"),
     )
     return sha256_of(
         change_set.model_dump(
@@ -121,6 +123,7 @@ class _Call:
     arguments: object
     ids: dict[str, Any]
     job_id: UUID | None = None
+    left_out: redo.TooLate | None = None  # kept, although the call is refused
 
 
 @dataclass(frozen=True)
@@ -340,7 +343,16 @@ class PostgresLoanBook:
                 section = await self._filings.read_section(
                     loan_id, document_id, line.source_section
                 )
-                await _save_line(conn, actor, job_id, loan_id, filing, change_set_id, line, section)
+                try:
+                    await _save_line(
+                        conn, actor, job_id, loan_id, filing, change_set_id, line, section
+                    )
+                except Refused as refused:
+                    if refused.code == "out_of_order":
+                        call.left_out = redo.TooLate(
+                            actor, job_id, loan_id, document_id, line, str(refused)
+                        )
+                    raise
 
             saved = await self._load(conn, change_set_id)
             if saved != existing:  # a repeat changes nothing, so there is nothing to log
@@ -386,7 +398,9 @@ class PostgresLoanBook:
                     return existing
                 if existing is not None and not is_redo:
                     raise Refused(
-                        "has_lines", f"There are already proposed changes for {document_id}."
+                        "has_lines",
+                        f"There are already proposed changes for {document_id}. If they are wrong, "
+                        "take them back with withdraw_change_set first.",
                     )
                 await redo.check_is_open(conn, actor, job_id, loan_id, document_id)
                 change_set_id = await self._give_up_the_rest(
@@ -408,8 +422,9 @@ class PostgresLoanBook:
                 if existing.status != "draft":
                     return existing
                 await redo.check_is_open(conn, actor, job_id, loan_id, document_id)
-                change_set_id = existing.change_set_id
-                await self._freeze(conn, actor, job_id, loan_id, filing, existing)
+                change_set_id = await self._submit_what_can_be(
+                    conn, actor, job_id, loan_id, filing, existing
+                )
 
             call.ids["change_set_id"] = str(change_set_id)
             call.ids["stale"] = [
@@ -431,18 +446,12 @@ class PostgresLoanBook:
         if existing is not None and rules.is_undecided(existing):
             change_set_id = await _replace(conn, actor, job_id, loan_id, filing, existing)
             kept = await self._load(conn, change_set_id)
-            if kept.lines:
-                await self._freeze(conn, actor, job_id, loan_id, filing, kept)
-                return change_set_id
-            await _set_status(conn, change_set_id, "no_changes")
-        else:
-            change_set_id = await _insert_change_set(
-                conn, actor, job_id, loan_id, filing, "no_changes"
-            )
+            return await self._submit_what_can_be(conn, actor, job_id, loan_id, filing, kept)
+        change_set_id = await _insert_change_set(conn, actor, job_id, loan_id, filing, "no_changes")
         await redo.close_redos(conn, change_set_id)
         return change_set_id
 
-    async def _freeze(
+    async def _submit_what_can_be(
         self,
         conn: AsyncConnection,
         actor: Actor,
@@ -450,11 +459,31 @@ class PostgresLoanBook:
         loan_id: str,
         filing: Filing,
         draft: ChangeSet,
-    ) -> None:
+    ) -> UUID:
+        """A person can have decided on something since a line was saved, so that the line would
+        come too late now. It is out of date then, and the others go on without it."""
+        change_set_id, lines = draft.change_set_id, draft.lines
+        too_late: list[UUID] = []
+        for line in lines:
+            try:
+                await _refresh_base(conn, actor, job_id, loan_id, filing, change_set_id, line)
+            except Refused as refused:
+                if refused.code not in ("already_written", "nothing_to_remove", "out_of_order"):
+                    raise
+                too_late.append(line.change_id)
+        if too_late:
+            await redo.set_stale(conn, too_late)
+            change_set_id = await _replace(conn, actor, job_id, loan_id, filing, draft)
+            lines = (await self._load(conn, change_set_id)).lines
+        if not lines:
+            await _set_status(conn, change_set_id, "no_changes")
+            await redo.close_redos(conn, change_set_id)
+            return change_set_id
+        await self._freeze(conn, change_set_id)
+        return change_set_id
+
+    async def _freeze(self, conn: AsyncConnection, change_set_id: UUID) -> None:
         """From then on a person can decide on it, and it can't change any more."""
-        change_set_id = draft.change_set_id
-        for line in draft.lines:
-            await _refresh_base(conn, actor, job_id, loan_id, filing, change_set_id, line)
         fresh = await self._load(conn, change_set_id)
         await conn.execute(
             text(
@@ -530,6 +559,7 @@ class PostgresLoanBook:
             self._check_may_decide(actor, change_set, decision)
             await self._check_its_turn(conn, change_set)
             answers = _check_every_line_is_answered(change_set, decision)
+            _check_no_date_is_ahead(change_set, answers, self._clock.now())
 
             # Work everything out first. A refusal here leaves every line as it was.
             outcomes = {
@@ -745,6 +775,8 @@ class PostgresLoanBook:
             call.ids["refusal"] = refused.code
             async with self._engine.begin() as conn:
                 await _audit(conn, call, "refused")
+                if call.left_out is not None:
+                    await redo.note_left_out(conn, call.left_out)
             raise
 
 
@@ -887,6 +919,7 @@ async def _load_change_set(
     # The line is out of date too if the loan has that facility by now under another name.
     # A line that was carried over into a new revision is still the same one to what builds on it.
     # change_id is a version 7 UUID, so sorting by it gives the order the lines were proposed in.
+    left_out = await redo.load_left_out(conn, change_set_id)
     lines = await conn.execute(
         text(
             """
@@ -942,6 +975,7 @@ async def _load_change_set(
             **found.mappings().one(),
             "facilities": [dict(row) for row in facilities.mappings()],
             "lines": [dict(row) for row in lines.mappings()],
+            "left_out": left_out,
         }
     )
 
@@ -1094,6 +1128,7 @@ async def _save_facility(
         )
     if await _facility_exists(conn, loan_id, facility.facility_id):
         raise Refused("wrong_facility", f"Facility {facility.facility_id} already exists.")
+    await _check_name_is_free(conn, loan_id, change_set_id, facility)
     await conn.execute(
         text(
             """
@@ -1106,6 +1141,35 @@ async def _save_facility(
         ),
         {"change_set_id": change_set_id, **facility.model_dump()},
     )
+
+
+async def _check_name_is_free(
+    conn: AsyncConnection, loan_id: str, change_set_id: UUID, facility: ProposedFacility
+) -> None:
+    """A person tells facilities apart by their names, so two can't look the same."""
+    known = await conn.execute(
+        text(
+            """
+            SELECT facility_id, name FROM loanbook.facilities WHERE loan_id = :loan_id
+            UNION ALL
+            SELECT p.facility_id, p.name FROM loanbook.change_sets this
+            JOIN loanbook.change_sets s ON s.loan_id = this.loan_id AND s.job_id = this.job_id
+              AND s.proposed_by = this.proposed_by AND s.status IN ('draft', 'pending', 'decided')
+            JOIN loanbook.proposed_facilities p ON p.change_set_id = s.change_set_id
+            WHERE this.change_set_id = :change_set_id
+            """
+        ),
+        {"loan_id": loan_id, "change_set_id": change_set_id},
+    )
+    for row in known:
+        if row.facility_id != facility.facility_id and looks_of(row.name) == looks_of(
+            facility.name
+        ):
+            raise Refused(
+                "wrong_facility",
+                f"Facility {row.facility_id} has that name already. Use its id, or the full name "
+                "that the filing gives the new one.",
+            )
 
 
 async def _facility_exists(conn: AsyncConnection, loan_id: str, facility_id: str) -> bool:
@@ -1408,6 +1472,22 @@ def _check_every_line_is_answered(
                 "decision_incomplete", f"{line.term_label} doesn't wait for any conditions."
             )
     return answers
+
+
+def _check_no_date_is_ahead(
+    change_set: ChangeSet, answers: Mapping[UUID, LineDecision], now: dt.datetime
+) -> None:
+    """Conditions that were met were met by today. A slip of the keyboard could otherwise put a
+    term years ahead, and nothing before that day could be written any more."""
+    today = now.astimezone(EASTERN).date()
+    for line in change_set.lines:
+        met = answers[line.change_id].effective_from
+        if met is not None and met > today:
+            raise Refused(
+                "decision_incomplete",
+                f"The conditions of {line.term_label} can't have been met on {met}. That day is "
+                "still to come.",
+            )
 
 
 async def _judge(

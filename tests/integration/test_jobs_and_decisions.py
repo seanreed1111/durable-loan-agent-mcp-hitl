@@ -14,12 +14,14 @@ import pytest
 
 from loan_desk.agent.runner import AgentStopped
 from loan_desk.jobs.decisions import Deliverer, StoredDecision, on_their_way
-from loan_desk.loanbook.models import ChangeSet, Decision, DecisionResult, Refused
+from loan_desk.jobs.sign_ins import welcome_back
+from loan_desk.jobs.states import change_state
+from loan_desk.loanbook.models import ChangeSet, Decision, DecisionResult, ProposedLine, Refused
 from loan_desk.mcp_client import ServerUnreachable, ToolCallFailed
 from loan_desk.ports import ApprovalBook, RoleMissing, SignInNeeded
 from tests.integration.conftest import Desk
 from tests.integration.job_support import JobDesk, open_job_desk
-from tests.support import LOAN
+from tests.support import ALICE, LOAN, ZOE
 
 pytestmark = pytest.mark.integration
 
@@ -48,6 +50,19 @@ async def decided(
     answer = await jobs.decide(await jobs.latest(document_id), *rejected, **options)
     assert answer.status_code == 200, answer.text
     return DecisionResult.model_validate(answer.json())
+
+
+async def address_of(jobs: JobDesk, document_id: str = AGREEMENT) -> str:
+    return f"/change-sets/{(await jobs.latest(document_id)).change_set_id}"
+
+
+async def fail(jobs: JobDesk, job: str) -> None:
+    """Something that the person can resume the job after."""
+    async with jobs.desk.owner.begin() as conn:
+        job_id = UUID(job.removeprefix("/jobs/"))
+        await change_state(conn, job_id, "queued")
+        await change_state(conn, job_id, "running")
+        await change_state(conn, job_id, "failed", problem="Something.")
 
 
 async def count_written(jobs: JobDesk) -> int:
@@ -417,7 +432,7 @@ async def test_it_waits_for_bob_to_sign_in_again(jobs: JobDesk) -> None:
 
 
 @pytest.mark.parametrize(
-    "error", [RoleMissing("Bob isn't an approver any more."), Refused("expired", "Too late.")]
+    "error", [RoleMissing("Bob isn't an approver any more."), Refused("out_of_order", "Too early.")]
 )
 async def test_a_stored_decision_that_is_refused_is_done_with_and_bob_hears_of_it(
     jobs: JobDesk, error: Exception
@@ -442,12 +457,157 @@ async def test_an_error_that_stays_isnt_tried_for_ever(jobs: JobDesk) -> None:
     assert len(await on_their_way(jobs.api_engine)) == 1
     async with jobs.desk.owner.begin() as conn:
         await conn.exec_driver_sql(
-            "UPDATE desk.decisions SET stored_at = stored_at - interval '11 minutes'"
+            "UPDATE desk.decisions SET failing_since = failing_since - interval '11 minutes'"
         )
-    await deliver_all(jobs, Away(ServerUnreachable("It is away.")))
-    assert len(await on_their_way(jobs.api_engine)) == 1  # one that is only away comes back
     await deliver_all(jobs, broken)
     assert await on_their_way(jobs.api_engine) == []
+    bob = await jobs.request("GET", await address_of(jobs), person="Bob")
+    assert bob.json()["not_recorded"] == "The loan book doesn't answer now."
+
+
+async def test_one_error_after_a_long_wait_isnt_the_end(jobs: JobDesk) -> None:
+    """Bob was signed out all night, and the loan book was away. That doesn't count."""
+    await proposed(jobs)
+    await store_while_away(jobs)
+    async with jobs.desk.owner.begin() as conn:
+        await conn.exec_driver_sql(
+            "UPDATE desk.decisions SET stored_at = stored_at - interval '9 hours', "
+            "failing_since = clock_timestamp() - interval '9 hours'"
+        )
+    await deliver_all(jobs, Away(ServerUnreachable("It is away.")))
+    await deliver_all(jobs, Away(ToolCallFailed("The connection was closed.")))
+    await deliver_all(jobs, jobs.desk.loan_book)
+    assert await count_written(jobs) == 3
+
+
+async def test_what_a_server_said_that_failed_is_only_in_the_log(jobs: JobDesk) -> None:
+    await proposed(jobs)
+    await store_while_away(jobs)
+    await deliver_all(jobs, Away(ToolCallFailed("http://loanbook-mcp:8002 says: boom")))
+    shown = (await jobs.request("GET", await address_of(jobs), person="Bob")).json()
+    assert shown["on_their_way"][0]["problem"] == "The loan book doesn't answer now."
+
+
+async def test_that_it_had_run_out_isnt_said_any_more_once_it_is_renewed(jobs: JobDesk) -> None:
+    await proposed(jobs)
+    await store_while_away(jobs)
+    await deliver_all(jobs, Away(Refused("expired", "It ran out.")))
+    async with jobs.desk.owner.begin() as conn:
+        await conn.exec_driver_sql("UPDATE loanbook.change_sets SET expires_at = now()")
+    path = await address_of(jobs)
+    shown = (await jobs.request("GET", path, person="Bob")).json()
+    assert shown["not_recorded"] == "It ran out."
+    assert (await jobs.request("POST", f"{path}/renew", person="Bob")).status_code == 200
+    shown = (await jobs.request("GET", path, person="Bob")).json()
+    assert shown["not_recorded"] is None
+
+
+# --- When the job has ended meanwhile ---------------------------------------------------
+
+
+async def test_a_stored_decision_isnt_written_once_the_job_is_cancelled(jobs: JobDesk) -> None:
+    job = await proposed(jobs)
+    await store_while_away(jobs)
+    path = await address_of(jobs)
+    await jobs.post(f"{job}/cancel")
+    await deliver_all(jobs, jobs.desk.loan_book)
+    await jobs.work()
+    assert await count_written(jobs) == 0
+    assert await on_their_way(jobs.api_engine) == []
+    shown = (await jobs.request("GET", path, person="Bob")).json()
+    assert shown["why_not"] == "It was taken back."
+    assert shown["not_recorded"] == "The job that proposed this was cancelled."
+
+
+async def test_a_stored_decision_waits_until_a_failed_job_is_resumed(jobs: JobDesk) -> None:
+    job = await proposed(jobs)
+    await store_while_away(jobs)
+    await fail(jobs, job)
+    await deliver_all(jobs, jobs.desk.loan_book)
+    (stored,) = await on_their_way(jobs.api_engine)
+    assert "Alice has to resume it first." in str(stored.problem)
+    assert await count_written(jobs) == 0
+    await jobs.post(f"{job}/resume")
+    await deliver_all(jobs, jobs.desk.loan_book)
+    assert await count_written(jobs) == 3
+
+
+async def test_what_the_loan_book_has_recorded_is_told_even_to_a_cancelled_job(
+    jobs: JobDesk,
+) -> None:
+    job = await proposed(jobs)
+    await store_while_away(jobs)
+    (stored,) = await on_their_way(jobs.api_engine)
+    sent = stored.decision.model_copy(update={"stored_at": stored.stored_at})
+    await jobs.desk.loan_book.decide_change_set(stored.person, sent)
+    await jobs.post(f"{job}/cancel")
+    await deliver_all(jobs, jobs.desk.loan_book)
+    (row,) = await jobs.desk.rows("SELECT outcome FROM desk.decisions")
+    assert row["outcome"] == "recorded"
+    assert "filing_decided" in await jobs.kinds(job)
+
+
+async def test_a_late_decision_doesnt_hide_that_proposals_are_still_open(jobs: JobDesk) -> None:
+    """A cancelled job's proposals couldn't be taken back, and then a decision came in."""
+    job = await proposed(jobs)
+    job_id = UUID(job.removeprefix("/jobs/"))
+    await store_while_away(jobs)
+    (stored,) = await on_their_way(jobs.api_engine)
+    sent = stored.decision.model_copy(update={"stored_at": stored.stored_at})
+    await jobs.desk.loan_book.decide_change_set(stored.person, sent)
+    await jobs.post(f"{job}/cancel")
+    real = jobs.book
+
+    class SignedOut:
+        def __getattr__(self, name: str):
+            return getattr(real, name)
+
+        async def start_run(self, *_: object) -> None:
+            raise SignInNeeded("Alice has to sign in again.")
+
+    jobs.book = SignedOut()  # ty: ignore
+    with pytest.raises(SignInNeeded):
+        await jobs.worker().withdraw(job_id)
+    await deliver_all(jobs, jobs.desk.loan_book)
+    assert (await jobs.kinds(job))[-2:] == ["proposals_still_open", "filing_decided"]
+    jobs.book = real
+    async with jobs.desk.owner.begin() as conn:  # the queue has stopped trying
+        await conn.exec_driver_sql("TRUNCATE desk.procrastinate_jobs CASCADE")
+    await welcome_back(jobs.api_engine, jobs.queue, ALICE)
+    await jobs.work()
+    assert "pending" not in await jobs.proposals()
+
+
+async def test_another_jobs_decision_wakes_the_one_that_waits(jobs: JobDesk) -> None:
+    """What it proposed can rest on something that has just changed."""
+    job = await proposed(jobs)
+    agreement = (await jobs.desk.run_agent())[0]  # of no job of the desk, as in the demo
+    assert (await jobs.decide(agreement)).status_code == 200
+    assert (await jobs.get(job))["state"] == "queued"
+    await jobs.work()
+    now = await jobs.get(job)
+    assert now["waiting_for"] == ["approval"]
+    own = [s for s in await jobs.desk.loan_book.get_change_sets(LOAN) if str(s.job_id) in job]
+    undecided = [s for s in own if s.status == "pending"]
+    assert undecided
+    assert all(line.status == "pending" for s in undecided for line in s.lines)
+
+
+async def test_anybody_can_use_a_jobs_id_and_that_doesnt_make_it_the_jobs(jobs: JobDesk) -> None:
+    """What Zoe proposes under the id of Alice's job isn't tied to how that job is doing."""
+    job = await proposed(jobs)
+    jobs.desk.job_id = UUID(job.removeprefix("/jobs/"))
+    line = ProposedLine.model_validate(
+        (await jobs.latest(AGREEMENT)).lines[0].model_dump(include=set(ProposedLine.model_fields))
+    )
+    names = (ZOE, jobs.desk.job_id, LOAN, AGREEMENT)
+    await jobs.desk.loan_book.propose_changes(*names, [line])
+    hers = await jobs.desk.loan_book.submit_change_set(*names)
+    await jobs.post(f"{job}/cancel")
+    assert (await jobs.decide(hers)).status_code == 200
+    (row,) = await jobs.desk.rows("SELECT job_id FROM desk.decisions")
+    assert row["job_id"] is None
+    assert "filing_decided" not in await jobs.kinds(job)
 
 
 async def test_one_that_cant_be_delivered_doesnt_hold_up_the_others(jobs: JobDesk) -> None:

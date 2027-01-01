@@ -134,6 +134,18 @@ class ChangeLine(_Frozen):
         return self.effective_from is None
 
 
+class LeftOut(_Frozen):
+    """A change that the agent wanted to propose and couldn't, because it would come too late: the
+    term has been changed on a later day already. Nobody decides on it, but people should know."""
+
+    facility_id: str
+    facility_name: str  # its id, if the loan has no such facility yet
+    term_key: str
+    term_label: str
+    new_value: TermValue
+    reason: str
+
+
 class ChangeSet(_Frozen):
     """What one job proposes for one filing. It is ``expired`` once ``expires_at`` has passed
     without a decision, until an approver renews it."""
@@ -150,12 +162,25 @@ class ChangeSet(_Frozen):
     redo_status: RedoStatus = "none"
     rework_no: int = 0  # how often a person has sent it back
     expires_at: dt.datetime | None = None
-    held_up_by: tuple[str, ...] = ()  # earlier filings that have to be settled first
+    # The earlier filings that have to be settled first. Only ``get_change_sets`` fills it in.
+    held_up_by: tuple[str, ...] = ()
     decided_by_name: str | None = None
     decided_at: dt.datetime | None = None
     payload_sha256: Sha256 | None
     facilities: tuple[ProposedFacility, ...]
     lines: tuple[ChangeLine, ...]
+    left_out: tuple[LeftOut, ...] = ()  # of the whole job, for this filing
+
+
+class NotWritten(BaseModel):
+    """A change that didn't become a loan term and won't."""
+
+    model_config = ConfigDict(frozen=True)
+
+    document_id: str
+    term: str
+    value: str
+    why: str
 
 
 class LineDecision(_Frozen):

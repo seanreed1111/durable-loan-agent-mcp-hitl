@@ -69,10 +69,11 @@ class Desk:
 
     async def book_for(self, stored: StoredDecision) -> ApprovalBook:
         """To deliver a decision later, with a sign-in of the person who made it."""
-        session = await self.sessions.find_for(stored.subject, stored.session_key)
-        if session is None:
-            raise SignInNeeded(f"{stored.name} has to sign in again.")
-        return self.approvals(session).decides
+        while session := await self.sessions.find_for(stored.subject, stored.session_key):
+            if await self.is_still_known(session):
+                return self.approvals(session).decides
+            # That one has ended at Keycloak, so it is gone here too by now. They may have another.
+        raise SignInNeeded(f"{stored.name} has to sign in again.")
 
     async def check_agent_can_work(self, session: Session) -> None:
         """For this person, and for long enough to go through a filing. Raises RoleMissing or

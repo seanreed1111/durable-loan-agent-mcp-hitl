@@ -29,13 +29,28 @@ CREATE TABLE desk.decisions (
   stored_at timestamptz NOT NULL DEFAULT clock_timestamp(),
   outcome text CHECK (outcome IN ('recorded','refused')),  -- NULL until the loan book answered
   problem text,                                -- why it was refused, or what it waits for
+  refusal_code text,                           -- the loan book's, if it was the loan book
+  failing_since timestamptz,                   -- while the loan book answers with an error
   settled_at timestamptz,
   CHECK ((outcome IS NULL) = (settled_at IS NULL)),
   CHECK (outcome IS DISTINCT FROM 'refused' OR problem IS NOT NULL)
 );
 CREATE UNIQUE INDEX one_open_decision_per_person ON desk.decisions (change_set_id, subject)
   WHERE outcome IS NULL;
-CREATE INDEX decisions_by_job ON desk.decisions (job_id, settled_at);
+CREATE INDEX decisions_by_loan ON desk.decisions (loan_id, settled_at);
+
+-- What a job couldn't propose, because the term had been changed on a later day by then.
+CREATE TABLE loanbook.left_out_changes (
+  loan_id text NOT NULL REFERENCES loanbook.loans,
+  document_id text NOT NULL,
+  job_id uuid NOT NULL,
+  proposed_by text NOT NULL,
+  facility_id text NOT NULL,
+  term_key text NOT NULL REFERENCES loanbook.term_definitions,
+  new_value jsonb NOT NULL,
+  reason text NOT NULL,
+  PRIMARY KEY (proposed_by, job_id, document_id, facility_id, term_key)
+);
 
 ALTER TABLE loanbook.proposed_changes
   ADD COLUMN carried_from uuid REFERENCES loanbook.proposed_changes;
@@ -45,8 +60,10 @@ ALTER TABLE loanbook.proposed_changes
 
 # The worker only needs to know that there was a decision, not what it was.
 GRANTS = """
-GRANT SELECT, INSERT, UPDATE (outcome, problem, settled_at) ON desk.decisions TO desk_api;
-GRANT SELECT (job_id, outcome, settled_at) ON desk.decisions TO desk_worker;
+GRANT SELECT, INSERT, UPDATE (outcome, problem, refusal_code, failing_since, settled_at)
+  ON desk.decisions TO desk_api;
+GRANT SELECT (loan_id, outcome, settled_at) ON desk.decisions TO desk_worker;
+GRANT SELECT, INSERT, UPDATE (new_value, reason) ON loanbook.left_out_changes TO loanbook_app;
 """
 
 # Proposals run out from now on. Those that wait already get the usual three days from today.
@@ -57,7 +74,7 @@ ALTER TABLE loanbook.change_sets
 """
 
 # Until now a filing counted as open if everything in its proposal was rejected, and the next job
-# tried again. Now that is what an open redo says. Not if a later filing has written one of those
+# tried again. Now that is what an open redo says. Not if a later filing has written each of those
 # terms since: an earlier value can't be written after that.
 REJECTED_FILINGS = """
 UPDATE loanbook.change_sets s SET redo_status = 'open'
@@ -68,13 +85,14 @@ WHERE s.status = 'decided'
                     AND newer.revision > s.revision AND newer.status <> 'withdrawn')
   AND NOT EXISTS (SELECT FROM loanbook.proposed_changes c
                   WHERE c.change_set_id = s.change_set_id AND c.status = 'applied')
-  AND NOT EXISTS (
+  AND EXISTS (
     SELECT FROM loanbook.proposed_changes c
-    JOIN loanbook.term_versions v
-      ON v.loan_id = s.loan_id AND v.facility_id = c.facility_id AND v.term_key = c.term_key
-    JOIN loanbook.proposed_changes written ON written.change_id = v.change_id
-    JOIN loanbook.change_sets ws ON ws.change_set_id = written.change_set_id
-    WHERE c.change_set_id = s.change_set_id AND ws.document_order > s.document_order
+    WHERE c.change_set_id = s.change_set_id AND NOT EXISTS (
+      SELECT FROM loanbook.term_versions v
+      JOIN loanbook.proposed_changes written ON written.change_id = v.change_id
+      JOIN loanbook.change_sets ws ON ws.change_set_id = written.change_set_id
+      WHERE v.loan_id = s.loan_id AND v.facility_id = c.facility_id AND v.term_key = c.term_key
+        AND ws.document_order > s.document_order)
   )
 """
 

@@ -6,6 +6,7 @@ which has locked the loan.
 
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
+from typing import Any
 from uuid import UUID
 
 from sqlalchemy import text
@@ -25,6 +26,83 @@ from loan_desk.loanbook.models import (
     SetStatus,
 )
 from loan_desk.ports import Filing
+
+
+@dataclass(frozen=True)
+class TooLate:
+    """A line that a job can't propose, because the term has been changed on a later day."""
+
+    actor: Actor
+    job_id: UUID
+    loan_id: str
+    document_id: str
+    line: ProposedLine
+    reason: str
+
+
+async def note_left_out(conn: AsyncConnection, it: TooLate) -> None:
+    """So that people hear of it. The agent may still find a better date, or leave the line out."""
+    await conn.execute(
+        text(
+            """
+            INSERT INTO loanbook.left_out_changes
+              (loan_id, document_id, job_id, proposed_by, facility_id, term_key, new_value, reason)
+            VALUES (:loan_id, :document_id, :job_id, :subject, :facility_id, :term_key,
+                    CAST(:new_value AS jsonb), :reason)
+            ON CONFLICT (proposed_by, job_id, document_id, facility_id, term_key)
+              DO UPDATE SET new_value = excluded.new_value, reason = excluded.reason
+            """
+        ),
+        {
+            "loan_id": it.loan_id,
+            "document_id": it.document_id,
+            "job_id": it.job_id,
+            "subject": it.actor.subject,
+            "facility_id": it.line.facility_id,
+            "term_key": it.line.term_key,
+            "new_value": it.line.new_value.model_dump_json(),
+            "reason": it.reason,
+        },
+    )
+
+
+async def load_left_out(conn: AsyncConnection, change_set_id: UUID) -> Sequence[dict[str, Any]]:
+    """Without the terms that the job could propose for this filing in the end."""
+    rows = await conn.execute(
+        text(
+            """
+            SELECT o.facility_id, coalesce(f.name, o.facility_id) AS facility_name,
+                   o.term_key, d.label AS term_label, o.new_value, o.reason
+            FROM loanbook.change_sets this
+            JOIN loanbook.left_out_changes o
+              ON o.proposed_by = this.proposed_by AND o.job_id = this.job_id
+              AND o.document_id = this.document_id
+            JOIN loanbook.term_definitions d USING (term_key)
+            LEFT JOIN loanbook.facilities f
+              ON f.loan_id = o.loan_id AND f.facility_id = o.facility_id
+            WHERE this.change_set_id = :id AND NOT EXISTS (
+              SELECT FROM loanbook.change_sets s
+              JOIN loanbook.proposed_changes c USING (change_set_id)
+              WHERE s.proposed_by = this.proposed_by AND s.job_id = this.job_id
+                AND s.document_id = this.document_id
+                AND c.facility_id = o.facility_id AND c.term_key = o.term_key
+                AND c.status NOT IN ('stale', 'withdrawn'))
+            ORDER BY d.label, o.facility_id
+            """
+        ),
+        {"id": change_set_id},
+    )
+    return [dict(row) for row in rows.mappings()]
+
+
+async def set_stale(conn: AsyncConnection, change_ids: Sequence[UUID]) -> None:
+    await conn.execute(
+        text(
+            "UPDATE loanbook.proposed_changes SET status = 'stale' "
+            "WHERE change_id = ANY(CAST(:ids AS uuid[]))"
+        ),
+        {"ids": list(change_ids)},
+    )
 
 
 async def find_what_builds_on(conn: AsyncConnection, change_set_id: UUID) -> Sequence[str]:
@@ -183,15 +261,19 @@ async def withdraw(conn: AsyncConnection, change_set_id: UUID) -> None:
 
 async def close_redos(conn: AsyncConnection, change_set_id: UUID) -> None:
     """This is the answer to what had to be done again. Not when it is submitted, but when it is
-    decided: if the job were cancelled in between, the change would be lost."""
+    decided: if the job were cancelled in between, the change would be lost. If it settles the
+    filing, that is also the end of what other jobs had to do for it."""
     await conn.execute(
         text(
             """
             UPDATE loanbook.change_sets s SET redo_status = 'closed'
             FROM loanbook.change_sets answer
             WHERE answer.change_set_id = :id AND s.redo_status = 'open'
-              AND s.proposed_by = answer.proposed_by AND s.job_id = answer.job_id
-              AND s.document_id = answer.document_id AND s.revision < answer.revision
+              AND s.change_set_id <> answer.change_set_id
+              AND s.loan_id = answer.loan_id AND s.document_id = answer.document_id
+              AND (answer.redo_status <> 'open' OR (
+                     s.proposed_by = answer.proposed_by AND s.job_id = answer.job_id
+                     AND s.revision < answer.revision))
             """
         ),
         {"id": change_set_id},

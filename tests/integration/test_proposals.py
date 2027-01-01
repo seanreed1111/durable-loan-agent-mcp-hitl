@@ -520,6 +520,31 @@ async def test_nothing_is_removed_twice(desk: Desk) -> None:
     )
     await desk.loan_book.propose_changes(ALICE, late, LOAN, "amendment-2", [remove_later])
     await desk.decide(await desk.loan_book.submit_change_set(ALICE, early, LOAN, "amendment-1"))
-    with pytest.raises(Refused) as refused:
-        await desk.loan_book.submit_change_set(ALICE, late, LOAN, "amendment-2")
-    assert refused.value.code == "nothing_to_remove"
+    submitted = await desk.loan_book.submit_change_set(ALICE, late, LOAN, "amendment-2")
+    assert (submitted.status, submitted.lines) == ("no_changes", ())
+
+
+async def test_a_new_facility_cant_have_the_name_of_another(desk: Desk) -> None:
+    """The id is different, and a person goes by the name."""
+    _, _, second = await desk.run_agent()
+    (known,) = second.facilities
+    line = ProposedLine.model_validate(
+        second.lines[1].model_dump(include=set(ProposedLine.model_fields))
+    ).model_copy(update={"facility_id": "incremental-2"})
+    assert line.facility_id != known.facility_id
+    await desk.loan_book.withdraw_change_set(ALICE, desk.job_id, LOAN, "amendment-2")
+    for name in ("initial  term\u200b loan", "Initial Term Loan"):
+        new = known.model_copy(update={"facility_id": "incremental-2", "name": name})
+        with pytest.raises(Refused, match="Facility initial has that name already") as refused:
+            await desk.loan_book.propose_changes(
+                ALICE, desk.job_id, LOAN, "amendment-2", [line], [new]
+            )
+        assert refused.value.code == "wrong_facility"
+    await desk.loan_book.propose_changes(
+        ALICE,
+        desk.job_id,
+        LOAN,
+        "amendment-2",
+        [line],
+        [known.model_copy(update={"facility_id": "incremental-2"})],
+    )

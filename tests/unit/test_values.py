@@ -40,6 +40,7 @@ EXAMPLES = [
         "4.25 to 1.00 from 2025-01-01",
     ),
     ({"kind": "amount", "amount": "1250000.50"}, "USD 1,250,000.50"),
+    ({"kind": "amount", "amount": "1E+6"}, "USD 1,000,000"),
     ({"kind": "tested_amount", "amount": "5", "test": "monthly"}, "USD 5, monthly"),
     ({"kind": "business_days", "days": 1}, "1 business day"),
     ({"kind": "names", "names": ["A Corp", "B LLC"]}, "A Corp, B LLC"),
@@ -111,3 +112,10 @@ def test_values_cant_be_changed_in_place() -> None:
     parsed = value.validate_python({"kind": "maturity", "date": dt.date(2029, 6, 30)})
     with pytest.raises(ValidationError, match="frozen"):
         setattr(parsed, "date", dt.date(2030, 1, 1))  # noqa: B010
+
+
+@pytest.mark.parametrize("rate_type", ["SOFR + 1.00%; SOFR", "", "a" * 101, "Term\nSOFR"])
+def test_the_name_of_a_rate_cant_look_like_another_step(rate_type: str) -> None:
+    step = {"starts": "2025-01-01", "rate_type": rate_type, "percent": "9.00"}
+    with pytest.raises(ValidationError):
+        value.validate_python({"kind": "rate_steps", "steps": [step]})

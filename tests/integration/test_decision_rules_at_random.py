@@ -18,6 +18,7 @@ from hypothesis import settings as hypothesis_settings
 from hypothesis import strategies as st
 from sqlalchemy.ext.asyncio import AsyncEngine
 
+from loan_desk.agent.job_state import LEAVE_ALONE, render_redo
 from loan_desk.db import open_engine
 from loan_desk.filings.redlines import Run
 from loan_desk.loanbook import rules
@@ -33,14 +34,18 @@ from loan_desk.loanbook.models import (
 from loan_desk.loanbook.seed import seed_loan
 from loan_desk.loanbook.service import PostgresLoanBook
 from loan_desk.loanbook.values import AmountWithTestValue, MaturityValue
-from loan_desk.ports import Filing, Section
+from loan_desk.ports import Filing, JobRun, Section
 from loan_desk.settings import Settings
 from tests.support import ALICE, BOB, DANA, FixedClock, tiny_loan
 
 pytestmark = pytest.mark.integration
 
 TERMS = (("initial", "maturity_date"), ("all", "minimum_liquidity"))
-START = dt.datetime(2027, 1, 4, tzinfo=dt.UTC)
+LABELS = {
+    "Maturity date, Initial Term Loan": "maturity_date",
+    "Minimum liquidity, Whole loan": "minimum_liquidity",
+}
+START = dt.datetime(2030, 1, 4, tzinfo=dt.UTC)  # after every date below
 QUOTE = "These words change something."
 HOUR = dt.timedelta(hours=1)
 
@@ -104,8 +109,8 @@ class Walk:
                 *((self.renew, s) for s in self.sets if self.can_be_decided(s, "expired")),
             ]
             assert actions, f"Nobody can do anything. {self.did}"
-            if self.choose.random() < 0.04 and len(self.jobs) < 4:
-                await self.cancel()
+            if self.choose.random() < 0.06 and len(self.jobs) < 5:
+                await self.end_the_job()
             elif self.choose.random() < 0.04:
                 self.clock.moment += 80 * HOUR
                 self.did.append("80 hours pass")
@@ -129,6 +134,7 @@ class Walk:
     def can_be_decided(self, change_set: ChangeSet, status: str = "pending") -> bool:
         return (
             change_set.status == status
+            and change_set.job_id == self.jobs[-1]
             and not change_set.held_up_by
             and not rules.needs_redo(change_set)
         )
@@ -138,21 +144,24 @@ class Walk:
     async def work(self, filing: Filing) -> None:
         """The agent proposes what this filing changes and what isn't done yet. It doesn't always
         have something better for what was rejected."""
-        name, latest = filing.document_id, self.latest(filing.document_id)
-        past = [(s, line) for s in self.sets if s.document_id == name for line in s.lines]
+        name, sets = (
+            filing.document_id,
+            [s for s in self.sets if s.document_id == filing.document_id],
+        )
+        told = render_redo(JobRun(ALICE, self.jobs[-1], self.loan_id), name, self.sets)
+        to_do = (told or "").partition(LEAVE_ALONE)[0]
         lines: list[ProposedLine] = []
         for (facility_id, term_key), is_conditional in self.truth[name].items():
             about = [
-                (s, x) for s, x in past if (x.facility_id, x.term_key) == (facility_id, term_key)
+                (s, x)
+                for s in sets
+                for x in s.lines
+                if (x.facility_id, x.term_key) == (facility_id, term_key)
             ]
-            is_kept = latest is not None and any(
-                s == latest and x.status == "pending" for s, x in about
-            )
-            is_over = any(
-                x.status == "applied" or rules.is_rejected_for_good(s, x) for s, x in about
-            )
             was_rejected = any(x.status == "rejected" for _, x in about)
-            if is_kept or is_over or (was_rejected and self.choose.random() < 0.2):
+            if told is not None and term_key not in to_do:
+                continue
+            if was_rejected and self.choose.random() < 0.2:
                 continue
             value = (
                 MaturityValue(date=dt.date(2030, 1, 1) + dt.timedelta(days=len(about)))
@@ -178,7 +187,9 @@ class Walk:
             try:
                 await self.book.propose_changes(*names, [line])
                 sent += 1
-            except Refused as refused:  # the approver's date for an earlier one came too late
+            except (
+                Refused
+            ) as refused:  # the approver's date for an earlier one came too late for it
                 assert refused.code == "out_of_order", self.did
                 self.did.append(f"{name}: {line.term_key} comes too late")
         await self.book.submit_change_set(*names, has_no_changes=not sent)
@@ -216,15 +227,18 @@ class Walk:
         await self.book.renew_change_set(BOB, change_set.change_set_id)
         self.did.append(f"{change_set.document_id} is renewed")
 
-    async def cancel(self) -> None:
-        for change_set in reversed(self.sets):
+    async def end_the_job(self) -> None:
+        """Another one begins. If this one failed, or was only just cancelled, what it proposed is
+        still there, and nobody can decide on it."""
+        is_taken_back = self.choose.random() < 0.5
+        for change_set in reversed(self.sets) if is_taken_back else ():
             is_open = change_set.status == "draft" or rules.is_undecided(change_set)
             if change_set.job_id == self.jobs[-1] and is_open:
                 await self.book.withdraw_change_set(
                     ALICE, self.jobs[-1], self.loan_id, change_set.document_id
                 )
         self.jobs.append(uuid4())
-        self.did.append("the job is cancelled, and another one begins")
+        self.did.append(f"the job {'is cancelled' if is_taken_back else 'fails'}")
 
     # --- What has to be true ------------------------------------------------------------
 
@@ -243,21 +257,19 @@ class Walk:
         assert len(written) == len(set(written)), f"Something is written twice. {self.did}"
 
     def check_nothing_is_lost(self) -> None:
-        written, reported = set(), set()
-        for job_id in self.jobs:
-            own = [s for s in self.sets if s.job_id == job_id]
-            reported |= {
-                (s.document_id, x.facility_id, x.term_key) for s, x in rules.not_written(own)
-            }
-        for change_set in self.sets:
-            for line in change_set.lines:
-                if line.status == "applied":
-                    written.add((change_set.document_id, line.facility_id, line.term_key))
+        written = {
+            (s.document_id, x.term_key) for s in self.sets for x in s.lines if x.status == "applied"
+        }
+        reported = {
+            (each.document_id, LABELS[each.term])
+            for job_id in self.jobs
+            for each in rules.not_written(self.sets, job_id, ALICE.subject)
+        }
+        assert not written & reported, self.did
         for name, terms in self.truth.items():
-            for facility_id, term_key in terms:
-                change = (name, facility_id, term_key)
-                is_too_late = f"{name}: {term_key} comes too late" in self.did
-                assert change in written | reported or is_too_late, f"{change} is lost. {self.did}"
+            for _, term_key in terms:
+                change = (name, term_key)
+                assert change in written | reported, f"{change} is lost. {self.did}"
 
 
 @pytest.fixture(scope="module")

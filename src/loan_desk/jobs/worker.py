@@ -20,7 +20,7 @@ from loan_desk.auth.verifier import KeycloakRefuses, KeycloakUnreachable
 from loan_desk.jobs.decisions import has_decision_since
 from loan_desk.jobs.events import add_event, events_after
 from loan_desk.jobs.faults import Faults
-from loan_desk.jobs.filing_loop import MAX_ATTEMPTS, FilingLoop, is_of
+from loan_desk.jobs.filing_loop import MAX_ATTEMPTS, FilingLoop
 from loan_desk.jobs.sign_ins import has_signed_in_since, has_signed_out
 from loan_desk.jobs.spend import SpendLimitReached, SpendLimits
 from loan_desk.jobs.states import (
@@ -38,10 +38,9 @@ from loan_desk.jobs.steps import PostgresJobRecord, leave_step
 from loan_desk.jobs.transactions import write
 from loan_desk.loanbook import rules
 from loan_desk.loanbook.models import (
-    CONDITIONS_NOT_MET,
     Actor,
-    ChangeLine,
     ChangeSet,
+    NotWritten,
     Refused,
 )
 from loan_desk.mcp_client import ToolCallFailed
@@ -183,7 +182,7 @@ class JobWorker:
             else:
                 to = "succeeded"
                 if outcome.not_written:
-                    details["not_written"] = outcome.not_written
+                    details["not_written"] = [each.model_dump() for each in outcome.not_written]
         except LeaseLost:
             raise
         except (SpendLimitReached, OutOfCredit) as limit:
@@ -212,7 +211,7 @@ class JobWorker:
                 conn, job.started_by, since
             ):
                 reason = "signed in again"
-            if waiting_for == ("approval",) and await has_decision_since(conn, job.job_id, since):
+            if waiting_for == ("approval",) and await has_decision_since(conn, job.loan_id, since):
                 reason = "a person has decided meanwhile"
             if reason:
                 queued = await change_state(
@@ -260,8 +259,8 @@ class JobWorker:
         submitted = await loop.run(run)
         if any(rules.is_undecided(change_set) for change_set in submitted):
             return _Outcome(submitted)
-        own = [s for s in await book.get_change_sets(job.loan_id) if is_of(run, s)]
-        return _Outcome(submitted, [_in_short(*each) for each in rules.not_written(own)])
+        everything = await book.get_change_sets(job.loan_id)
+        return _Outcome(submitted, rules.not_written(everything, job.job_id, job.started_by))
 
     async def _until_lost(self, job: Job) -> "_Outcome":
         """Only ever ends by raising LeaseLost, or SignInNeeded if the job's person signs out."""
@@ -283,20 +282,7 @@ class JobWorker:
 @dataclass(frozen=True)
 class _Outcome:
     submitted: Sequence[ChangeSet]
-    not_written: Sequence[dict[str, str]] = ()  # once everything is decided
-
-
-def _in_short(change_set: ChangeSet, line: ChangeLine) -> dict[str, str]:
-    """A change that no person will see again, for the last event of the job."""
-    why = {"rejected": "rejected", "stale": "what it builds on has changed"}[line.status]
-    if line.reject_reason == CONDITIONS_NOT_MET:
-        why = "its conditions won't be met"
-    return {
-        "document_id": change_set.document_id,
-        "term": f"{line.term_label}, {line.facility_name}",
-        "value": str(line.new_value),
-        "why": why,
-    }
+    not_written: Sequence[NotWritten] = ()  # once everything is decided
 
 
 async def _add_withdrawn(conn: AsyncConnection, job_id: UUID, document_ids: list[str]) -> None:
