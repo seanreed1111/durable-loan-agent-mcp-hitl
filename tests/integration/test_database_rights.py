@@ -31,6 +31,7 @@ DESK_TABLES = (
     "job_events",
     "job_steps",
     "forms",
+    "job_notes",
     "session_entries",
     "model_usage",
     "procrastinate_jobs",
@@ -195,6 +196,9 @@ async def test_what_the_job_roles_cant_do(with_job: Desk) -> None:
             "UPDATE desk.forms SET details = '{}'",
             "UPDATE desk.forms SET loan_id = 'x'",
             "DELETE FROM desk.forms",
+            "UPDATE desk.job_notes SET job_id = job_id",
+            "UPDATE desk.job_notes SET note_key = 'x'",
+            "DELETE FROM desk.job_notes",
         ):
             assert "permission denied" in await _error(with_job, role, statement), statement
     assert "permission denied" in await _error(with_job, "desk_api", usage)
@@ -204,6 +208,9 @@ async def test_what_the_job_roles_cant_do(with_job: Desk) -> None:
         "UPDATE desk.job_steps SET state = 'done'",
         "DELETE FROM desk.job_steps",
         "INSERT INTO desk.forms DEFAULT VALUES",
+        "SELECT * FROM desk.job_notes",
+        "INSERT INTO desk.job_notes DEFAULT VALUES",
+        "UPDATE desk.job_notes SET note = 'x'",
     ):
         assert "permission denied" in await _error(with_job, "desk_api", statement), statement
     for statement in (

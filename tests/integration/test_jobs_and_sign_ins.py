@@ -24,7 +24,7 @@ from loan_desk.jobs.sign_ins import say_goodbye
 from loan_desk.mcp_client import McpFilings, McpJobBook, ServerUnreachable, ToolCallFailed
 from loan_desk.mcp_servers.serving import serve_filings
 from loan_desk.ports import AgentRunner, FilingTask, SignInNeeded, Token, TokenSource
-from tests.integration.agent_support import FAKE_KEY
+from tests.integration.agent_support import COMPACT_WINDOW, FAKE_KEY
 from tests.integration.conftest import Desk
 from tests.integration.job_support import JobDesk, open_job_desk
 from tests.support import ALICE, LOAN, TINY_LOAN_SCRIPT, ZOE
@@ -46,7 +46,11 @@ async def jobs(
             sign_ins = sign_ins_of(desk.settings, "desk-agent", job_desk.worker_engine).of
             model = ModelConnection(base_url=api.url, api_key=FAKE_KEY)
             job_desk.agent = SdkAgentRunner(
-                model, servers, sign_ins, working_folder=tmp_path / "agent"
+                model,
+                servers,
+                sign_ins,
+                working_folder=tmp_path / "agent",
+                compact_window=COMPACT_WINDOW,
             )
             job_desk.book = McpJobBook(servers.loan_book, sign_ins(ALICE))
             yield job_desk
@@ -195,7 +199,9 @@ async def test_a_keycloak_that_is_away_isnt_a_sign_in_that_has_ended(
     with pytest.raises(KeycloakUnreachable, match="Keycloak doesn't answer now"):
         await source.token("loanbook", good_for=AGENT_TOKENS_LAST)
     model = ModelConnection(base_url="http://127.0.0.1:9", api_key=FAKE_KEY)
-    jobs.agent = SdkAgentRunner(model, servers, lambda _: source, working_folder=tmp_path)
+    jobs.agent = SdkAgentRunner(
+        model, servers, lambda _: source, working_folder=tmp_path, compact_window=COMPACT_WINDOW
+    )
     job = await jobs.started()
     await jobs.work()
     failed = await jobs.get(job)
@@ -297,7 +303,11 @@ async def test_nobody_works_on_a_job_with_somebody_elses_sign_in(
 
     model = ModelConnection(base_url="http://127.0.0.1:9", api_key=FAKE_KEY)
     jobs.agent = SdkAgentRunner(
-        model, servers, lambda _: SignedIn(ZOE), working_folder=tmp_path / "agent"
+        model,
+        servers,
+        lambda _: SignedIn(ZOE),
+        working_folder=tmp_path / "agent",
+        compact_window=COMPACT_WINDOW,
     )
     job = await jobs.started()
     await jobs.work()

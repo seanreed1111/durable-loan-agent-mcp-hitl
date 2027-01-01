@@ -22,13 +22,15 @@ from loan_desk.settings import FaultPoint, Settings
 
 logger = structlog.get_logger()
 
-# Where the agent's tool calls pass through the worker: before the call, or after it but before the
-# model hears the answer.
-_AT_A_TOOL: Mapping[FaultPoint, tuple[HookEvent, str]] = {
+# Where the agent passes through the worker: before a tool call, after it but before the model hears
+# the answer, or before the conversation is summed up.
+_IN_THE_AGENT: Mapping[FaultPoint, tuple[HookEvent, str | None]] = {
     "before_proposal": ("PreToolUse", "mcp__loanbook__propose_changes"),
     "after_proposal": ("PostToolUse", "mcp__loanbook__propose_changes"),
     "before_checkpoint": ("PostToolUse", "mcp__loanbook__submit_change_set"),
     "after_question": ("PostToolUse", "mcp__job__ask_person"),
+    "after_note": ("PostToolUse", "mcp__job__save_note"),
+    "during_compaction": ("PreCompact", None),
 }
 _HELD_FOR_SECONDS = 24 * 3600
 
@@ -57,9 +59,9 @@ class Faults:
 
 
 def hooks_that_hold(faults: Faults, task: FilingTask) -> dict[HookEvent, list[HookMatcher]]:
-    if faults.point not in _AT_A_TOOL:
+    if faults.point not in _IN_THE_AGENT:
         return {}
-    event, tool = _AT_A_TOOL[faults.point]
+    event, tool = _IN_THE_AGENT[faults.point]
 
     async def hold(_: HookInput, __: str | None, ___: HookContext) -> HookJSONOutput:
         await faults.reach(faults.point, task.run, task.filing.document_id)

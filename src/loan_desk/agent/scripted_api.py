@@ -8,8 +8,9 @@ blocks, or to an HTTP error.
 Copied from github.com/seanreed1111/claude-agent-sdk-walkthrough at
 204f974671c9bee318a2870b378cc8cc99e499eb, posts/07-record-and-replay/tests/scripted_api.py.
 Changed: the input tokens follow the size of the request, because the CLI goes by them when it
-decides to compact, an error can say what went wrong and isn't tried again, ids differ between two
-of these, as those of two real replies do, and thinking blocks are left out.
+decides to compact, and a test can give other numbers, an error can say what went wrong and isn't
+tried again, ids differ between two of these, as those of two real replies do, and thinking blocks
+are left out.
 """
 
 import contextlib
@@ -35,6 +36,11 @@ class ApiError:
 
 
 Model = Callable[[Request], list[Block] | ApiError]
+CountTokens = Callable[[Request, list[Block]], int]  # of a request, when this is the answer to it
+
+
+def count_tokens(request: Request, _: list[Block]) -> int:
+    return len(json.dumps(request)) // CHARACTERS_PER_TOKEN
 
 
 def say(text: str) -> Block:
@@ -45,7 +51,9 @@ def call(name: str, **tool_input: Any) -> Block:
     return {"type": "tool_use", "name": name, "input": tool_input}
 
 
-def _events(turn: list[Block], number: str, request: Request) -> Iterable[dict[str, Any]]:
+def _events(
+    turn: list[Block], number: str, request: Request, input_tokens: int
+) -> Iterable[dict[str, Any]]:
     """One streamed Messages API reply holding the scripted blocks."""
     message: dict[str, Any] = {
         "id": f"msg_{number}",
@@ -55,10 +63,7 @@ def _events(turn: list[Block], number: str, request: Request) -> Iterable[dict[s
         "content": [],
         "stop_reason": None,
         "stop_sequence": None,
-        "usage": {
-            "input_tokens": len(json.dumps(request)) // CHARACTERS_PER_TOKEN,
-            "output_tokens": 1,
-        },
+        "usage": {"input_tokens": input_tokens, "output_tokens": 1},
     }
     yield {"type": "message_start", "message": message}
     for i, block in enumerate(turn):
@@ -82,7 +87,7 @@ def _events(turn: list[Block], number: str, request: Request) -> Iterable[dict[s
 class ScriptedApi:
     """Answers each ``POST /v1/messages`` with what the model function returns."""
 
-    def __init__(self, model: Model) -> None:
+    def __init__(self, model: Model, tokens: CountTokens = count_tokens) -> None:
         self.requests: list[Request] = []
         self.headers: list[dict[str, str]] = []  # by lower-case name, one for each request
         self._lock = threading.Lock()
@@ -115,7 +120,7 @@ class ScriptedApi:
                     return
                 payload = "".join(
                     f"event: {event['type']}\ndata: {json.dumps(event)}\n\n"
-                    for event in _events(turn, number, body)
+                    for event in _events(turn, number, body, tokens(body, turn))
                 ).encode()
                 self._send(200, "text/event-stream", payload)
 

@@ -1,6 +1,7 @@
 """For the tests that start the real Claude Code CLI against a scripted model."""
 
 import json
+import re
 from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import replace
@@ -14,7 +15,7 @@ from mcp.server.mcpserver import Context, MCPServer
 from loan_desk.agent.launcher import write_launcher
 from loan_desk.agent.options import ModelConnection, ServerUrls, agent_options
 from loan_desk.agent.prompts import SYSTEM_PROMPT
-from loan_desk.agent.scripted_api import Block, Request
+from loan_desk.agent.scripted_api import Block, Request, count_tokens
 from loan_desk.auth.scopes import ServerName
 from loan_desk.loanbook.models import Actor
 from loan_desk.mcp_servers.serving import listen
@@ -24,6 +25,7 @@ from tests.support.tokens import tokens_of
 
 FAKE_KEY = "sk-ant-FAKEFAKEFAKE-scripted-model"
 READ = "mcp__filings__read_section"
+COMPACT_WINDOW = 100_000  # as in the settings
 LONG_TEXT = "lorem ipsum dolor " * 1500
 
 
@@ -79,6 +81,7 @@ def options_for(
         transcripts=InMemorySessionStore(),
         working_folder=working_folder,
         config_folder=config_folder,
+        compact_window=COMPACT_WINDOW,
         system_prompt=system_prompt,
     )
     if "resume" in changes:
@@ -106,6 +109,44 @@ def tool_results(request: Request) -> list[Block]:
     ]
 
 
+def added_text(request: Request) -> list[str]:
+    """Every text that isn't a tool's, a model's included, in order."""
+    return [
+        block["text"]
+        for message in request["messages"]
+        for block in _content(message)
+        if block["type"] == "text"
+    ]
+
+
+def _content(message: dict[str, Any]) -> list[Block]:
+    content = message["content"]
+    return [{"type": "text", "text": content}] if isinstance(content, str) else content
+
+
+class FullAfter:
+    """Counts a conversation as too long once: at the first call of one tool, or the first for one
+    filing, or a later one. Claude Code shortens it then, before the model hears the tool's answer.
+    It can't do that after the very first call, because there is nothing to sum up yet."""
+
+    def __init__(self, tool: str, document_id: str | None = None, *, call: int = 1) -> None:
+        self._left = call
+        self._tool = tool
+        self._document_id = document_id
+        self.has_been = False
+
+    def __call__(self, request: Request, turn: list[Block]) -> int:
+        said = "\n".join(added_text(request))
+        filing = (re.findall(r"^Filing: (\S+)$", said, re.MULTILINE) or [None])[-1]
+        is_it = any(block.get("name") == self._tool for block in turn)
+        if is_it and not self.has_been and self._document_id in (None, filing):
+            self._left -= 1
+            if not self._left:
+                self.has_been = True
+                return 90_000
+        return count_tokens(request, turn)
+
+
 def blocks(request: Request) -> list[str]:
     """The request in the order that the API caches it: tools, system prompt, conversation.
 
@@ -119,10 +160,7 @@ def blocks(request: Request) -> list[str]:
         if not block["text"].startswith("x-anthropic-billing-header")
     ]
     for message in request["messages"]:
-        content = message["content"]
-        if isinstance(content, str):
-            content = [{"type": "text", "text": content}]
-        found += [(message["role"], block) for block in content]
+        found += [(message["role"], block) for block in _content(message)]
     return [json.dumps([kind, _without_marks(block)]) for kind, block in found]
 
 

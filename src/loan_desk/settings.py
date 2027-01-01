@@ -21,6 +21,8 @@ FaultPoint = Literal[
     "after_proposal",
     "before_checkpoint",
     "between_filings",
+    "after_note",
+    "during_compaction",
     "after_question",
     "after_decision",
     "after_answer",
@@ -71,6 +73,13 @@ class Settings(BaseSettings):
     agent_folder: Path = Field(
         default=Path.home() / ".cache" / "loan-desk" / "agent",
         description="An empty folder that the agent runs in. It can't read or write files.",
+    )
+    compact_window_tokens: int = Field(
+        default=100_000,
+        ge=100_000,  # Claude Code takes nothing lower
+        le=1_000_000,
+        description="How much of the model's memory one conversation of the agent may fill, with "
+        "about 33,000 tokens to spare. Then a summary takes the place of the older part.",
     )
 
     # Keycloak signs people in. Its name for itself is fixed, because every token carries it. Where

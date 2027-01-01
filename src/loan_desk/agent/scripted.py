@@ -9,7 +9,12 @@ rejects that line, it proposes the right one. It can't read the person's reason,
 rejected line it has nothing better to offer.
 
 A filing of the script can have a ``question``. The model asks it unless the message holds the
-answer already, and a line with ``only_if`` is proposed only after that answer. It can't read notes.
+answer already, and a line with ``only_if`` is proposed only after that answer. It can't read a
+person's notes.
+
+A filing can have sections that it ``reads`` and that change nothing. It notes down which of them it
+has read, and doesn't read those again. When Claude Code asks it for a summary of the conversation,
+it gives one with nothing in it. So how a job goes on after that shows what the database remembers.
 
 It keeps no state. What comes next follows from the conversation in the request, so a conversation
 that is carried on by another worker goes on there too. A filing that comes again is gone through
@@ -24,17 +29,25 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict
 
-from loan_desk.agent.job_state import DO_AGAIN, LEAVE_ALONE
+from loan_desk.agent.job_state import DO_AGAIN, LEAVE_ALONE, render_value
 from loan_desk.agent.scripted_api import Block, Request, call, say
 from loan_desk.jobs.questions import Question
 from loan_desk.loanbook.models import ProposedFacility, ProposedLine
 from loan_desk.loanbook.values import TermValue
-from loan_desk.mcp_servers.filing_text import harmless
 
 _PROMPT = re.compile(r"^Loan: (?P<loan_id>\S+)\nFiling: (?P<document_id>\S+)$", re.MULTILINE)
 _DATED = re.compile(r"^Dated: (\S+)$", re.MULTILINE)
 _REDO = re.compile(rf"^{DO_AGAIN}\n((?:- .*\n?)*)", re.MULTILINE)
+_NOTED = re.compile(
+    r"^- read-(?P<document_id>\S+)-\d+ \(from \S+\): "
+    r"<note>Read, nothing tracked: (?P<read>.*)</note>$",
+    re.MULTILINE,
+)
+_SECTIONS_IN_A_NOTE = 10
 _TERM = re.compile(r"^- (\S+) \((\S+)\): (.*)$", re.MULTILINE)
+
+
+SUMMARY_REQUEST = "create a detailed summary of the conversation"
 
 
 class ScriptedLine(ProposedLine):
@@ -47,6 +60,7 @@ class ScriptedFiling(BaseModel):
 
     document_id: str
     question: Question | None = None
+    reads: tuple[str, ...] = ()
     facilities: tuple[ProposedFacility, ...] = ()
     lines: tuple[ScriptedLine, ...] = ()
 
@@ -71,7 +85,7 @@ class ScriptedFiling(BaseModel):
             _said(line)
             for line in known
             if (words := again.get((line.term_key, line.facility_id)))
-            and not ("Rejected:" in words and words.startswith(f"{harmless(str(line.new_value))},"))
+            and not ("Rejected:" in words and words.startswith(f"{render_value(line.new_value)},"))
         )
         # The loan has the facility by now if a line that uses it was approved.
         done = asked[found.end() :] if LEAVE_ALONE in asked else ""
@@ -104,6 +118,8 @@ class ScriptedModel:
             raise ValueError("Two of the scripts have a filing of the same name.")
 
     def __call__(self, request: Request) -> list[Block]:
+        if asks_for_summary(request):
+            return [say("<summary>Filings were read. Carry on.</summary>")]
         blocks = list(_blocks(request))
         prompts = [i for i, (_, b) in enumerate(blocks) if _PROMPT.search(b.get("text", ""))]
         if not prompts:
@@ -134,6 +150,7 @@ class ScriptedModel:
         loan = {"loan_id": names["loan_id"]}
         steps = [call("mcp__loanbook__list_term_definitions", **loan)] if is_first else []
         steps.append(call("mcp__filings__get_outline", **names))
+        steps += _reading(filing, prompt, loan)
         steps += [
             call("mcp__filings__read_section", **loan, document_id=name, section_id=section_id)
             for name, section_id in dict.fromkeys(read)
@@ -154,6 +171,39 @@ class ScriptedModel:
         steps.append(call("mcp__loanbook__submit_change_set", **names, has_no_changes=not lines))
         steps.append(call("mcp__job__finish_filing", document_id=names["document_id"]))
         return steps
+
+
+def _reading(filing: ScriptedFiling, prompt: str, loan: dict[str, str]) -> list[Block]:
+    """Read the sections that no note says it has read, with a note after each."""
+    name = filing.document_id
+    noted = {
+        section_id
+        for found in _NOTED.finditer(prompt)
+        if found["document_id"] == name
+        for section_id in found["read"].split(", ")
+    }
+    steps: list[Block] = []
+    for number, section_id in enumerate(filing.reads):
+        if section_id in noted:
+            continue
+        first = number - number % _SECTIONS_IN_A_NOTE
+        so_far = ", ".join(filing.reads[first : number + 1])
+        steps += [
+            call("mcp__filings__read_section", **loan, document_id=name, section_id=section_id),
+            call(
+                "mcp__job__save_note",
+                key=f"read-{name}-{first // _SECTIONS_IN_A_NOTE + 1}",
+                text=f"Read, nothing tracked: {so_far}",
+            ),
+        ]
+    return steps
+
+
+def asks_for_summary(request: Request) -> bool:
+    """Claude Code asks for one when a conversation gets too long. It can put a message of its own
+    after that one."""
+    last = list(_blocks({"messages": request["messages"][-3:]}))
+    return any(SUMMARY_REQUEST in block.get("text", "") for _, block in last)
 
 
 def _blocks(request: Request) -> Iterator[tuple[str, dict[str, Any]]]:

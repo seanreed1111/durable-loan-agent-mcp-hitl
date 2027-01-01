@@ -30,6 +30,7 @@ from loan_desk.ports import JobRun, Session
 from tests.contracts import check_agent_runner, check_approval_book
 from tests.direct_agent import go_through
 from tests.integration.agent_support import (
+    COMPACT_WINDOW,
     FAKE_KEY,
     begins_with,
     blocks,
@@ -54,7 +55,9 @@ def scripted_model() -> ScriptedModel:
 
 def runner(api: ScriptedApi, servers: ServerUrls, folder: Path) -> SdkAgentRunner:
     model = ModelConnection(base_url=api.url, api_key=FAKE_KEY)
-    return SdkAgentRunner(model, servers, sign_ins, working_folder=folder / "agent")
+    return SdkAgentRunner(
+        model, servers, sign_ins, working_folder=folder / "agent", compact_window=COMPACT_WINDOW
+    )
 
 
 async def run_job(

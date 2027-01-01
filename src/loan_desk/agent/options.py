@@ -1,8 +1,9 @@
 """How the agent is started: what it may use, what it is told, and what it can't reach.
 
-It gets the tools of the two MCP servers, three more of the job itself, and nothing else: no shell,
+It gets the tools of the two MCP servers, four more of the job itself, and nothing else: no shell,
 no files, no web. Once it has asked a person about a filing, it can't propose anything for it until
-there is an answer, not even while it works on another filing.
+there is an answer, not even while it works on another filing. That is for the worker to say, so it
+holds however much of the conversation is left.
 """
 
 from collections.abc import Mapping
@@ -20,6 +21,7 @@ from claude_agent_sdk.types import (
     McpHttpServerConfig,
 )
 
+from loan_desk.agent.compaction import compaction_hooks
 from loan_desk.agent.launcher import write_launcher
 from loan_desk.agent.prompts import SYSTEM_PROMPT
 from loan_desk.auth.scopes import ServerName
@@ -45,6 +47,7 @@ ALLOWED_TOOLS = (
     "mcp__loanbook__withdraw_change_set",
     "mcp__job__get_job_state",
     "mcp__job__finish_filing",
+    "mcp__job__save_note",
     "mcp__job__ask_person",
 )
 # The servers offer these too, and leaving them off the list above isn't enough: the model would
@@ -86,13 +89,15 @@ def agent_options(
     transcripts: SessionStore,
     working_folder: Path,
     config_folder: Path,
+    compact_window: int,
     system_prompt: str = SYSTEM_PROMPT,
     max_usd: Decimal | None = None,
     hooks: Mapping[HookEvent, list[HookMatcher]] | None = None,
 ) -> ClaudeAgentOptions:
     """``working_folder`` is named near the start of every request, and a transcript is found by it.
     So all workers use the same one. ``config_folder`` is new for each filing, so that nothing is
-    left over from another."""
+    left over from another. ``compact_window`` is how many tokens Claude Code may take the model's
+    memory for. It sums up the conversation about 33,000 tokens before that."""
     headers: dict[ServerName, dict[str, str]] = {}
     values: dict[str, str] = {}
     for server, token in tokens.items():
@@ -110,7 +115,8 @@ def agent_options(
         "CLAUDE_CODE_OAUTH_TOKEN": "",
         "CLAUDE_CONFIG_DIR": str(config_folder),
         "HOME": str(config_folder),  # away from other sign-ins on this computer
-        "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
+        "CLAUDE_CODE_AUTO_COMPACT_WINDOW": str(compact_window),
+        "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",  # what it knows is in the database
         "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
         "ENABLE_TOOL_SEARCH": "false",
         "FORCE_PROMPT_CACHING_5M": "1",
@@ -142,7 +148,7 @@ def agent_options(
         resume=session_id if session.is_resumed else None,
         session_store=transcripts,
         session_store_flush="eager",  # each line at once, or a kill would lose the whole filing
-        hooks=_with_gate(checkpoint, hooks or {}),
+        hooks=_together(hooks or {}, compaction_hooks(checkpoint), _gate(checkpoint)),
         max_turns=MAX_TURNS,
         max_budget_usd=None if max_usd is None else float(max_usd),
         include_partial_messages=True,  # the only place with the real token counts
@@ -152,9 +158,17 @@ def agent_options(
     )
 
 
-def _with_gate(
-    checkpoint: Checkpoint, hooks: Mapping[HookEvent, list[HookMatcher]]
+def _together(
+    *several: Mapping[HookEvent, list[HookMatcher]],
 ) -> dict[HookEvent, list[HookMatcher]]:
+    found: dict[HookEvent, list[HookMatcher]] = {}
+    for hooks in several:
+        for event, matchers in hooks.items():
+            found.setdefault(event, []).extend(matchers)
+    return found
+
+
+def _gate(checkpoint: Checkpoint) -> Mapping[HookEvent, list[HookMatcher]]:
     """The agent is told to stop once it has asked a person. This makes sure that it can't guess the
     answer after all, or say that the filing changes nothing."""
 
@@ -175,8 +189,7 @@ def _with_gate(
             }
         }
 
-    gate = HookMatcher(matcher=_PROPOSING, hooks=[refuse])
-    return {**hooks, "PreToolUse": [*hooks.get("PreToolUse", []), gate]}
+    return {"PreToolUse": [HookMatcher(matcher=_PROPOSING, hooks=[refuse])]}
 
 
 def _headers_from_env(

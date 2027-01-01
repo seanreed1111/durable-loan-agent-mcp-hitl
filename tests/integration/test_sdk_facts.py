@@ -23,13 +23,19 @@ from claude_agent_sdk import (
     ResultMessage,
     SystemMessage,
 )
-from claude_agent_sdk.types import HookContext, HookInput, HookJSONOutput
+from claude_agent_sdk.types import HookContext, HookEvent, HookInput, HookJSONOutput
+from mcp.server.mcpserver.exceptions import ToolError
 
+from loan_desk.agent.compaction import PUT_BACK
+from loan_desk.agent.scripted import asks_for_summary
 from loan_desk.agent.scripted_api import ApiError, Block, Request, ScriptedApi, call, say
+from loan_desk.jobs.filing_loop import LONGEST_REMINDER
 from tests.integration.agent_process import FileSessionStore
 from tests.integration.agent_support import (
     READ,
     FakeFilings,
+    FullAfter,
+    added_text,
     begins_with,
     blocks,
     options_for,
@@ -42,11 +48,6 @@ from tests.support.tokens import tokens_of
 pytestmark = pytest.mark.integration
 
 
-def _is_summary_request(request: Request) -> bool:
-    """The CLI may put a message of its own after the one that asks for the summary."""
-    return "detailed summary" in json.dumps(request["messages"][-3:]).lower()
-
-
 class Reader:
     """A model that reads a number of sections, then stops."""
 
@@ -55,7 +56,7 @@ class Reader:
         self.read = 0
 
     def __call__(self, request: Request) -> list[Block]:
-        if _is_summary_request(request):
+        if asks_for_summary(request):
             return [say("<summary>Sections were read. Carry on.</summary>")]
         if not self.left:
             return [say("done")]
@@ -112,11 +113,21 @@ def _command_lines() -> list[str]:
 async def test_compaction_can_be_forced_steered_and_resumed(tmp_path: Path) -> None:
     """In one run, because it takes about 70,000 tokens of text to get there."""
     compacted = 0
+    sources: list[str] = []
 
     async def before(_: HookInput, __: str | None, ___: HookContext) -> HookJSONOutput:
         nonlocal compacted
         compacted += 1
         return {"systemMessage": "KEEP-THE-DATES"}
+
+    async def after(start: HookInput, _: str | None, __: HookContext) -> HookJSONOutput:
+        sources.append(str(start.get("source")))
+        return {
+            "hookSpecificOutput": {
+                "hookEventName": "SessionStart",
+                "additionalContext": "JOB-STATE-AT-ONCE",
+            }
+        }
 
     async def after_tool(_: HookInput, __: str | None, ___: HookContext) -> HookJSONOutput:
         if not compacted:
@@ -137,6 +148,7 @@ async def test_compaction_can_be_forced_steered_and_resumed(tmp_path: Path) -> N
                 "session_store_flush": "eager",
                 "hooks": {
                     "PreCompact": [HookMatcher(hooks=[before])],
+                    "SessionStart": [HookMatcher(matcher="compact", hooks=[after])],
                     "PostToolUse": [HookMatcher(hooks=[after_tool])],
                 },
             }
@@ -151,12 +163,15 @@ async def test_compaction_can_be_forced_steered_and_resumed(tmp_path: Path) -> N
 
     (boundary,) = _boundaries(first)
     assert boundary["pre_tokens"] > 60_000 > 20_000 > boundary["post_tokens"]
-    (summary,) = [i for i, request in enumerate(requests) if _is_summary_request(request)]
+    (summary,) = [i for i, request in enumerate(requests) if asks_for_summary(request)]
     assert "KEEP-THE-DATES" in json.dumps(requests[summary])  # not documented anywhere
     # It asks for the summary at the end of the same conversation, so the cache is used once more.
     # Its last message is the tool result that the request before is still waiting for.
     assert begins_with(blocks(requests[summary]), blocks(requests[summary - 1]))
-    # What a hook adds after compaction reaches the model one request late.
+    # What this hook adds is in the first request after the compaction. The SDK's list of events
+    # doesn't have it. What a hook adds after a tool call gets there one request later.
+    assert set(sources) == {"compact"}
+    assert "JOB-STATE-AT-ONCE" in json.dumps(requests[summary + 1])
     assert "JOB-STATE-AGAIN" not in json.dumps(requests[summary + 1])
     assert "JOB-STATE-AGAIN" in json.dumps(requests[summary + 2])
 
@@ -165,6 +180,63 @@ async def test_compaction_can_be_forced_steered_and_resumed(tmp_path: Path) -> N
         (result,) = [m for m in messages if isinstance(m, ResultMessage)]
         assert (result.subtype, result.result) == ("success", "done")
         assert result.session_id == session_id
+
+
+@pytest.mark.parametrize("length", [9_900, 10_100])
+async def test_a_hook_can_add_ten_thousand_characters_and_no_more(
+    tmp_path: Path, length: int
+) -> None:
+    """Of a longer text, the model gets the beginning and the name of a file, which the agent can't
+    read. LONGEST_REMINDER in jobs/filing_loop.py has to stay below this."""
+    added = f"BEGIN{'x' * (length - 8)}END"
+
+    async def after(_: HookInput, __: str | None, ___: HookContext) -> HookJSONOutput:
+        return {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": added}}
+
+    with ScriptedApi(Reader(4), FullAfter(READ, call=3)) as api:
+        async with FakeFilings().serve() as servers:
+            hooks = {"SessionStart": [HookMatcher(matcher="compact", hooks=[after])]}
+            await run(options_for(api.url, servers, tmp_path, hooks=hooks), "go")
+    (first, *_) = [i for i, request in enumerate(api.requests) if asks_for_summary(request)]
+    said = "\n".join(added_text(api.requests[first + 1]))
+    assert "BEGIN" in said
+    assert ("END" in said) is (length < 10_000)
+    assert length > LONGEST_REMINDER + len(PUT_BACK)
+
+
+async def test_a_call_that_a_hook_refuses_reaches_no_hook_after_it(tmp_path: Path) -> None:
+    """So what is put back after a compaction can't wait for a tool call alone. One that fails
+    reaches another hook than one that works."""
+    seen: list[str] = []
+
+    async def note(call: HookInput, _: str | None, __: HookContext) -> HookJSONOutput:
+        seen.append(call["hook_event_name"])
+        if seen == ["PreToolUse"]:
+            return {
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "deny",
+                    "permissionDecisionReason": "no",
+                }
+            }
+        return {}
+
+    class Failing(FakeFilings):
+        async def on_call(self, number: int) -> str:
+            if number == 2:
+                raise ToolError("This one fails.")
+            return "found"
+
+    events: tuple[HookEvent, ...] = ("PreToolUse", "PostToolUse", "PostToolUseFailure")
+    with ScriptedApi(Reader(3)) as api:
+        async with Failing().serve() as servers:
+            hooks = {event: [HookMatcher(hooks=[note])] for event in events}
+            await run(options_for(api.url, servers, tmp_path, hooks=hooks), "go")
+    assert seen == [
+        "PreToolUse",
+        *("PreToolUse", "PostToolUseFailure"),
+        *("PreToolUse", "PostToolUse"),
+    ]
 
 
 def _boundaries(messages: list) -> list[dict]:

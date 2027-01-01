@@ -13,6 +13,7 @@ import pytest
 from mcp.client.oauth import AuthContext, OAuthStore, StoreKey
 from sqlalchemy.ext.asyncio import AsyncEngine
 
+from loan_desk.agent.memory import LONGEST_NOTE, MOST_NOTES, CannotNote, NewNote
 from loan_desk.auth.scopes import RESOURCES
 from loan_desk.jobs.questions import Question
 from loan_desk.jobs.steps import MemoryJobRecord
@@ -99,6 +100,9 @@ async def check_agent_runner(
         async def ask_person(self, document_id: str, question: Question) -> str:
             raise AssertionError("There is nothing to ask about this loan.")
 
+        async def save_note(self, note: NewNote) -> str:
+            raise AssertionError("This agent takes no notes of these filings.")
+
         async def finish_filing(self, document_id: str) -> str:
             finished.append(document_id)
             return "done"
@@ -156,6 +160,7 @@ async def check_job_record(record: JobRecord, filings: Sequence[Filing]) -> None
         await record.finish(done)
         step = (await record.steps())[0]
         assert (step.state, step.problem, step.changes) == ("done", None, 0)
+    await check_notes(record, first, second)
     await record.drop(second)
     assert second not in [step.document_id for step in await record.steps()]
     await record.note_problem(first, "It was withdrawn.")
@@ -164,6 +169,28 @@ async def check_job_record(record: JobRecord, filings: Sequence[Filing]) -> None
     await record.reopen(first, "A person rejected part of it.")
     assert (await states())[0] == (first, "pending", 0)  # with all of its tries
     assert await record.usd_left(first) is None  # nothing here costs money
+
+
+async def check_notes(record: JobRecord, first: str, second: str) -> None:
+    """A note stays as it was written until one with the same key replaces it. There is a most."""
+
+    async def kept() -> list[tuple[str, str, str]]:
+        return [(n.key, n.document_id, n.text) for n in await record.notes()]
+
+    assert await kept() == []
+    longest = "<" * LONGEST_NOTE
+    await record.save_note(first, NewNote(key="a", text=longest))
+    await record.save_note(first, NewNote(key="b", text="Two"))
+    for _ in range(2):  # a worker that doesn't know whether it worked does it again
+        await record.save_note(second, NewNote(key="a", text="One"))
+    assert await kept() == [("b", first, "Two"), ("a", second, "One")]  # the newest last
+    for number in range(MOST_NOTES - 2):
+        await record.save_note(first, NewNote(key=f"n{number}", text="More"))
+    with pytest.raises(CannotNote, match="The oldest are b, a, n0"):
+        await record.save_note(first, NewNote(key="too-many", text="More"))
+    await record.save_note(first, NewNote(key="b", text="Again"))
+    assert len(await kept()) == MOST_NOTES
+    assert (await kept())[-1] == ("b", first, "Again")
 
 
 async def check_loan_book(
