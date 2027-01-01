@@ -160,7 +160,7 @@ async def test_a_job_whose_worker_is_killed_ends_like_any_other(
     assert victim.process.returncode == -signal.SIGKILL
     done = await jobs.until(job, "waiting_for_person", "failed")
 
-    assert (done["state"], done["waiting_for"]) == ("waiting_for_person", ["approval"])
+    assert (done["problem"], done["waiting_for"]) == (None, ["approval"])
     assert [f["changes"] for f in done["filings"]] == [3, 2, 3]
     assert other.has_said("lost_job_put_back")
     assert other.has_said("job_left")

@@ -6,10 +6,10 @@ from uuid import UUID, uuid4
 from hypothesis import given
 from hypothesis import strategies as st
 
-from loan_desk.agent.job_state import MAX_LENGTH, render_job_state
-from loan_desk.loanbook.models import ChangeLine, ChangeSet
+from loan_desk.agent.job_state import LEAVE_ALONE, MAX_LENGTH, render_job_state, render_redo
+from loan_desk.loanbook.models import Actor, ChangeLine, ChangeSet
 from loan_desk.loanbook.values import MaturityValue
-from loan_desk.ports import Filing, Step
+from loan_desk.ports import Filing, JobRun, Step
 from tests.support import LOAN
 
 
@@ -136,3 +136,65 @@ def test_it_never_gets_longer_than_the_prompt_can_take(sets: list[list[tuple[str
         "Some proposals are left out here. get_change_sets shows them.",
         "(cut off here)",
     }
+
+
+# --- What is done again -----------------------------------------------------------------
+
+ALICE_RUN = JobRun(Actor(subject="alice", name="Alice", client_id="desk-agent"), uuid4(), LOAN)
+
+
+def _try(
+    number: int,
+    *lines: ChangeLine,
+    status: str,
+    job_id: UUID = ALICE_RUN.job_id,
+    redo: str = "none",
+) -> ChangeSet:
+    """A proposal for filing 1. A later one has a higher number."""
+    return ChangeSet.model_construct(
+        change_set_id=UUID(int=number),
+        loan_id=LOAN,
+        document_id="filing-1",
+        document_order=1,
+        job_id=job_id,
+        proposed_by="alice",
+        revision=number,
+        rework_no=0,
+        status=status,
+        redo_status=redo,
+        lines=lines,
+    )
+
+
+def _told(*sets: ChangeSet) -> tuple[str, str] | None:
+    """What is to be done again, and what isn't."""
+    told = render_redo(ALICE_RUN, "filing-1", sets)
+    if told is None:
+        return None
+    again, _, alone = told.partition(LEAVE_ALONE)
+    return again, alone
+
+
+def test_a_first_draft_of_a_run_that_was_cut_off_is_no_second_try() -> None:
+    assert _told(_try(1, _line(), status="draft")) is None
+    assert _told(_try(1, _line(), status="pending", job_id=uuid4())) is None
+
+
+def test_what_another_job_had_kept_has_to_be_proposed_again() -> None:
+    """It had answered a rejection and then failed, before anybody decided on that."""
+    other = uuid4()
+    first = _try(1, _line("rejected", "No."), status="decided", redo="open", job_id=other)
+    answered = _try(2, _line(), status="pending", job_id=other)
+    told = _told(first, answered)
+    assert told is not None
+    assert "maturity_date" in told[0]
+    assert "maturity_date" not in told[1]
+
+
+def test_what_is_written_by_now_isnt_done_again() -> None:
+    first = _try(1, _line("rejected", "No."), status="decided", redo="open")
+    written = _try(2, _line("applied"), status="decided", job_id=uuid4())
+    told = _told(first, written)
+    assert told is not None
+    assert "nothing that is known" in told[0]
+    assert "written" in told[1]

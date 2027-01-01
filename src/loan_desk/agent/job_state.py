@@ -87,12 +87,12 @@ def render_redo(run: JobRun, document_id: str, everything: Sequence[ChangeSet]) 
         for line in s.lines
         if line.status in ("stale", "rejected") and _term(line) not in alone
     }
+    if not again and not alone:  # a first draft may be there, from a run that was cut off
+        return None
     if now is not None and now.status in ("draft", "pending", "expired"):
         for line in now.lines:
             if line.status == "pending" and _term(line) not in again:
                 alone[_term(line)] = "kept as it is"
-    if not again and not alone:
-        return None
     lines = [
         DO_AGAIN,
         *(f"- {_words(line, _LONGEST_REASON_TO_ACT_ON)}" for line in again.values()),

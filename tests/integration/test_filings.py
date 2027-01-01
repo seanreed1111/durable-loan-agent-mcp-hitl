@@ -132,6 +132,8 @@ async def test_deleted_words_can_show_that_a_term_was_removed(desk: Desk) -> Non
     assert [x.quotes_deleted_text for x in (await propose(current)).lines] == [False]
     await propose(line)
     submitted = await desk.loan_book.submit_change_set(ALICE, job_id, LOAN, "redline")
+    await desk.settle("amendment-1")
+    await desk.settle("amendment-2")
     await desk.decide(submitted)
 
     assert "maturity_date" not in {
