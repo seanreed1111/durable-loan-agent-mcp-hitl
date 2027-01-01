@@ -19,18 +19,20 @@ from psycopg import OperationalError
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection
 
+from loan_desk.agent.memory import NewNote
 from loan_desk.agent.runner import AgentStopped, OutOfCredit, TryFailed
-from loan_desk.agent.scripted import read_script
+from loan_desk.agent.scripted import Script, read_script
 from loan_desk.db import CONNECTION_OPTIONS, open_engine
 from loan_desk.jobs.filing_loop import FilingLoop
 from loan_desk.jobs.reconciler import Reconciler
 from loan_desk.jobs.spend import record_use
-from loan_desk.jobs.states import Job, LeaseLost, change_state
+from loan_desk.jobs.states import Job, LeaseLost, change_state, find_job
 from loan_desk.jobs.steps import RESUMES_WITHIN, MemoryJobRecord, PostgresJobRecord
 from loan_desk.jobs.transactions import write
 from loan_desk.loanbook.models import ChangeSet, LineDecision
 from loan_desk.ports import FilingTask, JobRun, ModelUse
 from tests.contracts import check_job_record
+from tests.direct_agent import DirectAgent
 from tests.integration.conftest import Desk
 from tests.integration.job_support import JobDesk, open_job_desk
 from tests.support import ALICE, BOB, LOAN, TINY_LOAN_SCRIPT, FixedClock
@@ -356,6 +358,79 @@ async def test_a_commit_whose_answer_is_lost_changes_nothing_in_the_end(
     assert expected is not None
     assert expected[:2] == ("waiting_for_person", [1, 2, 1])
     assert breaks_at > 20
+
+
+# --- Without checkpoints ----------------------------------------------------------------
+
+
+async def test_a_worker_that_skips_checkpoints_begins_again_at_the_first_filing(
+    jobs: JobDesk, agent: Agent
+) -> None:
+    """For the kill benchmark. Nothing of the dead worker's run is left, and nothing is there
+    twice."""
+    jobs.skips_checkpoints = True
+    job = await jobs.started()
+    async with dead_worker(jobs, agent, at="amendment-2"):
+        record = await _record_of(jobs, job)
+        await record.save_note("amendment-2", NewNote(key="read-it", text="From the first run."))
+        agent.tasks.clear()
+        assert await jobs.reconciler().reconcile() == [id_of(job)]
+        await jobs.work()
+        done = await jobs.get(job)
+    assert (done["waiting_for"], done["problem"]) == (["approval"], None)
+    assert agent.asked == [*FILINGS, *FILINGS]
+    assert [f["attempts"] for f in done["filings"]] == [2, 2, 2]  # the limit still counts them
+    assert sorted(await jobs.proposals()) == ["pending"] * 3 + ["withdrawn"] * 2
+    events = (await jobs.get(f"{job}/events"))["events"]
+    begun = [e["details"]["resumes_conversation"] for e in events if e["kind"] == "filing_started"]
+    assert not begun[len(FILINGS)]  # a new conversation, and then the run goes on in its own
+    reopened = [e["details"]["document_id"] for e in events if e["kind"] == "filing_reopened"]
+    assert sorted(reopened) == ["amendment-1", "credit-agreement"]
+    for task in agent.tasks:
+        assert "From the first run." not in task.job_state
+    first = agent.tasks[0].job_state
+    assert "submitted" not in first
+
+
+async def test_it_also_goes_again_through_a_filing_that_changes_nothing(
+    jobs: JobDesk, agent: Agent
+) -> None:
+    """The loan book can't take that back. So the worker has to remember that it hasn't looked."""
+    first, second, third = read_script(TINY_LOAN_SCRIPT).filings
+    empty = second.model_copy(update={"lines": ()})
+    agent._real = DirectAgent(Script(filings=(first, empty, third)), jobs.desk.loan_book)
+    jobs.skips_checkpoints = True
+    job = await jobs.started()
+    async with dead_worker(jobs, agent, at="amendment-2"):
+        assert await jobs.reconciler().reconcile() == [id_of(job)]
+        await jobs.work()
+    assert (await jobs.get(job))["waiting_for"] == ["approval"]
+    assert agent.asked == [*FILINGS, *FILINGS]
+    assert sorted(await jobs.proposals()) == ["no_changes", "pending", "pending", "withdrawn"]
+
+
+async def test_what_a_person_has_decided_stays_without_checkpoints_too(
+    jobs: JobDesk, agent: Agent
+) -> None:
+    job = await jobs.started()
+    await jobs.work()
+    assert (await jobs.decide(await jobs.latest("credit-agreement"))).status_code == 200
+    jobs.skips_checkpoints = True
+    assert (await jobs.post(f"{job}/resume")).status_code == 202
+    await jobs.work()
+    assert agent.asked == [*FILINGS, *FILINGS[1:]]
+    assert sorted(await jobs.proposals()) == [
+        "decided",
+        "pending",
+        "pending",
+        "withdrawn",
+        "withdrawn",
+    ]
+
+
+async def _record_of(jobs: JobDesk, job: str) -> PostgresJobRecord:
+    async with jobs.worker_engine.connect() as conn:
+        return PostgresJobRecord(jobs.worker_engine, await find_job(conn, id_of(job)), jobs.limits)
 
 
 # --- One worker at a time ---------------------------------------------------------------

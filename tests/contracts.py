@@ -196,6 +196,18 @@ async def check_job_record(record: JobRecord, filings: Sequence[Filing]) -> None
     await record.finish(done)
     await record.reopen(first, "A person rejected part of it.")
     assert (await states())[0] == (first, "pending", 0)  # with all of its tries
+    await record.begin(first, 1)
+    await record.finish(done)
+    await record.start_over(keep=[first])
+    assert (await states())[0] == (first, "done", 1)
+    await record.start_over(keep=[])
+    step = (await record.steps())[0]
+    assert (step.state, step.attempts, step.change_set_id, step.changes) == (
+        "pending",
+        1,
+        None,
+        None,
+    )
     assert await record.usd_left(first) is None  # nothing here costs money
 
 

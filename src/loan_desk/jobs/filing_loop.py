@@ -34,7 +34,7 @@ from loan_desk.agent.runner import AgentStopped, TryFailed
 from loan_desk.jobs.faults import Faults
 from loan_desk.jobs.questions import FacilityChoice, Form, Question
 from loan_desk.loanbook import rules
-from loan_desk.loanbook.models import ChangeSet
+from loan_desk.loanbook.models import ChangeSet, Refused
 from loan_desk.ports import (
     AgentRunner,
     CannotAsk,
@@ -100,7 +100,10 @@ class FilingLoop:
     record: JobRecord
     max_attempts: int = MAX_ATTEMPTS
     stop_after: float = STOP_AFTER_SECONDS
+    skips_checkpoints: bool = False  # for the kill benchmark
     faults: Faults | None = None
+    # Filings that an earlier run found to change nothing, if this one has to look for itself.
+    _in_doubt: set[str] = field(default_factory=set)
     _still_true: dict[UUID, bool] = field(default_factory=dict)  # of each answer, in this run
 
     async def run(self, run: JobRun) -> GoneThrough:
@@ -112,6 +115,8 @@ class FilingLoop:
         now = await self._look(run)
         await self._take_back_what_is_settled(run, now)
         await self.record.plan([f for f in filings if f.document_id not in now.settled])
+        if self.skips_checkpoints:
+            await self._start_over(run, now)
         by_id = {filing.document_id: filing for filing in filings}
         while True:
             now = await self._look(run)
@@ -127,7 +132,7 @@ class FilingLoop:
 
     async def _look(self, run: JobRun) -> _Standing:
         everything = await self.book.get_change_sets(run.loan_id)
-        own = [s for s in everything if is_of(run, s)]
+        own = [s for s in everything if is_of(run, s) and s.document_id not in self._in_doubt]
         return _Standing(
             steps=await self.record.steps(),
             own={s.document_id: s for s in rules.latest(own)},
@@ -154,6 +159,28 @@ class FilingLoop:
                 logger.warning("answer_out_of_date", form_id=str(form.form_id))
             self._still_true[form.form_id] = holds
         return self._still_true[form.form_id]
+
+    async def _start_over(self, run: JobRun, now: _Standing) -> None:
+        """Begin at the first filing, as if no run before this one had got anywhere. What a person
+        has decided stays."""
+        for name, change_set in sorted(
+            now.own.items(), key=lambda item: item[1].document_order, reverse=True
+        ):
+            if change_set.status == "no_changes":  # that can't be taken back
+                self._in_doubt.add(name)
+            elif change_set.status == "draft" or rules.is_undecided(change_set):
+                await self._take_back(run, name)
+        now = await self._look(run)
+        await self.record.start_over(keep=now.own.keys())
+
+    async def _take_back(self, run: JobRun, document_id: str) -> None:
+        try:
+            await self.book.withdraw_change_set(
+                run.actor, run.job_id, run.loan_id, document_id, epoch=run.epoch
+            )
+        except Refused as refused:
+            if refused.code != "not_pending":  # a person has decided on it in the meantime
+                raise
 
     async def _take_back_what_is_settled(self, run: JobRun, now: _Standing) -> None:
         """Another job can have settled a filing while this one had failed. Nobody can decide on
@@ -393,6 +420,8 @@ class _LoanBookCheckpoint:
                 f"{document_id} waits for a person's answer, so it isn't done. Say in one sentence "
                 "what you asked, and stop."
             )
+        if document_id == self._current:
+            self._loop._in_doubt.discard(document_id)  # this run has gone through it now
         now = await self._loop._look(self._run)
         if document_id != self._current:
             if any(s.document_id == document_id and s.state == "done" for s in now.steps):

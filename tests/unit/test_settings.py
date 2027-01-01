@@ -92,6 +92,7 @@ def test_a_dead_worker_is_noticed_after_a_minute() -> None:
     assert (settings.worker_heartbeat_seconds, settings.worker_stalled_after_seconds) == (10, 60)
     assert settings.seconds_between_looks == 30
     assert settings.step_max_attempts == 5
+    assert settings.skips_checkpoints is False
     quick = {"worker_heartbeat_seconds": 1, "worker_stalled_after_seconds": 4}
     assert Settings.model_validate(quick).seconds_between_looks == 2
 
