@@ -385,7 +385,7 @@ async def go_through_with(
     alice = SignedIn(ALICE)
     book, filings = McpJobBook(servers.loan_book, alice), McpFilings(servers.filings, alice)
     loop = FilingLoop(runner(api, servers, folder), book, filings, record)
-    return list(await loop.run(JobRun(ALICE, uuid4(), LOAN)))
+    return list((await loop.run(JobRun(ALICE, uuid4(), LOAN))).submitted)
 
 
 async def test_a_failing_model_is_an_error(servers: ServerUrls, tmp_path: Path) -> None:

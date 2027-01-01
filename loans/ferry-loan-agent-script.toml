@@ -1,0 +1,91 @@
+# What the scripted agent does with each filing of the ferry loan. It makes no mistake here. It asks
+# a person about the waiver letter, and what it proposes then depends on the answer.
+
+[[filings]]
+document_id = "loan-agreement"
+
+[[filings.lines]]
+facility_id = "term"
+term_key = "maturity_date"
+new_value = { kind = "maturity", date = 2027-03-01 }
+effective_from = 2022-03-01
+source_section = "1.1"
+source_quote = '"Maturity Date" means, for the Term Loan, March 1, 2027.'
+agent_reason = "The agreement sets the first maturity date."
+
+[[filings.lines]]
+facility_id = "all"
+term_key = "minimum_liquidity"
+new_value = { kind = "tested_amount", amount = "6000000", test = "on the last day of each fiscal quarter" }
+effective_from = 2022-03-01
+source_section = "6.1"
+source_quote = "The Borrower will not permit Liquidity, as of the last day of any fiscal quarter, to be less than $6,000,000."
+agent_reason = "The agreement sets the liquidity covenant."
+
+[[filings]]
+document_id = "waiver-letter"
+
+[filings.question]
+kind = "conflicting_sources"
+why = "The lower minimum liquidity applies from the Waiver Effective Date, and the letter gives two."
+
+[[filings.question.passages]]
+document_id = "waiver-letter"
+section_id = "2"
+quote = '"Waiver Effective Date" means November 10, 2023.'
+
+[[filings.question.passages]]
+document_id = "waiver-letter"
+section_id = "3"
+quote = "the Waiver Effective Date is November 13, 2023."
+
+[[filings.lines]]
+only_if = "passage_1"
+facility_id = "all"
+term_key = "minimum_liquidity"
+new_value = { kind = "tested_amount", amount = "2000000", test = "on the last day of each fiscal quarter" }
+effective_from = 2023-11-10
+source_section = "1"
+source_quote = "From the Waiver Effective Date, the amount in Section 6.1 of the Loan Agreement is reduced to $2,000,000."
+agent_reason = "The waiver lowers the covenant. A person said to go by the day in section 2."
+
+[[filings.lines]]
+only_if = "passage_2"
+facility_id = "all"
+term_key = "minimum_liquidity"
+new_value = { kind = "tested_amount", amount = "2000000", test = "on the last day of each fiscal quarter" }
+effective_from = 2023-11-13
+source_section = "1"
+source_quote = "From the Waiver Effective Date, the amount in Section 6.1 of the Loan Agreement is reduced to $2,000,000."
+agent_reason = "The waiver lowers the covenant. A person said to go by the day in section 3."
+
+# No effective_from: the approver gives the day.
+[[filings.lines]]
+only_if = "none_of_these"
+facility_id = "all"
+term_key = "minimum_liquidity"
+new_value = { kind = "tested_amount", amount = "2000000", test = "on the last day of each fiscal quarter" }
+source_section = "1"
+source_quote = "From the Waiver Effective Date, the amount in Section 6.1 of the Loan Agreement is reduced to $2,000,000."
+agent_reason = "The waiver lowers the covenant. A person said that neither day is right, so the approver has to give it."
+
+[[filings]]
+document_id = "amendment-agreement"
+
+[[filings.lines]]
+facility_id = "term"
+term_key = "maturity_date"
+new_value = { kind = "maturity", date = 2028-09-01 }
+effective_from = 2024-06-03
+source_section = "1"
+source_quote = 'From June 3, 2024, "Maturity Date" means, for the Term Loan, September 1, 2028.'
+agent_reason = "The amendment extends the maturity date."
+
+[[filings.lines]]
+facility_id = "all"
+term_key = "minimum_liquidity"
+new_value = { kind = "tested_amount", amount = "4000000", test = "on the last day of each fiscal quarter" }
+effective_from = 2024-06-03
+source_section = "2"
+source_quote = "From June 3, 2024, the amount in Section 6.1 of the Loan Agreement is $4,000,000."
+agent_reason = "The amendment sets a new amount."

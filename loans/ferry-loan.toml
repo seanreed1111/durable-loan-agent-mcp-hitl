@@ -1,0 +1,44 @@
+# A second invented loan. Its waiver letter gives two different days for the same thing, so the
+# agent has to ask a person. `desk loan seed loans/ferry-loan.toml` writes the loan, its facility
+# and the terms to track, and no loan terms.
+
+[loan]
+loan_id = "ferry-loan"
+borrower = "Copper Ferry Lines, Inc. (invented)"
+title = "2022 Loan Agreement"
+
+[[facilities]]
+facility_id = "term"
+name = "Term Loan"
+
+[[terms]]
+term_key = "maturity_date"
+label = "Maturity date"
+value_kind = "maturity"
+is_per_facility = true
+
+[[terms]]
+term_key = "minimum_liquidity"
+label = "Minimum liquidity"
+value_kind = "tested_amount"
+is_per_facility = false
+
+# In filing order. Paths are relative to this file.
+
+[[filings]]
+document_id = "loan-agreement"
+title = "Loan Agreement"
+dated = 2022-03-01
+path = "../tests/fixtures/ferry-loan/loan-agreement.htm"
+
+[[filings]]
+document_id = "waiver-letter"
+title = "Waiver Letter"
+dated = 2023-11-10
+path = "../tests/fixtures/ferry-loan/waiver-letter.htm"
+
+[[filings]]
+document_id = "amendment-agreement"
+title = "Amendment Agreement"
+dated = 2024-06-03
+path = "../tests/fixtures/ferry-loan/amendment-agreement.htm"

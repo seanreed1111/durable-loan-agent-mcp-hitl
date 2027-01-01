@@ -54,6 +54,11 @@ _PAGE = Markup(
 """
 )
 
+_WAYS = Markup(
+    '<p><a href="/">Jobs</a> | <a href="/questions">Questions</a> | '
+    '<a href="/proposals">Proposals</a></p>\n'
+)
+
 
 def page_headers(issuer: str) -> dict[str, str]:
     """No script, no picture and nothing from elsewhere, and nobody can put the page in a frame. A
@@ -80,11 +85,17 @@ def notice(words: object) -> Markup:
     return Markup('<p class="notice">{}</p>\n').format(printable(words))
 
 
+def quoted(words: object) -> str:
+    """Words of a filing, of the agent or of a person, so that they can't pass for the desk's. Curly
+    quotes inside become straight ones, or the words could end the quote and go on outside it."""
+    inside = printable(words).translate(dict.fromkeys(map(ord, "\u201c\u201d\u201e\u201f"), '"'))
+    return f"\N{LEFT DOUBLE QUOTATION MARK}{inside}\N{RIGHT DOUBLE QUOTATION MARK}"
+
+
 def problem_page(problem: str, *, status: int) -> HTMLResponse:
     """For a request that led nowhere. Whoever sent it may well be signed in."""
     return page(
-        notice(problem)
-        + Markup('<p><a href="/">Jobs</a> | <a href="/proposals">Proposals</a></p>\n'),
+        notice(problem) + _WAYS,
         status=status,
     )
 
@@ -127,11 +138,9 @@ def hidden(name: str, value: str) -> Markup:
 
 def who(session: Session, token: str) -> Markup:
     """Above every page: who has signed in, and the way to the other pages."""
-    return Markup(
-        "<p>Signed in as <strong>{}</strong> until {}. {}</p>\n"
-        '<p><a href="/">Jobs</a> | <a href="/proposals">Proposals</a></p>\n'
-    ).format(
+    return Markup("<p>Signed in as <strong>{}</strong> until {}. {}</p>\n{}").format(
         printable(session.name),
         show_time(session.expires_at),
         button("/sign-out", "Sign out", token),
+        _WAYS,
     )

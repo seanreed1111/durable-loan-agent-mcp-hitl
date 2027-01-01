@@ -32,7 +32,7 @@ from loan_desk.api.change_sets import (
     status_of,
 )
 from loan_desk.api.desk import Desk
-from loan_desk.api.page_layout import button, hidden, notice, page, who
+from loan_desk.api.page_layout import button, hidden, notice, page, quoted, who
 from loan_desk.api.pages import PROBLEMS, in_words
 from loan_desk.api.session import CSRF_FIELD, SESSION_COOKIE, Session, SignedIn
 from loan_desk.auth.verifier import KeycloakRefuses, KeycloakUnreachable
@@ -477,13 +477,13 @@ def _form(
 def _line(line: ChangeLine, earlier: EarlierTry | None, answers: Markup) -> Markup:
     facts: list[tuple[str, object]] = []
     if line.new_facility_quote is not None:
-        name = f"{_quoted(line.facility_name)}, with the id {line.facility_id}"
-        facts.append(("New facility", f"{name}. {_quoted(line.new_facility_quote)}"))
+        name = f"{quoted(line.facility_name)}, with the id {line.facility_id}"
+        facts.append(("New facility", f"{name}. {quoted(line.new_facility_quote)}"))
     facts += [
         ("Value now", _old_value(line)),
         ("New value", _value(line.new_value)),
         ("Applies from", line.effective_from or "only once its conditions are met"),
-        (f"Section {line.source_section}", _quoted(line.source_quote)),
+        (f"Section {line.source_section}", quoted(line.source_quote)),
     ]
     if line.quotes_deleted_text:
         facts.append(("", "This is deleted text: the filing strikes out words in it."))
@@ -493,7 +493,7 @@ def _line(line: ChangeLine, earlier: EarlierTry | None, answers: Markup) -> Mark
             (
                 "Rejected before",
                 f"{_value(earlier.rejected_value)}. {earlier.rejected_by} wrote: "
-                f"{_quoted(earlier.reject_reason)}",
+                f"{quoted(earlier.reject_reason)}",
             )
         )
     return Markup(
@@ -522,18 +522,13 @@ def _value(value: TermValue) -> str:
     """Words that the agent chose are in quotes, so that they can't pass for a number or a note."""
     match value:
         case TextValue():
-            return _quoted(str(value))
+            return quoted(str(value))
         case NamesValue():
-            return ", ".join(_quoted(name) for name in value.names)
+            return ", ".join(quoted(name) for name in value.names)
         case AmountWithTestValue():
-            return f"{value.currency} {value.amount:,f}, {_quoted(value.test)}"
+            return f"{value.currency} {value.amount:,f}, {quoted(value.test)}"
         case _:
             return str(value)
-
-
-def _quoted(quote: str) -> str:
-    """In curly quotes, because the filings use straight ones inside."""
-    return f"\N{LEFT DOUBLE QUOTATION MARK}{quote}\N{RIGHT DOUBLE QUOTATION MARK}"
 
 
 def _answers(
@@ -583,7 +578,7 @@ def _decided(change_set: ChangeSet, line: ChangeLine) -> Markup:
     elif line.status == "rejected" and line.reject_reason == CONDITIONS_NOT_MET:
         words = "Rejected for good: its conditions won't be met."
     elif line.status == "rejected":
-        words = f"Rejected: {_quoted(line.reject_reason or '')}"
+        words = f"Rejected: {quoted(line.reject_reason or '')}"
         if rules.is_rejected_for_good(change_set, line):
             words += " That was the last try."
     elif line.status == "stale":

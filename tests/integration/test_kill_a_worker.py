@@ -6,7 +6,6 @@ one, and nobody starts anything again.
 
 import asyncio
 import contextlib
-import json
 import signal
 from collections.abc import AsyncGenerator, Callable
 from pathlib import Path
@@ -15,15 +14,15 @@ from typing import Any
 import pytest
 
 from loan_desk.agent.options import ServerUrls
-from loan_desk.agent.scripted import ScriptedModel, read_script
+from loan_desk.agent.scripted import ScriptedModel
 from loan_desk.agent.scripted_api import Block, Request, ScriptedApi
 from loan_desk.loanbook.models import ChangeSet
 from loan_desk.settings import FaultPoint
-from tests.integration.agent_support import begins_with, blocks, tool_results
+from tests.integration.agent_support import begins_with, blocks
 from tests.integration.conftest import Desk
 from tests.integration.job_support import JobDesk, open_job_desk
 from tests.integration.running import Running, start_module
-from tests.support import LOAN, TINY_LOAN_SCRIPT
+from tests.support import FERRY, LOAN, both_scripts
 from tests.support.sign_ins import let_agent_work_for
 
 pytestmark = pytest.mark.integration
@@ -95,7 +94,7 @@ class Model:
     """Follows the script, unless a test has it do something else first."""
 
     def __init__(self) -> None:
-        self.follow = ScriptedModel(read_script(TINY_LOAN_SCRIPT))
+        self.follow = ScriptedModel(*both_scripts())
         self.before: Callable[[Request], None] = lambda _: None
 
     def __call__(self, request: Request) -> list[Block]:
@@ -170,6 +169,40 @@ async def test_a_job_whose_worker_is_killed_ends_like_any_other(
     assert [_content(s) for s in found] == [_content(s) for s in clean]
     if (point, document_id) == ("before_checkpoint", "amendment-2"):
         assert len(workers.api.requests) == asked  # all was submitted, so nobody asks the model
+
+
+async def test_a_question_survives_the_worker_that_asked_it(workers: Workers) -> None:
+    """It dies after the question is saved, and before the agent hears that somebody is asked."""
+    jobs = workers.jobs
+    await jobs.add_ferry_loan()
+    victim = await workers.start_first_and_hold_it("after_question")
+    job = await jobs.started(FERRY)
+    await workers.until(lambda: victim.has_said("held_by_a_fault"))
+    (question,) = await jobs.questions()
+    await victim.kill()
+    # The answer comes before anybody has noticed that the worker is gone.
+    assert (await jobs.answer(question["form_id"], "passage_2")).status_code == 200
+    await workers.start_second()
+    done = await jobs.until(job, "waiting_for_person", "failed")
+    assert (done["problem"], done["waiting_for"]) == (None, ["approval"])
+    assert await jobs.desk.count("desk.forms") == 1
+    waiver = await jobs.latest("waiver-letter", FERRY)
+    assert [str(line.effective_from) for line in waiver.lines] == ["2023-11-13"]
+    assert waiver.revision == 1
+
+
+async def test_a_question_of_a_dead_worker_is_asked_once_and_waits(workers: Workers) -> None:
+    jobs = workers.jobs
+    await jobs.add_ferry_loan()
+    victim = await workers.start_first_and_hold_it("after_question")
+    job = await jobs.started(FERRY)
+    await workers.until(lambda: victim.has_said("held_by_a_fault"))
+    await victim.kill()
+    await workers.start_second()
+    done = await jobs.until(job, "waiting_for_person", "failed")
+    assert done["waiting_for"] == ["approval", "question"]
+    assert await jobs.desk.count("desk.forms") == 1
+    assert [f["state"] for f in done["filings"]] == ["submitted", "waits_for_answer", "submitted"]
 
 
 async def test_the_next_worker_goes_on_with_the_same_conversation(
@@ -279,8 +312,12 @@ async def test_a_worker_that_was_only_paused_cant_write_anything_more(
         before = await jobs.desk.loan_book.get_change_sets(LOAN)
         transcripts = await jobs.desk.count("desk.session_entries")
         events = await jobs.kinds(job)
-        release.set()  # its Claude Code wasn't paused, and calls the tool now
-        await workers.until(lambda: any("superseded" in line for line in _refusals(workers)))
+        # Its Claude Code wasn't paused, and wants to call the tool now. It asks the worker first
+        # whether it may, so it has to wait. The loan book would refuse it as well: see
+        # test_runs.py.
+        release.set()
+        await asyncio.sleep(1)
+        assert await jobs.desk.loan_book.get_change_sets(LOAN) == before
         paused.process.send_signal(signal.SIGCONT)
         await workers.until(lambda: paused.has_said("agent_stopped"))
         await workers.until(lambda: not workers.agents())
@@ -298,8 +335,3 @@ async def test_a_worker_that_was_only_paused_cant_write_anything_more(
     another = await jobs.started()
     done = await jobs.until(another, "waiting_for_person", "failed")
     assert [f["changes"] for f in done["filings"]] == [3, 2, 3]
-
-
-def _refusals(workers: Workers) -> list[str]:
-    last = workers.api.requests[-1]
-    return [json.dumps(result) for result in tool_results(last) if result.get("is_error")]

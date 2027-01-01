@@ -4,6 +4,8 @@ import datetime as dt
 import socket
 from pathlib import Path
 
+from loan_desk.agent.scripted import Script, read_script
+from loan_desk.jobs.questions import Question
 from loan_desk.loan_file import LoanFile, read_loan_file
 from loan_desk.loanbook.models import Actor
 
@@ -11,6 +13,10 @@ ROOT = Path(__file__).parents[2]
 TINY_LOAN = ROOT / "loans" / "tiny-loan.toml"
 TINY_LOAN_SCRIPT = ROOT / "loans" / "tiny-loan-agent-script.toml"
 LOAN = "tiny-loan"
+# Its second filing gives two dates for the same thing, so the agent asks a person.
+FERRY_LOAN = ROOT / "loans" / "ferry-loan.toml"
+FERRY_LOAN_SCRIPT = ROOT / "loans" / "ferry-loan-agent-script.toml"
+FERRY = "ferry-loan"
 
 # As they are in tests/support/fake_keycloak.py. Alice and Zoe are analysts, whose jobs the agent
 # works on. Dana decides. Bob decides too, in the real Keycloak as well.
@@ -22,6 +28,12 @@ BOB = Actor(subject="id-of-bob", name="Bob", client_id="desk-web")
 
 class AnythingGoes:
     """A Checkpoint for tests that have no job."""
+
+    async def why_not_propose(self, document_id: str) -> str | None:
+        return None
+
+    async def ask_person(self, document_id: str, question: Question) -> str:
+        return f"Somebody is asked about {document_id}."
 
     async def job_state(self) -> str:
         return "Where the job stands: this is a test."
@@ -47,3 +59,11 @@ def free_port() -> int:
 
 def tiny_loan() -> LoanFile:
     return read_loan_file(TINY_LOAN)
+
+
+def ferry_loan() -> LoanFile:
+    return read_loan_file(FERRY_LOAN)
+
+
+def both_scripts() -> list[Script]:
+    return [read_script(TINY_LOAN_SCRIPT), read_script(FERRY_LOAN_SCRIPT)]

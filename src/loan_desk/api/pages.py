@@ -271,19 +271,29 @@ def _job(job: JobView, session: Session, token: str) -> Markup:
         buttons += button("/cancel-job", "Cancel", token, fields={"job_id": str(job.job_id)})
     done = sum(filing.state == "submitted" for filing in job.filings)
     return Markup(
-        '<div class="job"><p><strong>{}</strong>: {}</p>\n{}'
+        '<div class="job"><p><strong>{}</strong>: {}</p>\n{}{}'
         '<p class="quiet">Started by {}, {}. Filings done: {} of {}. '
         '<a href="/jobs/{}">All about it, as JSON</a></p>\n{}</div>\n'
     ).format(
         job.loan_id,
         _standing(job, session),
         Markup("<p>{}</p>\n").format(printable(job.problem)) if job.problem else _not_written(job),
+        _questions(job),
         printable(job.started_by),
         show_time(job.created_at),
         done,
         len(job.filings) or "?",
         job.job_id,
         buttons,
+    )
+
+
+def _questions(job: JobView) -> Markup:
+    return Markup("").join(
+        Markup('<p>The agent asks something about <a href="/questions/{}">{}</a>.</p>\n').format(
+            each.form_id, printable(each.document_id)
+        )
+        for each in job.open_questions
     )
 
 
@@ -303,7 +313,7 @@ def _standing(job: JobView, session: Session) -> str:
     who = "you" if is_theirs else printable(job.started_by)
     waits_for = {
         "approval": "for an approver",
-        "question": "for an answer",
+        "question": "for an analyst to answer a question",
         "sign_in": f"for {who} to sign in again. Then it goes on by itself",
         "spend_limit": "at a spending limit",
     }

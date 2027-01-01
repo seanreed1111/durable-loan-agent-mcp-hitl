@@ -21,6 +21,7 @@ from loan_desk.jobs.decisions import has_decision_since
 from loan_desk.jobs.events import add_event, events_after
 from loan_desk.jobs.faults import Faults
 from loan_desk.jobs.filing_loop import MAX_ATTEMPTS, FilingLoop
+from loan_desk.jobs.forms import has_answer_since
 from loan_desk.jobs.sign_ins import has_signed_in_since, has_signed_out
 from loan_desk.jobs.spend import SpendLimitReached, SpendLimits
 from loan_desk.jobs.states import (
@@ -40,15 +41,14 @@ from loan_desk.jobs.transactions import write
 from loan_desk.loanbook import rules
 from loan_desk.loanbook.models import (
     Actor,
-    ChangeSet,
     NotWritten,
     Refused,
 )
 from loan_desk.mcp_client import ToolCallFailed
 from loan_desk.ports import (
     AgentRunner,
-    FilingList,
     JobBook,
+    JobFilings,
     JobQueue,
     JobRun,
     RoleMissing,
@@ -71,7 +71,7 @@ class JobWorker:
         queue: JobQueue,
         agent: AgentRunner,
         books: Callable[[Job], JobBook],
-        filings: Callable[[Job], FilingList],
+        filings: Callable[[Job], JobFilings],
         limits: SpendLimits,
         *,
         max_attempts: int = MAX_ATTEMPTS,
@@ -178,8 +178,8 @@ class JobWorker:
         details: dict[str, Any] = {}
         try:
             outcome = await self._run_while_ours(job)
-            if any(rules.is_undecided(change_set) for change_set in outcome.submitted):
-                waiting_for = ("approval",)
+            if outcome.waiting_for:
+                waiting_for = outcome.waiting_for
             else:
                 to = "succeeded"
                 if outcome.not_written:
@@ -200,7 +200,7 @@ class JobWorker:
 
         async def leave(conn: AsyncConnection) -> Job:
             now = await lock_job(conn, job.job_id)
-            may_go_on = waiting_for in (("sign_in",), ("approval",))
+            may_go_on = bool({"sign_in", "approval", "question"}.intersection(waiting_for))
             has_moved = now.state == to or (may_go_on and now.state == "queued")
             if now.lease_epoch == job.lease_epoch and has_moved:
                 return now  # an earlier try did work, and only its answer got lost
@@ -208,12 +208,12 @@ class JobWorker:
             await leave_step(conn, job.job_id, uses_up_try=not is_cut_short)
             # Since the run began, and maybe after it had last looked. Nobody would come again.
             reason, since = None, job.updated_at
-            if waiting_for == ("sign_in",) and await has_signed_in_since(
-                conn, job.started_by, since
-            ):
+            if "sign_in" in waiting_for and await has_signed_in_since(conn, job.started_by, since):
                 reason = "signed in again"
-            if waiting_for == ("approval",) and await has_decision_since(conn, job.loan_id, since):
+            if "approval" in waiting_for and await has_decision_since(conn, job.loan_id, since):
                 reason = "a person has decided meanwhile"
+            if "question" in waiting_for and await has_answer_since(conn, job.job_id, since):
+                reason = "a person has answered meanwhile"
             if reason:
                 queued = await change_state(
                     conn, job.job_id, "queued", epoch=job.lease_epoch, reason=reason
@@ -257,13 +257,18 @@ class JobWorker:
             max_attempts=self._max_attempts,
             faults=self._faults,
         )
-        submitted = await loop.run(run)
-        if any(rules.is_undecided(change_set) for change_set in submitted):
-            return _Outcome(submitted)
+        gone_through = await loop.run(run)
+        waiting_for: list[WaitingFor] = []
+        if any(rules.is_undecided(change_set) for change_set in gone_through.submitted):
+            waiting_for.append("approval")
+        if gone_through.has_open_question:
+            waiting_for.append("question")
+        if waiting_for:
+            return _Outcome(tuple(waiting_for))
         everything = await book.get_change_sets(job.loan_id)
         async with self._engine.connect() as conn:
             reports_for = [(job.job_id, job.started_by), *await jobs_without_report(conn, job)]
-        return _Outcome(submitted, rules.not_written(everything, reports_for))
+        return _Outcome(not_written=rules.not_written(everything, reports_for))
 
     async def _until_lost(self, job: Job) -> "_Outcome":
         """Only ever ends by raising LeaseLost, or SignInNeeded if the job's person signs out."""
@@ -284,7 +289,7 @@ class JobWorker:
 
 @dataclass(frozen=True)
 class _Outcome:
-    submitted: Sequence[ChangeSet]
+    waiting_for: tuple[WaitingFor, ...] = ()
     not_written: Sequence[NotWritten] = ()  # once everything is decided
 
 

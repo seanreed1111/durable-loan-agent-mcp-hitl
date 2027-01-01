@@ -1,5 +1,6 @@
 """The job API, killed with SIGKILL after the loan book has recorded a decision and before the job
-hears of it. Nobody decides again, and nobody resumes the job.
+hears of it, or right after it has saved an answer. Nobody sends it again, and nobody resumes the
+job.
 """
 
 import asyncio
@@ -15,7 +16,7 @@ from tests.integration.conftest import Desk
 from tests.integration.job_support import open_job_desk
 from tests.integration.running import Running, start_module
 from tests.integration.site_support import PASSWORD
-from tests.support import free_port
+from tests.support import FERRY, free_port
 from tests.support.browser import Browser
 from tests.support.desk_sign_in import sign_in_at_the_desk
 from tests.support.fake_keycloak import FakeKeycloak
@@ -93,3 +94,34 @@ async def test_a_job_hears_of_a_decision_although_the_api_was_killed(
             if event["kind"] == "filing_decided"
         ]
         assert len(decided) == 1
+
+
+async def test_an_answer_counts_although_the_api_was_killed(
+    desk: Desk, apis: Apis, keycloak: FakeKeycloak
+) -> None:
+    async with open_job_desk(desk) as jobs, AsyncExitStack() as stack:
+        await jobs.add_ferry_loan()
+        job = await jobs.started(FERRY)
+        await jobs.work()
+        (question,) = await jobs.questions()
+        api = await apis.start(allows_fault_injection=True, fault_point="after_answer")
+        alice = await stack.enter_async_context(Browser.for_desk(apis.settings))
+        await sign_in_at_the_desk(alice, apis.settings, "alice", password=PASSWORD)
+        await alice.open(f"{apis.settings.desk_url}/questions/{question['form_id']}")
+        pressed = asyncio.create_task(
+            alice.press("Send my answer", choice="passage_2", note="The bank says so.")
+        )
+        await api.until_it_says("held_by_a_fault")
+        await api.kill()
+        await asyncio.gather(pressed, return_exceptions=True)  # she gets no answer
+
+        await jobs.work()  # by a worker, and with no API at all
+        assert (await jobs.get(job))["waiting_for"] == ["approval"]
+        waiver = await jobs.latest("waiver-letter", FERRY)
+        assert str(waiver.lines[0].effective_from) == "2023-11-13"
+
+        await apis.start()
+        again = await alice.press("Send my answer", choice="passage_2", note="The bank says so.")
+        assert again.status_code == 200
+        assert "Passage 2. Note:" in alice.shows()
+        assert (await jobs.kinds(job)).count("question_answered") == 1

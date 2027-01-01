@@ -2,17 +2,31 @@
 
 It goes into the message for each filing, and ``get_job_state`` gives it again. A new conversation
 has nothing else to go by, so it has to hold what matters: which filings are done, what was
-proposed, and what a person has said no to.
+proposed, what a person has said no to, and what people have answered. Answers about the same loan
+from earlier jobs count as well.
 """
 
-from collections.abc import Mapping, Sequence
+import datetime as dt
+from collections.abc import Collection, Mapping, Sequence
+from uuid import UUID
 
+from loan_desk.clock import EASTERN
+from loan_desk.jobs.questions import (
+    HAVE_IT,
+    HAVE_IT_NOT,
+    Form,
+    Passage,
+    chosen_facility,
+    chosen_passage,
+)
 from loan_desk.loanbook import rules
 from loan_desk.loanbook.models import CONDITIONS_NOT_MET, ChangeLine, ChangeSet
 from loan_desk.mcp_servers.filing_text import harmless
 from loan_desk.ports import Filing, JobRun, Step
 
 MAX_LENGTH = 8_000  # characters, about 2,000 tokens
+_ROOM_FOR_ANSWERS = 4_500  # of these. The longest answer takes less than half of it
+_LONGEST_WORDS_SHOWN = 800  # of a quote or a note, which grow where they have a < in them
 _LONGEST_REASON = 200
 _LONGEST_REASON_TO_ACT_ON = 2_000  # as long as a person can write one
 
@@ -25,6 +39,7 @@ _STANDS = {
 }
 DO_AGAIN = "To do again:"
 LEAVE_ALONE = "Not to propose again:"
+ANSWERS = "What people have answered about this loan:"
 
 
 def render_job_state(
@@ -32,15 +47,40 @@ def render_job_state(
     steps: Sequence[Step],
     change_sets: Mapping[str, ChangeSet],
     current: str,
+    forms: Sequence[Form] = (),
 ) -> str:
-    """``change_sets`` are the job's own, by filing, without what was withdrawn.
+    """``change_sets`` are the job's own, by filing, without what was withdrawn. ``forms`` are its
+    open questions and all answers about the loan.
 
     If it gets too long, the proposals of the oldest filings are left out first, and what a person
-    rejected last.
+    rejected last. Answers have room of their own. Those about the current filing go in first, and
+    then the newest.
     """
+    answers = _render_answers([form for form in forms if form.state == "answered"], current)
+    asked = {form.document_id for form in forms if form.state == "open"}
+    return (
+        _render_filings(filings, steps, change_sets, current, asked, MAX_LENGTH - len(answers))
+        + answers
+    )
+
+
+def _render_filings(
+    filings: Sequence[Filing],
+    steps: Sequence[Step],
+    change_sets: Mapping[str, ChangeSet],
+    current: str,
+    asked: Collection[str],
+    max_length: int,
+) -> str:
     by_id = {step.document_id: step for step in steps}
     parts = [
-        _Part(filing, by_id.get(filing.document_id), change_sets.get(filing.document_id), current)
+        _Part(
+            filing,
+            by_id.get(filing.document_id),
+            change_sets.get(filing.document_id),
+            current,
+            is_asked=filing.document_id in asked,
+        )
         for filing in filings
     ]
     text = ""
@@ -51,10 +91,69 @@ def render_job_state(
         if left_out:
             lines.append("Some proposals are left out here. get_change_sets shows them.")
         text = "\n".join(lines)
-        if len(text) <= MAX_LENGTH:
+        if len(text) <= max_length:
             return text
     end = "\n(cut off here)"
-    return text[: MAX_LENGTH - len(end)] + end
+    return text[: max_length - len(end)] + end
+
+
+def _render_answers(answered: Sequence[Form], current: str) -> str:
+    if not answered:
+        return ""
+    newest_first = sorted(
+        answered, key=lambda f: (f.document_id == current, f.answered_at), reverse=True
+    )
+    room = _ROOM_FOR_ANSWERS - len(f"\n\n{ANSWERS}\n- 1000000 older answers are left out.")
+    shown: dict[UUID, str] = {}
+    for form in newest_first:
+        words = render_answer(form)
+        if len(words) + 1 > room:
+            break
+        room -= len(words) + 1
+        shown[form.form_id] = words
+    lines = ["", "", ANSWERS, *(shown[f.form_id] for f in answered if f.form_id in shown)]
+    if left_out := len(answered) - len(shown):
+        lines.append(f"- {left_out} older answers are left out.")
+    return "\n".join(lines)
+
+
+def render_answer(form: Form) -> str:
+    """One question and its answer, in one line. The quote stays marked as a filing's words."""
+    assert form.answer is not None and form.answered_at is not None
+    said = f"- {form.document_id}, {form.kind}, answered on {_day(form.answered_at)}: "
+    if passage := chosen_passage(form):
+        said += f"go by this one. {_quote(passage)}"
+    elif facility := chosen_facility(form):
+        then = ", which was only proposed then" if facility.is_proposed else ""
+        said += f"it is the facility {facility.facility_id}{then}. {_quote(form.passages[0])}"
+    elif form.answer.choice in (HAVE_IT, HAVE_IT_NOT):
+        have = "have" if form.answer.choice == HAVE_IT else "don't have"
+        said += (
+            f"we {have} the document that this mentions. {_quote(form.passages[0])} If it is among "
+            "the filings by now, go by it. If not, don't guess what it says: leave out only what "
+            "hangs on it, and submit the rest."
+        )
+    else:
+        said += f"none of these. {' '.join(_quote(passage) for passage in form.passages[:1])}"
+    if form.answer.note:
+        said += f" The person's note: {_short(form.answer.note)}"
+    return f"{said} (answer {form.answer.choice})"
+
+
+def _day(moment: dt.datetime) -> str:
+    return f"{moment.astimezone(EASTERN):%Y-%m-%d}"
+
+
+def _quote(passage: Passage) -> str:
+    return (
+        f"Section {_short(passage.section_id, 200)} of {passage.document_id}: "
+        f"<filing>{_short(passage.quote)}</filing>"
+    )
+
+
+def _short(words: str, longest: int = _LONGEST_WORDS_SHOWN) -> str:
+    line = harmless(" ".join(words.split()))
+    return line if len(line) <= longest else f"{line[:longest]}..."
 
 
 def render_redo(run: JobRun, document_id: str, everything: Sequence[ChangeSet]) -> str | None:
@@ -122,12 +221,19 @@ class _Part:
     """One filing."""
 
     def __init__(
-        self, filing: Filing, step: Step | None, change_set: ChangeSet | None, current: str
+        self,
+        filing: Filing,
+        step: Step | None,
+        change_set: ChangeSet | None,
+        current: str,
+        *,
+        is_asked: bool = False,
     ) -> None:
         self._filing = filing
         self._step = step
         self._change_set = change_set
         self._is_current = filing.document_id == current
+        self._is_asked = is_asked
 
     def lines(self, *, is_short: bool) -> list[str]:
         lines = [f"- {self._filing.document_id}: {self._stands()}"]
@@ -141,6 +247,10 @@ class _Part:
             return "settled by another job"
         if self._is_current:
             stands = "the one to work on now"
+            if self._is_asked:
+                stands += ", and it waits for a person's answer"
+        elif self._is_asked:
+            stands = "waits for a person's answer, so nothing is known about its changes yet"
         else:
             stands = "done" if self._step.state == "done" else "not done yet"
         if self._change_set is not None:

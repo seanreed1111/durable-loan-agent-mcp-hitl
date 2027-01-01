@@ -1,15 +1,17 @@
 import json
 import subprocess
 from pathlib import Path
+from typing import Any, cast
 from uuid import UUID
 
 import pytest
 from claude_agent_sdk import ClaudeAgentOptions, InMemorySessionStore
+from claude_agent_sdk.types import HookContext, HookInput
 
 from loan_desk.agent import launcher
 from loan_desk.agent.launcher import BUNDLED_CLI, write_launcher
 from loan_desk.agent.options import HIDDEN_TOOLS, ModelConnection, ServerUrls, agent_options
-from loan_desk.ports import JobRun, Session
+from loan_desk.ports import Checkpoint, JobRun, Session
 from tests.support import ALICE, AnythingGoes
 from tests.support.tokens import tokens_of
 
@@ -21,18 +23,38 @@ SIGN_IN = (
 )
 
 
-def _options(folder: Path) -> ClaudeAgentOptions:
+def _options(folder: Path, checkpoint: Checkpoint | None = None) -> ClaudeAgentOptions:
     return agent_options(
         ModelConnection(base_url="http://127.0.0.1:1", api_key="sk-ant-FAKEFAKEFAKE"),
         ServerUrls(filings="http://127.0.0.1:2/mcp", loan_book="http://127.0.0.1:3/mcp"),
         JobRun(ALICE, UUID(int=1), "tiny-loan", epoch=3),
         tokens_of(ALICE),
-        AnythingGoes(),
+        checkpoint or AnythingGoes(),
         session=Session(UUID(int=2), is_resumed=False),
         transcripts=InMemorySessionStore(),
         working_folder=Path("/work"),
         config_folder=folder,
     )
+
+
+async def _gate(folder: Path, checkpoint: Checkpoint) -> Any:
+    (gate,) = (_options(folder, checkpoint).hooks or {})["PreToolUse"]
+    (refuse,) = gate.hooks
+    call = {"hook_event_name": "PreToolUse", "tool_input": {"document_id": "amendment-1"}}
+    return await refuse(cast(HookInput, call), None, HookContext(signal=None))
+
+
+async def test_a_write_goes_through_unless_it_cant_be_checked(tmp_path: Path) -> None:
+    """Claude Code goes on with a call when the program it asked about it fails."""
+
+    class Broken(AnythingGoes):
+        async def why_not_propose(self, document_id: str) -> str | None:
+            raise ConnectionError("The database is away.")
+
+    assert await _gate(tmp_path, AnythingGoes()) == {}
+    answer = (await _gate(tmp_path, Broken()))["hookSpecificOutput"]
+    assert answer["permissionDecision"] == "deny"
+    assert "Try again" in answer["permissionDecisionReason"]
 
 
 def test_the_agent_has_no_tools_of_its_own_and_reads_no_settings(tmp_path: Path) -> None:
