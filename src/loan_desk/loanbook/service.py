@@ -23,10 +23,12 @@ from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
 
+from anyio import CancelScope
 from pydantic import BaseModel
 from sqlalchemy import RowMapping, text
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
+from loan_desk.audit.log import Event, Outcome, append, current_call, fingerprint
 from loan_desk.clock import EASTERN
 from loan_desk.filings.quotes import find_quote
 from loan_desk.loanbook import redo, rules
@@ -54,7 +56,6 @@ from loan_desk.loanbook.values import TermValue
 from loan_desk.ports import Clock, Filing, FilingStore, Section
 from loan_desk.printable import looks_of
 
-SERVER = "loanbook"  # how the audit log names this part of the system
 APPROVAL_TTL = dt.timedelta(hours=72)  # how long a proposal waits for a decision
 
 
@@ -102,7 +103,8 @@ def _value_json(value: TermValue) -> str:
 
 
 _WRITTEN_TERMS = """
-SELECT v.facility_id, f.name AS facility_name, v.term_key, d.label AS term_label, v.value,
+SELECT v.term_version_id, v.facility_id, f.name AS facility_name, v.term_key,
+       d.label AS term_label, v.value,
        lower(v.valid) AS starts, upper(v.valid) AS ends,
        s.document_id, c.source_section, c.source_quote, c.quotes_deleted_text,
        v.approved_by_name, v.approved_by NOT LIKE 'typed:%' AS approver_signed_in, v.approved_at
@@ -124,6 +126,7 @@ class _Call:
     ids: dict[str, Any]
     job_id: UUID | None = None
     left_out: redo.TooLate | None = None  # kept, although the call is refused
+    is_logged: bool = False
 
 
 @dataclass(frozen=True)
@@ -430,8 +433,11 @@ class PostgresLoanBook:
             call.ids["stale"] = [
                 str(change_id) for change_id in await redo.mark_stale(conn, loan_id)
             ]
+            submitted = await self._load(conn, change_set_id)
+            if submitted.payload_sha256:
+                call.ids["payload_sha256"] = submitted.payload_sha256
             await _audit(conn, call, "ok")
-            return await self._load(conn, change_set_id)
+            return submitted
 
     async def _give_up_the_rest(
         self,
@@ -574,8 +580,11 @@ class PostgresLoanBook:
 
             now = self._clock.now()
             versions: dict[UUID, int] = {}
+            starts: dict[UUID, dt.date] = {}
             for line in change_set.lines:
                 answer = answers[line.change_id]
+                if start := answer.effective_from or line.effective_from:
+                    starts[line.change_id] = start
                 if outcomes[line.change_id] == "applied":
                     versions[line.change_id] = await _write_version(
                         conn, actor, now, change_set, line, answer
@@ -620,9 +629,13 @@ class PostgresLoanBook:
                     "change_id": str(change_id),
                     "status": status,
                     "term_version_id": versions.get(change_id),
+                    "starts": starts[change_id].isoformat() if change_id in versions else None,
                 }
                 for change_id, status in outcomes.items()
             ]
+            # With these, a trace can tell whether the proposal or the term was changed since.
+            call.ids["payload_sha256"] = payload_sha256(change_set)
+            call.ids["decided_at"] = now.astimezone(dt.UTC).isoformat()
             await redo.close_redos(conn, change_set.change_set_id)
             call.ids["stale"] = [
                 str(change_id) for change_id in await redo.mark_stale(conn, loan_id)
@@ -746,7 +759,7 @@ class PostgresLoanBook:
     # --- Shared steps -------------------------------------------------------------------
 
     async def _load(self, conn: AsyncConnection, change_set_id: UUID) -> ChangeSet:
-        return await _load_change_set(conn, change_set_id, self._clock.now())
+        return await load_change_set(conn, change_set_id, self._clock.now())
 
     async def _find(
         self,
@@ -773,15 +786,23 @@ class PostgresLoanBook:
     @asynccontextmanager
     async def _transaction(self, call: _Call) -> AsyncGenerator[AsyncConnection]:
         """One transaction. If the call is refused, undo it all, then log the refusal."""
+        # If the caller hangs up, the server stops waiting for this. It mustn't do so between the
+        # end of a transaction and the word that there is a row, or it would write another one.
         try:
-            async with self._engine.begin() as conn:
+            async with self._engine.connect() as conn:
+                await conn.begin()
                 yield conn
+                with CancelScope(shield=True):
+                    await conn.commit()
+                    _tell_the_server(call)
         except Refused as refused:
             call.ids["refusal"] = refused.code
-            async with self._engine.begin() as conn:
-                await _audit(conn, call, "refused")
-                if call.left_out is not None:
-                    await redo.note_left_out(conn, call.left_out)
+            with CancelScope(shield=True):
+                async with self._engine.begin() as conn:
+                    if call.left_out is not None:
+                        await redo.note_left_out(conn, call.left_out)
+                    await _audit(conn, call, "refused")
+                _tell_the_server(call)
             raise
 
 
@@ -836,27 +857,34 @@ async def _check_job_has_one_loan(
         raise Refused("wrong_loan", f"This job is for {other}, so it can't propose for {loan_id}.")
 
 
-async def _audit(conn: AsyncConnection, call: _Call, outcome: str) -> None:
-    await conn.execute(
-        text(
-            """
-            SELECT audit.append(
-              :subject, :name, :client_id, :server, :tool, :outcome,
-              CAST(:job_id AS uuid), NULL, CAST(:subject_ids AS jsonb), :arguments_sha256)
-            """
+async def _audit(conn: AsyncConnection, call: _Call, outcome: Outcome) -> None:
+    """The last thing that a transaction writes: nobody else can add a row until it ends."""
+    tool_call = current_call.get()
+    await append(
+        conn,
+        Event(
+            server="loanbook",
+            tool=call.tool,
+            outcome=outcome,
+            arguments_sha256=(
+                tool_call.arguments_sha256 if tool_call else fingerprint(call.arguments)
+            ),
+            ids=call.ids,
+            actor=call.actor,
+            job_id=call.job_id,
+            tool_use_id=tool_call.tool_use_id if tool_call else None,
         ),
-        {
-            "subject": call.actor.subject,
-            "name": call.actor.name,
-            "client_id": call.actor.client_id,
-            "server": SERVER,
-            "tool": call.tool,
-            "outcome": outcome,
-            "job_id": call.job_id,
-            "subject_ids": json.dumps(call.ids),
-            "arguments_sha256": sha256_of(call.arguments),
-        },
     )
+    call.is_logged = True
+
+
+def _tell_the_server(call: _Call) -> None:
+    """Only once the transaction is through, or a call could go without a row. A repeat has none
+    yet: the server writes it, with what was found here."""
+    if tool_call := current_call.get():
+        tool_call.is_logged = call.is_logged
+        tool_call.ids = call.ids
+        tool_call.job_id = call.job_id
 
 
 # --- Loading ----------------------------------------------------------------------------
@@ -891,7 +919,7 @@ async def _find_change_set(
     )
 
 
-async def _load_change_set(
+async def load_change_set(
     conn: AsyncConnection, change_set_id: UUID, now: dt.datetime
 ) -> ChangeSet:
     # That a proposal has run out isn't written down anywhere. It follows from the time.

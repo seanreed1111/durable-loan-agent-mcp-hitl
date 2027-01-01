@@ -5,8 +5,9 @@ A new implementation calls the same check from its own test.
 
 import asyncio
 import datetime as dt
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import replace
+from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
@@ -14,6 +15,7 @@ from mcp.client.oauth import AuthContext, OAuthStore, StoreKey
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from loan_desk.agent.memory import LONGEST_NOTE, MOST_NOTES, CannotNote, NewNote
+from loan_desk.audit.log import Event
 from loan_desk.auth.scopes import RESOURCES
 from loan_desk.jobs.questions import Question
 from loan_desk.jobs.steps import MemoryJobRecord
@@ -21,6 +23,7 @@ from loan_desk.loanbook.models import Actor, ChangeSet, Decision, LineDecision, 
 from loan_desk.ports import (
     AgentRunner,
     ApprovalBook,
+    AuditLog,
     Clock,
     Filing,
     FilingStore,
@@ -40,6 +43,31 @@ def check_clock(clock: Clock) -> None:
     now = clock.now()
     assert now.utcoffset() == dt.timedelta(0)
     assert clock.now() >= now
+
+
+async def check_audit_log(
+    log: AuditLog, rows: Callable[[], Awaitable[Sequence[Mapping[str, Any]]]]
+) -> None:
+    """``rows`` reads the log, oldest first. ``log`` is the loan book server's."""
+    before = len(await rows())
+    actor = Actor(subject="id-of-alice", name="Alice", client_id="desk-agent")
+    event = Event(
+        server="loanbook",
+        tool="get_terms",
+        outcome="ok",
+        arguments_sha256="0" * 64,
+        ids={"loan_id": "x"},
+        actor=actor,
+        job_id=uuid4(),
+        tool_use_id="toolu_1",
+    )
+    await log.append(event)
+    await log.append(replace(event, outcome="denied"))  # never mistaken for a repeat
+    first, second = (await rows())[before:]
+    assert (first["outcome"], second["outcome"]) == ("ok", "denied")
+    assert (first["actor_sub"], first["job_id"]) == (actor.subject, event.job_id)
+    assert (first["subject_ids"], first["tool_use_id"]) == ({"loan_id": "x"}, "toolu_1")
+    assert first["at"] <= second["at"]
 
 
 async def check_filing_store(store: FilingStore, loan_id: str) -> None:

@@ -15,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, SecretStr
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from loan_desk.agent.memory import NewNote, Note
+from loan_desk.audit.log import Event
 from loan_desk.auth.scopes import ServerName
 from loan_desk.filings.redlines import Run, current_text
 from loan_desk.jobs.questions import FacilityChoice, Form, Question
@@ -69,6 +70,12 @@ class SearchHit(BaseModel):
     document_id: str
     section_id: str
     text: str  # the current text of the paragraph that was found
+
+
+class AuditLog(Protocol):
+    async def append(self, event: Event) -> None:
+        """Add a row for good. If this raises, the call that it is about has to fail."""
+        ...
 
 
 class Clock(Protocol):

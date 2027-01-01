@@ -39,7 +39,14 @@ SERVICE_ROLES: tuple[ServiceRole, ...] = (
 # or recover its job. So Postgres ends such a transaction after a while. The timeout for idle
 # transactions isn't enough: it doesn't run between two parts of a batch.
 _FOR_JOBS = "-c search_path=desk -c transaction_timeout=15s"
-CONNECTION_OPTIONS: dict[Role, str] = {"desk_api": _FOR_JOBS, "desk_worker": _FOR_JOBS}
+# The two servers share one lock, the audit log's, so one that is paused would hold up the other.
+_FOR_SERVERS = "-c transaction_timeout=15s"
+CONNECTION_OPTIONS: dict[Role, str] = {
+    "desk_api": _FOR_JOBS,
+    "desk_worker": _FOR_JOBS,
+    "filings_app": _FOR_SERVERS,
+    "loanbook_app": _FOR_SERVERS,
+}
 
 
 class MissingPassword(Exception):

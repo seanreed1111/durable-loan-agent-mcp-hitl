@@ -12,7 +12,7 @@ from pydantic import Field
 
 from loan_desk.mcp_servers.filing_text import as_it_reads, as_marked, compare, harmless, pages
 from loan_desk.mcp_servers.identity import ScopedServer
-from loan_desk.ports import Filing, FilingStore, Section
+from loan_desk.ports import AuditLog, Filing, FilingStore, Section
 
 SECTIONS_PER_PAGE = 200
 MOST_HITS = 20
@@ -26,8 +26,10 @@ Page = Annotated[int, Field(ge=1, description="Long results come in pages, from 
 _READ_ONLY = ToolAnnotations(read_only_hint=True, open_world_hint=False)
 
 
-def filings_server(store: FilingStore, verifier: TokenVerifier, issuer: str) -> ScopedServer:
-    server = ScopedServer("filings", verifier=verifier, issuer=issuer)
+def filings_server(
+    store: FilingStore, verifier: TokenVerifier, issuer: str, log: AuditLog
+) -> ScopedServer:
+    server = ScopedServer("filings", verifier=verifier, issuer=issuer, log=log)
 
     @server.tool(annotations=_READ_ONLY)
     async def list_filings(loan_id: LoanId) -> list[Filing]:

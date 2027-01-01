@@ -138,14 +138,23 @@ def _answer(tool: str, result: CallToolResult) -> Any:
 
 
 class McpFilings:
-    """What the program itself needs to know about filings. The agent reads their text."""
+    """What the program itself needs to know about filings. The agent reads their text. With a
+    ``job_id``, the audit log says which job the calls were for."""
 
-    def __init__(self, url: str, tokens: TokenSource) -> None:
+    def __init__(self, url: str, tokens: TokenSource, job_id: UUID | None = None) -> None:
         self._url = url
         self._tokens = tokens
+        self._job_id = job_id
 
     async def list_filings(self, loan_id: str) -> Sequence[Filing]:
-        answer = await _call(self._url, "filings", self._tokens, "list_filings", loan_id=loan_id)
+        answer = await _call(
+            self._url,
+            "filings",
+            self._tokens,
+            "list_filings",
+            job_id=self._job_id,
+            loan_id=loan_id,
+        )
         return TypeAdapter(list[Filing]).validate_python(answer["result"])
 
     async def has_quote(self, loan_id: str, document_id: str, section_id: str, quote: str) -> bool:
@@ -154,6 +163,7 @@ class McpFilings:
             "filings",
             self._tokens,
             "has_quote",
+            job_id=self._job_id,
             loan_id=loan_id,
             document_id=document_id,
             section_id=section_id,
@@ -163,17 +173,24 @@ class McpFilings:
 
 
 class _McpChangeSets:
-    """Reads proposals from the loan book server, for one person."""
+    """Reads proposals from the loan book server, for one person. ``job_id`` is as above."""
 
-    def __init__(self, url: str, tokens: TokenSource) -> None:
+    def __init__(self, url: str, tokens: TokenSource, job_id: UUID | None = None) -> None:
         self._url = url
         self._tokens = tokens
+        self._job_id = job_id
 
     async def get_change_sets(
         self, loan_id: str, *, status: SetStatus | None = None
     ) -> Sequence[ChangeSet]:
         answer = await _call(
-            self._url, "loanbook", self._tokens, "get_change_sets", loan_id=loan_id, status=status
+            self._url,
+            "loanbook",
+            self._tokens,
+            "get_change_sets",
+            job_id=self._job_id,
+            loan_id=loan_id,
+            status=status,
         )
         return TypeAdapter(list[ChangeSet]).validate_python(answer["result"])
 
@@ -183,7 +200,12 @@ class McpJobBook(_McpChangeSets):
 
     async def get_tracked_terms(self, loan_id: str) -> TrackedTerms:
         answer = await _call(
-            self._url, "loanbook", self._tokens, "list_term_definitions", loan_id=loan_id
+            self._url,
+            "loanbook",
+            self._tokens,
+            "list_term_definitions",
+            job_id=self._job_id,
+            loan_id=loan_id,
         )
         return TrackedTerms.model_validate(answer)
 

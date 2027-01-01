@@ -257,6 +257,7 @@ class TrackedTerms(_Frozen):
 class LoanTerm(_Frozen):
     """One term as it stands on a date, with where it came from and who approved it."""
 
+    term_version_id: int  # `desk audit show --term-version` traces it
     facility_id: str
     facility_name: str
     term_key: str

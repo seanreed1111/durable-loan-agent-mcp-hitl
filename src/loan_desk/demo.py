@@ -1,4 +1,5 @@
-"""What the `desk demo` and `desk loan` commands show and ask in the terminal.
+"""What the `desk demo` and `desk loan` commands show and ask in the terminal. ``audit/show.py``
+has the `desk audit` ones.
 
 The rules live in the loan book. This file only puts its answers into words. Text that comes from
 a filing goes through ``printable``, so it can't send control codes to the approver's terminal.
@@ -21,7 +22,6 @@ from loan_desk.loanbook.models import (
     DecisionResult,
     LineDecision,
     Loan,
-    LoanTerm,
     Refused,
 )
 from loan_desk.ports import ApprovalBook, JobRun, LoanBook
@@ -41,7 +41,7 @@ def demo_job_id(loan_id: str) -> UUID:
     return uuid5(NAMESPACE_URL, f"loan-desk/demo/{loan_id}")
 
 
-def _field(name: str, value: object) -> str:
+def field(name: str, value: object) -> str:
     return textwrap.fill(
         printable(value),
         width=WIDTH,
@@ -52,12 +52,12 @@ def _field(name: str, value: object) -> str:
     )
 
 
-def _quoted(quote: str) -> str:
+def quoted(quote: str) -> str:
     """In curly quotes, because the filings use straight ones inside."""
     return f"\N{LEFT DOUBLE QUOTATION MARK}{quote}\N{RIGHT DOUBLE QUOTATION MARK}"
 
 
-def _count(number: int, noun: str) -> str:
+def count(number: int, noun: str) -> str:
     return f"{number} {noun}{'' if number == 1 else 's'}"
 
 
@@ -73,9 +73,9 @@ STATES = {
 async def run_agent(loop: FilingLoop, analyst: Actor, loan_id: str, say: Say) -> None:
     gone_through = await loop.run(JobRun(analyst, demo_job_id(loan_id), loan_id))
     change_sets = gone_through.submitted
-    say(f"The scripted agent went through {_count(len(change_sets), 'filing')}:")
+    say(f"The scripted agent went through {count(len(change_sets), 'filing')}:")
     for change_set in change_sets:
-        changes = _count(len(change_set.lines), "proposed change")
+        changes = count(len(change_set.lines), "proposed change")
         state = STATES.get(change_set.status, change_set.status)
         say(f"  {printable(change_set.document_id):<18}{changes}, {state}")
     if any(change_set.status == "pending" for change_set in change_sets):
@@ -142,7 +142,7 @@ async def review(
         _show_result(change_set, result, say)
     say("")
     say(
-        f"Done: {_count(decided, 'filing')} decided. See the result: desk loan terms"
+        f"Done: {count(decided, 'filing')} decided. See the result: desk loan terms"
         if decided
         else "Nothing is waiting for a decision that you could make now."
         if waiting
@@ -181,9 +181,9 @@ def _why_not_now(change_set: ChangeSet) -> str:
 def _show_proposal(change_set: ChangeSet, waiting: int, say: Say) -> None:
     say("")
     say(
-        f"== {printable(change_set.document_id)}: {_count(len(change_set.lines), 'change')} "
+        f"== {printable(change_set.document_id)}: {count(len(change_set.lines), 'change')} "
         f"proposed by the agent for {printable(change_set.proposed_by_name)} "
-        f"({_count(waiting, 'filing')} waiting) =="
+        f"({count(waiting, 'filing')} waiting) =="
     )
 
 
@@ -191,14 +191,14 @@ def _ask_about(line: ChangeLine, ask: Ask, say: Say) -> LineDecision:
     say("")
     say(f"  {printable(line.term_label)}, {printable(line.facility_name)}")
     if line.new_facility_quote is not None:
-        say(_field("New facility", _quoted(line.new_facility_quote)))
-    say(_field("Old value", _old_value(line)))
-    say(_field("New value", line.new_value))
-    say(_field("Effective", line.effective_from or "only once its conditions are met"))
-    say(_field(f"Sec. {printable(line.source_section)}", _quoted(line.source_quote)))
+        say(field("New facility", quoted(line.new_facility_quote)))
+    say(field("Old value", _old_value(line)))
+    say(field("New value", line.new_value))
+    say(field("Effective", line.effective_from or "only once its conditions are met"))
+    say(field(f"Sec. {printable(line.source_section)}", quoted(line.source_quote)))
     if line.quotes_deleted_text:
-        say(_field("", "This is deleted text: the filing strikes out words in it."))
-    say(_field("Agent says", line.agent_reason))
+        say(field("", "This is deleted text: the filing strikes out words in it."))
+    say(field("Agent says", line.agent_reason))
     question, choices = "  Approve or reject? [a/r, q to stop] ", ("a", "r")
     if line.is_conditional:
         question = "  Approve, reject, or never because its conditions won't be met? [a/r/n, q] "
@@ -288,15 +288,15 @@ async def show_terms(loan_book: LoanBook, loan: Loan, as_of: dt.date, say: Say) 
     for term in terms:
         say("")
         say(f"  {printable(term.term_label)}, {printable(term.facility_name)}")
-        say(_field("Value", term.value))
-        say(_field("In force", _period(term)))
+        say(field("Value", term.value))
+        say(field("In force", period(term.starts, term.ends)))
         typed = "" if term.approver_signed_in else " (a typed name, from before sign-in)"
-        say(_field("Approved", f"by {term.approved_by_name}{typed}, {show_time(term.approved_at)}"))
-        say(_field("Source", f"{term.document_id}, section {term.source_section}"))
-        say(_field("Quote", _quoted(term.source_quote)))
+        say(field("Approved", f"by {term.approved_by_name}{typed}, {show_time(term.approved_at)}"))
+        say(field("Source", f"{term.document_id}, section {term.source_section}"))
+        say(field("Quote", quoted(term.source_quote)))
+        say(field("Trace", f"desk audit show --term-version {term.term_version_id}"))
 
 
-def _period(term: LoanTerm) -> str:
-    if term.ends is None:
-        return f"from {term.starts}"
-    return f"{term.starts} to {term.ends - dt.timedelta(days=1)}"
+def period(starts: dt.date, ends: dt.date | None) -> str:
+    """``ends`` is the first day after it."""
+    return f"from {starts}" if ends is None else f"{starts} to {ends - dt.timedelta(days=1)}"

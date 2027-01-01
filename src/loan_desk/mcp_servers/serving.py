@@ -21,6 +21,7 @@ import uvicorn
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.types import ASGIApp
 
+from loan_desk.audit.log import PostgresAuditLog
 from loan_desk.auth.scopes import RESOURCES, ServerName
 from loan_desk.auth.verifier import KeycloakVerifier, SigningKeys
 from loan_desk.clock import SystemClock
@@ -93,7 +94,12 @@ async def serve_filings(
     async with open_engine(settings, "filings_app") as engine:
         store = PostgresFilingStore(engine)
         await store.list_filings("")  # so that a missing database shows up now, with a reason
-        server = filings_server(store, _verifier(settings, "filings"), settings.sign_in_issuer)
+        server = filings_server(
+            store,
+            _verifier(settings, "filings"),
+            settings.sign_in_issuer,
+            PostgresAuditLog(engine),
+        )
         app = server.app(_security("filings", container_name))
         async with listen(app, port, container_name=container_name) as url:
             yield url
@@ -120,10 +126,16 @@ async def open_loan_book(settings: Settings) -> AsyncGenerator[PostgresLoanBook]
 async def serve_loan_book(
     settings: Settings, port: int = 0, container_name: str | None = None
 ) -> AsyncGenerator[str]:
-    async with open_loan_book(settings) as loan_book:
+    async with (
+        open_loan_book(settings) as loan_book,
+        open_engine(settings, "loanbook_app") as engine,
+    ):
         await loan_book.list_loans()  # as above
         server = loan_book_server(
-            loan_book, _verifier(settings, "loanbook"), settings.sign_in_issuer
+            loan_book,
+            _verifier(settings, "loanbook"),
+            settings.sign_in_issuer,
+            PostgresAuditLog(engine),
         )
         app = server.app(_security("loanbook", container_name))
         async with listen(app, port, container_name=container_name) as url:
