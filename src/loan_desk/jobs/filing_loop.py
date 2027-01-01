@@ -7,25 +7,32 @@ filing is done and the agent isn't asked a second time.
 
 A filing that was done is opened again when a person rejects part of it, or when something that it
 builds on has changed.
+
+A filing for which the agent has asked a person something waits for the answer, and the agent goes
+on with the others. One of those may need what the waiting one will say. So if it can't be done, it
+waits for the answer too, and the job doesn't fail over it.
 """
 
 import asyncio
 from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from uuid import UUID
 
 import structlog
 
-from loan_desk.agent.job_state import render_job_state, render_redo
+from loan_desk.agent.job_state import render_answer, render_job_state, render_redo
 from loan_desk.agent.runner import AgentStopped, TryFailed
 from loan_desk.jobs.faults import Faults
+from loan_desk.jobs.questions import FacilityChoice, Form, Question
 from loan_desk.loanbook import rules
 from loan_desk.loanbook.models import ChangeSet
 from loan_desk.ports import (
     AgentRunner,
+    CannotAsk,
     Filing,
-    FilingList,
     FilingTask,
     JobBook,
+    JobFilings,
     JobRecord,
     JobRun,
     NotFinished,
@@ -33,6 +40,8 @@ from loan_desk.ports import (
 )
 
 MAX_ATTEMPTS = 5
+# For a filing after one that waits for an answer. It gets all of its tries back with the answer.
+TRIES_BEHIND_A_QUESTION = 2
 STOP_AFTER_SECONDS = 20 * 60.0  # for one try at one filing
 
 logger = structlog.get_logger()
@@ -46,6 +55,7 @@ class _Standing:
     own: Mapping[str, ChangeSet]  # by filing, the newest that isn't withdrawn. Can be a draft
     settled: Collection[str]  # filings that another job is done with
     everything: Sequence[ChangeSet]  # of every job for this loan
+    forms: Sequence[Form]  # the job's open questions, and what people have answered about the loan
 
     @property
     def submitted(self) -> Mapping[str, ChangeSet]:
@@ -58,18 +68,27 @@ class _Standing:
 
 
 @dataclass(frozen=True)
+class GoneThrough:
+    """How a run has left the filings."""
+
+    submitted: Sequence[ChangeSet]  # by this job, in filing order
+    has_open_question: bool  # so not every filing is done
+
+
+@dataclass(frozen=True)
 class FilingLoop:
     agent: AgentRunner
     book: JobBook
-    filings: FilingList
+    filings: JobFilings
     record: JobRecord
     max_attempts: int = MAX_ATTEMPTS
     stop_after: float = STOP_AFTER_SECONDS
     faults: Faults | None = None
+    _still_true: dict[UUID, bool] = field(default_factory=dict)  # of each answer, in this run
 
-    async def run(self, run: JobRun) -> Sequence[ChangeSet]:
-        """Have every filing of the loan done that isn't settled yet. Gives what the job has
-        submitted, in filing order. Safe to repeat."""
+    async def run(self, run: JobRun) -> GoneThrough:
+        """Have every filing of the loan done that isn't settled yet and doesn't wait for a
+        person's answer. Safe to repeat."""
         filings = await self.filings.list_filings(run.loan_id)
         if not filings:
             raise AgentStopped(f"There are no filings for {run.loan_id}.")
@@ -81,9 +100,12 @@ class FilingLoop:
             now = await self._look(run)
             step = await self._next_step(run, now)
             if step is None:
-                if left := [n for n in by_id if n not in now.submitted and n not in now.settled]:
+                left = [n for n in by_id if n not in now.submitted and n not in now.settled]
+                is_waiting = any(s.state == "blocked" and s.document_id in left for s in now.steps)
+                if left and not is_waiting:
                     raise AgentStopped(f"Nothing can settle {left[0]}. This is a mistake in desk.")
-                return sorted(now.submitted.values(), key=lambda s: s.document_order)
+                submitted = sorted(now.submitted.values(), key=lambda s: s.document_order)
+                return GoneThrough(submitted, has_open_question=is_waiting)
             await self._try(run, filings, by_id[step.document_id], step, now)
 
     async def _look(self, run: JobRun) -> _Standing:
@@ -94,7 +116,26 @@ class FilingLoop:
             own={s.document_id: s for s in rules.latest(own)},
             settled=rules.settled_filings(s for s in everything if not is_of(run, s)),
             everything=everything,
+            forms=[
+                form
+                for form in await self.record.forms()
+                if form.state == "open" or await self._holds(form)
+            ],
         )
+
+    async def _holds(self, form: Form) -> bool:
+        """An answer is about passages of filings. If a newer parser reads one differently now, the
+        person hasn't seen what it says, so the agent doesn't get that answer any more."""
+        if form.form_id not in self._still_true:
+            holds = True
+            for passage in form.passages:
+                holds = holds and await self.filings.has_quote(
+                    form.loan_id, passage.document_id, passage.section_id, passage.quote
+                )
+            if not holds:
+                logger.warning("answer_out_of_date", form_id=str(form.form_id))
+            self._still_true[form.form_id] = holds
+        return self._still_true[form.form_id]
 
     async def _take_back_what_is_settled(self, run: JobRun, now: _Standing) -> None:
         """Another job can have settled a filing while this one had failed. Nobody can decide on
@@ -110,7 +151,7 @@ class FilingLoop:
 
     async def _next_step(self, run: JobRun, now: _Standing) -> Step | None:
         """The first filing that is left. Puts right what the steps don't know yet."""
-        is_going_on = False
+        is_going_on = is_behind_a_question = False
         for step in now.steps:
             name, is_done = step.document_id, step.state == "done"
             if name in now.submitted:
@@ -121,6 +162,14 @@ class FilingLoop:
             elif name in now.settled:
                 if not is_done:
                     await self.record.drop(name)
+            elif step.state == "blocked":
+                is_behind_a_question = True
+            elif (
+                is_behind_a_question
+                and not is_done
+                and step.attempts >= min(TRIES_BEHIND_A_QUESTION, self.max_attempts)
+            ):
+                continue  # until there is an answer
             else:
                 if is_done and name in now.own:
                     await self.record.reopen(name, _why_again(now.own[name]))
@@ -155,7 +204,7 @@ class FilingLoop:
             run=run,
             filing=filing,
             session=session,
-            job_state=render_job_state(filings, steps, now.own, name),
+            job_state=render_job_state(filings, steps, now.own, name, now.forms),
             problem=step.problem,
             is_first_try=step.attempts == 0,
             redo=render_redo(run, name, now.everything),
@@ -170,7 +219,12 @@ class FilingLoop:
             # What went wrong may be in the conversation, such as one that is too long.
             problem = str(failed)
             await self.record.forget_session()
-        if name not in (await self._look(run)).submitted:
+        after = await self._look(run)
+        # If it isn't this try's any more, the agent has asked a person, and may have an answer.
+        is_asked = any(
+            s.document_id == name and s.state in ("blocked", "pending") for s in after.steps
+        )
+        if name not in after.submitted and not is_asked:
             logger.warning("try_failed", job_id=str(run.job_id), document_id=name, problem=problem)
             await self.record.note_problem(name, problem)
 
@@ -198,12 +252,81 @@ class _LoanBookCheckpoint:
         self._run = run
         self._filings = filings
         self._current = current
+        self._has_asked = False
+
+    async def why_not_propose(self, document_id: str) -> str | None:
+        if self._has_asked:
+            return (
+                f"You have asked a person about {self._current}, so it waits for the answer. Say "
+                "in one sentence what you asked, and stop."
+            )
+        steps = await self._loop.record.steps()
+        if any(s.document_id == document_id and s.state == "blocked" for s in steps):
+            return (
+                f"{document_id} waits for a person's answer. You get it again then. Go on with "
+                f"{self._current}, and if that needs the answer too, say so and stop."
+            )
+        return None
 
     async def job_state(self) -> str:
         now = await self._loop._look(self._run)
-        return render_job_state(self._filings, now.steps, now.own, self._current)
+        return render_job_state(self._filings, now.steps, now.own, self._current, now.forms)
+
+    async def ask_person(self, document_id: str, question: Question) -> str:
+        if document_id != self._current:
+            raise CannotAsk(f"You are working on {self._current}, not on {document_id}.")
+        loop, loan_id = self._loop, self._run.loan_id
+        now = await loop._look(self._run)
+        if document_id in now.submitted:
+            raise CannotAsk(
+                f"You have submitted {document_id} already, so a person decides on it now. Call "
+                "finish_filing."
+            )
+        for passage in question.passages:
+            if not await loop.filings.has_quote(
+                loan_id, passage.document_id, passage.section_id, passage.quote
+            ):
+                raise CannotAsk(
+                    f"Section {passage.section_id} of {passage.document_id} doesn't say: "
+                    f"{passage.quote} Copy the words exactly, from the current text of one section."
+                )
+        facilities: Sequence[FacilityChoice] = ()
+        if question.kind == "unclear_facility":
+            facilities = await self._facilities(now)
+        form = await loop.record.ask(document_id, question, facilities)
+        if form.state == "answered" and self._has_asked:
+            return f"A person has answered by now. Stop, and you get {document_id} again with that."
+        if form.state == "answered":
+            return f"A person has answered this before, so go on.\n{render_answer(form)}"
+        self._has_asked = True
+        return (
+            f"A person is asked. {document_id} waits for the answer, and you get it again then. "
+            "Don't propose or submit anything for it now. Say in one sentence what you asked, and "
+            "stop."
+        )
+
+    async def _facilities(self, now: _Standing) -> Sequence[FacilityChoice]:
+        """Those that the loan has, and those that this job has proposed to add."""
+        known = (await self._loop.book.get_tracked_terms(self._run.loan_id)).facilities
+        found = {
+            f.facility_id: FacilityChoice(facility_id=f.facility_id, name=f.name) for f in known
+        }
+        for change_set in sorted(now.own.values(), key=lambda s: s.document_order):
+            for new in change_set.facilities:
+                found.setdefault(
+                    new.facility_id,
+                    FacilityChoice(facility_id=new.facility_id, name=new.name, is_proposed=True),
+                )
+        if not found:
+            raise CannotAsk("The loan has no facilities to choose from.")
+        return list(found.values())
 
     async def finish_filing(self, document_id: str) -> str:
+        if self._has_asked and document_id == self._current:
+            raise NotFinished(
+                f"{document_id} waits for a person's answer, so it isn't done. Say in one sentence "
+                "what you asked, and stop."
+            )
         now = await self._loop._look(self._run)
         if document_id != self._current:
             if any(s.document_id == document_id and s.state == "done" for s in now.steps):
@@ -219,7 +342,8 @@ class _LoanBookCheckpoint:
             raise NotFinished(
                 f"Nothing is submitted for {document_id} yet. Propose what it changes and call "
                 "submit_change_set. If it changes no tracked term, call submit_change_set with "
-                "has_no_changes set to true."
+                "has_no_changes set to true. If only a person can settle something, call "
+                "ask_person."
             )
         await self._loop.record.finish(now.submitted[document_id])
         return f"{document_id} is done. Say in one sentence what you did, and stop."

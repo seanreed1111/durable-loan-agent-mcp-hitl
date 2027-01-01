@@ -49,6 +49,7 @@ from loan_desk.settings import MissingSecret, Settings
 DEMO_ANALYST = "alice"
 TINY_LOAN = Path("loans/tiny-loan.toml")
 TINY_LOAN_SCRIPT = Path("loans/tiny-loan-agent-script.toml")
+FERRY_LOAN_SCRIPT = Path("loans/ferry-loan-agent-script.toml")  # the one with a question
 
 
 Command = Callable[[Settings, argparse.Namespace], Coroutine[None, None, None]]
@@ -183,7 +184,8 @@ def _stops_when_told() -> Generator[None]:
 
 @contextlib.contextmanager
 def _scripted_model() -> Generator[ModelConnection]:
-    with ScriptedApi(ScriptedModel(read_script(TINY_LOAN_SCRIPT))) as api:
+    scripts = [read_script(path) for path in (TINY_LOAN_SCRIPT, FERRY_LOAN_SCRIPT)]
+    with ScriptedApi(ScriptedModel(*scripts)) as api:
         yield ModelConnection(base_url=api.url, api_key="sk-ant-FAKEFAKEFAKE-scripted-model")
 
 

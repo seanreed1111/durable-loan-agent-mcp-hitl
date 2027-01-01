@@ -86,7 +86,7 @@ async def test_a_key_belongs_to_one_person_and_one_request(jobs: JobDesk) -> Non
     assert "used before, for tiny-loan" in other.json()["detail"]
     theirs = await jobs.post(
         "/jobs",
-        person="Bob",
+        person="Zoe",
         json={"loan_id": "other-loan"},
         headers={"Idempotency-Key": "a key"},
     )

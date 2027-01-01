@@ -16,12 +16,14 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from loan_desk.agent.session_store import PostgresSessionStore, has_messages
+from loan_desk.jobs import forms
 from loan_desk.jobs.events import add_event
+from loan_desk.jobs.questions import FacilityChoice, Form, Question
 from loan_desk.jobs.spend import SpendLimits, record_use
 from loan_desk.jobs.states import Job, lock_job, storable
 from loan_desk.jobs.transactions import write
 from loan_desk.loanbook.models import ChangeSet
-from loan_desk.ports import Filing, ModelUse, Session, Step
+from loan_desk.ports import CannotAsk, Filing, ModelUse, Session, Step
 
 # A model keeps the start of a conversation in its cache for five minutes. After that, resuming
 # costs more than starting again from the state of the job, and only the state is sure to be right.
@@ -31,12 +33,16 @@ logger = structlog.get_logger()
 
 
 async def load_steps(conn: AsyncConnection, job_id: UUID) -> Sequence[Step]:
-    """In filing order."""
+    """In filing order. One with an open question is blocked."""
     rows = await conn.execute(
         text(
             """
-            SELECT document_id, state, attempts, problem, change_set_id, changes
-            FROM desk.job_steps
+            SELECT document_id, attempts, problem, change_set_id, changes,
+                   CASE WHEN state <> 'done' AND EXISTS (
+                     SELECT FROM desk.forms f
+                     WHERE f.job_id = s.job_id AND f.document_id = s.document_id
+                       AND f.state = 'open') THEN 'blocked' ELSE state END AS state
+            FROM desk.job_steps s
             WHERE job_id = :job_id ORDER BY document_order, document_id
             """
         ),
@@ -87,7 +93,7 @@ class PostgresJobRecord:
 
     async def plan(self, filings: Sequence[Filing]) -> None:
         async def plan(conn: AsyncConnection) -> None:
-            await self._lock(conn)
+            await forms.close_answered_elsewhere(conn, await self._lock(conn))
             for filing in filings:
                 await conn.execute(
                     text(
@@ -224,6 +230,12 @@ class PostgresJobRecord:
     async def finish(self, change_set: ChangeSet) -> None:
         async def finish(conn: AsyncConnection) -> None:
             await self._lock(conn)
+            await forms.close_open(
+                conn,
+                self._job.job_id,
+                "The agent has submitted something for this filing without the answer.",
+                document_id=change_set.document_id,
+            )
             is_new = await conn.scalar(
                 text(
                     """
@@ -257,6 +269,12 @@ class PostgresJobRecord:
     async def drop(self, document_id: str) -> None:
         async def drop(conn: AsyncConnection) -> None:
             await self._lock(conn)
+            await forms.close_open(
+                conn,
+                self._job.job_id,
+                "Another job has settled this filing.",
+                document_id=document_id,
+            )
             await conn.execute(
                 text(
                     """
@@ -268,6 +286,17 @@ class PostgresJobRecord:
             )
 
         await write(self._engine, drop)
+
+    async def ask(
+        self, document_id: str, question: Question, facilities: Sequence[FacilityChoice]
+    ) -> Form:
+        async def ask(conn: AsyncConnection) -> Form:
+            return await forms.ask(conn, await self._lock(conn), document_id, question, facilities)
+
+        return await write(self._engine, ask)
+
+    async def forms(self) -> Sequence[Form]:
+        return await write(self._engine, lambda conn: forms.known_to(conn, self._job))
 
     async def model_used(self, use: ModelUse) -> None:
         job_id, attempt = self._job.job_id, self._job.attempts + 1
@@ -328,6 +357,14 @@ class MemoryJobRecord:
 
     async def drop(self, document_id: str) -> None:
         self._steps.pop(document_id, None)
+
+    async def ask(
+        self, document_id: str, question: Question, facilities: Sequence[FacilityChoice]
+    ) -> Form:
+        raise CannotAsk("Nobody can be asked here: this run has no job. Say what you would ask.")
+
+    async def forms(self) -> Sequence[Form]:
+        return ()
 
     async def model_used(self, use: ModelUse) -> None: ...
 

@@ -8,6 +8,7 @@ from uuid import UUID
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
+from loan_desk.jobs.forms import close_open
 from loan_desk.jobs.spend import SpendLimits
 from loan_desk.jobs.states import (
     ACTIVE,
@@ -98,6 +99,7 @@ async def cancel_job(engine: AsyncEngine, queue: JobQueue, person: Actor, job_id
         job = await lock_job(conn, job_id)
         check_is_theirs(job, person)
         if job.state != "cancelled":
+            await close_open(conn, job_id, "The job that asked it was cancelled.")
             job = await change_state(conn, job_id, "cancelled", cancelled_by=person.name)
         await queue.put_withdrawal(conn, job_id)
         return job

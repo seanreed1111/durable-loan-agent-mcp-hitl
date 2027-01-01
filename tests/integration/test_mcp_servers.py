@@ -77,7 +77,7 @@ def alice(desk: Desk, servers: ServerUrls) -> Caller:
 async def test_every_tool_is_either_allowed_or_hidden(servers: ServerUrls) -> None:
     """A tool that is on neither list would reach the model without anyone having decided so."""
     # The third server is inside the worker: test_every_request_offers_exactly_the_listed_tools
-    offered = {"mcp__job__get_job_state", "mcp__job__finish_filing"}
+    offered = {f"mcp__job__{name}" for name in ("get_job_state", "finish_filing", "ask_person")}
     urls: dict[ServerName, str] = {"filings": servers.filings, "loanbook": servers.loan_book}
     for name, url in urls.items():
         tools: list[Tool] = []
@@ -88,7 +88,9 @@ async def test_every_tool_is_either_allowed_or_hidden(servers: ServerUrls) -> No
         for tool in tools:
             assert tool.description
             assert tool.annotations is not None
-            is_reading = tool.name.startswith(("get_", "list_", "read_", "search_", "compare_"))
+            is_reading = tool.name.startswith(
+                ("get_", "list_", "read_", "search_", "compare_", "has_")
+            )
             assert tool.annotations.read_only_hint is is_reading
     assert offered == set(ALLOWED_TOOLS) | set(HIDDEN_TOOLS)
     assert not set(ALLOWED_TOOLS) & set(HIDDEN_TOOLS)

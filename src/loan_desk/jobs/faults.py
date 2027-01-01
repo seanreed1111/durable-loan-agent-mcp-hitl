@@ -28,6 +28,7 @@ _AT_A_TOOL: Mapping[FaultPoint, tuple[HookEvent, str]] = {
     "before_proposal": ("PreToolUse", "mcp__loanbook__propose_changes"),
     "after_proposal": ("PostToolUse", "mcp__loanbook__propose_changes"),
     "before_checkpoint": ("PostToolUse", "mcp__loanbook__submit_change_set"),
+    "after_question": ("PostToolUse", "mcp__job__ask_person"),
 }
 _HELD_FOR_SECONDS = 24 * 3600
 

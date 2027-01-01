@@ -24,7 +24,15 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.responses import Response
 
 from loan_desk import __version__
-from loan_desk.api import change_sets, jobs, page_layout, pages, proposal_pages
+from loan_desk.api import (
+    change_sets,
+    forms,
+    jobs,
+    page_layout,
+    pages,
+    proposal_pages,
+    question_pages,
+)
 from loan_desk.api.desk import Approvals, Desk
 from loan_desk.api.reception import Reception
 from loan_desk.api.session import NotMeant, NotSignedIn, Session, Sessions
@@ -37,6 +45,7 @@ from loan_desk.db import open_engine
 from loan_desk.jobs.control import KeyReused, LoanIsBusy, NotYours
 from loan_desk.jobs.decisions import Deliverer
 from loan_desk.jobs.faults import Faults
+from loan_desk.jobs.forms import AnswerIncomplete, AnswerRefused, NoSuchQuestion
 from loan_desk.jobs.queue import ProcrastinateQueue
 from loan_desk.jobs.spend import SpendLimitReached, SpendLimits
 from loan_desk.jobs.states import MoveRefused, NoSuchJob
@@ -55,12 +64,15 @@ STATUS = {
     NotYours: 403,
     RoleMissing: 403,
     NoSuchJob: 404,
+    NoSuchQuestion: 404,
+    AnswerRefused: 409,
+    AnswerIncomplete: 422,
     KeyReused: 409,
     MoveRefused: 409,
     SpendLimitReached: 409,
 }
 DOCUMENTATION = ("/docs", "/redoc")
-AS_JSON = ("/jobs", "/change-sets")
+AS_JSON = ("/jobs", "/change-sets", "/forms")
 FOR_EVERY_ADDRESS = ("/healthz", "/openapi.json", *AS_JSON)
 NOT_A_PAGE = (*DOCUMENTATION, *FOR_EVERY_ADDRESS)
 
@@ -69,15 +81,18 @@ def create_app(desk: Desk, *, issuer: str, container_name: str | None = None) ->
     app = FastAPI(
         title="Loan amendment desk",
         version=__version__,
-        description="Start a job that reads a loan's filings and proposes changes, and decide on "
-        "what it proposes. Nothing is written to the loan until a person approves it. Sign in at "
+        description="Start a job that reads a loan's filings and proposes changes, answer what it "
+        "asks, and decide on what it proposes. Nothing is written to the loan until a person "
+        "approves it. Sign in at "
         f"{desk.url} first: every request here needs the cookie of that session.",
     )
     app.state.desk = desk
     app.include_router(jobs.router)
+    app.include_router(forms.router)
     app.include_router(change_sets.router)
     app.include_router(pages.router)
     app.include_router(proposal_pages.router)
+    app.include_router(question_pages.router)
     page_headers = page_layout.page_headers(issuer)
 
     @app.middleware("http")

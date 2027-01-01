@@ -14,6 +14,7 @@ from mcp.client.oauth import AuthContext, OAuthStore, StoreKey
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from loan_desk.auth.scopes import RESOURCES
+from loan_desk.jobs.questions import Question
 from loan_desk.jobs.steps import MemoryJobRecord
 from loan_desk.loanbook.models import Actor, ChangeSet, Decision, LineDecision, Refused
 from loan_desk.ports import (
@@ -21,10 +22,10 @@ from loan_desk.ports import (
     ApprovalBook,
     Clock,
     Filing,
-    FilingList,
     FilingStore,
     FilingTask,
     JobBook,
+    JobFilings,
     JobQueue,
     JobRecord,
     JobRun,
@@ -61,6 +62,10 @@ async def check_filing_store(store: FilingStore, loan_id: str) -> None:
                 loan_id, filing.document_id, section.section_id
             )
             heading = section.text.splitlines()[0]
+            where = (loan_id, filing.document_id, section.section_id)
+            assert await store.has_quote(*where, heading)
+            assert not await store.has_quote(*where, f"{heading} and no xylophone")
+            assert not await store.has_quote("no-such-loan", *where[1:], heading)
             hits = await store.search(loan_id, f'"{heading}"', document_id=filing.document_id)
             assert section.section_id in {hit.section_id for hit in hits}
     assert await store.list_filings("no-such-loan") == []
@@ -85,8 +90,14 @@ async def check_agent_runner(
     finished: list[str] = []
 
     class Noting:
+        async def why_not_propose(self, document_id: str) -> str | None:
+            return None
+
         async def job_state(self) -> str:
             return "Nothing is done yet."
+
+        async def ask_person(self, document_id: str, question: Question) -> str:
+            raise AssertionError("There is nothing to ask about this loan.")
 
         async def finish_filing(self, document_id: str) -> str:
             finished.append(document_id)
@@ -158,7 +169,7 @@ async def check_job_record(record: JobRecord, filings: Sequence[Filing]) -> None
 async def check_loan_book(
     loan_book: LoanBook,
     agent: AgentRunner,
-    filings: FilingList,
+    filings: JobFilings,
     analyst: Actor,
     approver: Actor,
 ) -> None:

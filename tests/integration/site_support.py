@@ -8,7 +8,7 @@ from pydantic import SecretStr
 
 from loan_desk.agent.options import ModelConnection, ServerUrls
 from loan_desk.agent.runner import SdkAgentRunner
-from loan_desk.agent.scripted import ScriptedModel, read_script
+from loan_desk.agent.scripted import ScriptedModel
 from loan_desk.agent.scripted_api import ScriptedApi
 from loan_desk.api.app import serve_api
 from loan_desk.auth.oauth_apps import sign_ins_of
@@ -17,7 +17,7 @@ from loan_desk.settings import Settings
 from tests.integration.agent_support import FAKE_KEY
 from tests.integration.conftest import Desk
 from tests.integration.job_support import open_job_desk
-from tests.support import ALICE, TINY_LOAN_SCRIPT, free_port
+from tests.support import ALICE, both_scripts, free_port
 from tests.support.browser import Browser
 from tests.support.desk_sign_in import sign_in_at_the_desk
 
@@ -58,7 +58,7 @@ class Site:
 
     async def work(self, servers: ServerUrls, folder: Path) -> None:
         """A worker does all that is in the queue, with Alice's sign-in and the real agent loop."""
-        with ScriptedApi(ScriptedModel(read_script(TINY_LOAN_SCRIPT))) as api:
+        with ScriptedApi(ScriptedModel(*both_scripts())) as api:
             async with open_job_desk(self.desk) as jobs:
                 sign_ins = sign_ins_of(self.settings, "desk-agent", jobs.worker_engine).of
                 model = ModelConnection(base_url=api.url, api_key=FAKE_KEY)

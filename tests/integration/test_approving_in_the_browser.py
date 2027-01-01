@@ -341,7 +341,7 @@ async def test_nobody_decides_on_what_their_own_job_proposed(site: Site) -> None
     await zoe.press("Start")
     (row,) = await site.desk.rows("SELECT job_id FROM desk.jobs")
     lines = [
-        ProposedLine.model_validate(line.model_dump(exclude={"mistake"}))
+        ProposedLine.model_validate(line.model_dump(exclude={"mistake", "only_if"}))
         for line in site.desk.agent._script[AGREEMENT].lines
     ]
     names = (ZOE, UUID(str(row["job_id"])), LOAN, AGREEMENT)

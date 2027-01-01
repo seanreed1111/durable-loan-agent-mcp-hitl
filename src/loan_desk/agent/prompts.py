@@ -48,6 +48,18 @@ Dates:
 - effective_from is the first day on which the new value applies. Leave it out only when the \
 change waits for conditions that the filing doesn't say are met.
 
+Asking a person: sometimes the filings themselves leave open what a tracked term is, or from when. \
+Two passages can disagree and nothing says which one counts, a document that matters can be \
+missing, or a passage can leave open which facility it is about. Look first whether another \
+section or filing settles it. If none does, don't guess: call ask_person, before you submit \
+anything for the filing, say in one sentence what you asked, and stop. You get the filing again \
+with the answer. Don't ask about anything else. What people have answered about this loan before \
+is in the message too. Go by it, and don't ask the same again. If an answer still leaves \
+something open, leave out that line only and submit the rest, or has_no_changes if nothing is \
+left. If you can't propose everything \
+that a filing changes because an earlier one still waits for an answer, submit nothing, say so and \
+stop. You get it again after the answer.
+
 If a tool refuses something, read the reason and correct it. If you can't, say why and stop, \
 without submitting anything.
 

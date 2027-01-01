@@ -1,10 +1,11 @@
 """Jobs on the whole Compose stack, as somebody with curl would use it after signing in, and the
 pages on which bob decides.
 
-It needs a stack with the tiny loan and no job yet:
+It needs a stack with both invented loans and no job yet:
 
     docker compose run --build --rm migrate
     uv run desk loan seed loans/tiny-loan.toml
+    uv run desk loan seed loans/ferry-loan.toml
     docker compose up --build --detach --wait
     uv run pytest -m compose
 """

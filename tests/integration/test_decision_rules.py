@@ -392,7 +392,7 @@ async def test_the_third_rejection_is_the_last(desk: Desk) -> None:
 async def test_the_third_rejection_drops_only_what_was_rejected(desk: Desk) -> None:
     """Another line is found to be out of date in that same decision. Nobody has said no to it."""
     lines = [
-        ProposedLine.model_validate(line.model_dump(exclude={"mistake"}))
+        ProposedLine.model_validate(line.model_dump(exclude={"mistake", "only_if"}))
         for line in read_script(TINY_LOAN_SCRIPT).filings[1].lines
     ]
     await decide(desk, (await desk.run_agent())[0])

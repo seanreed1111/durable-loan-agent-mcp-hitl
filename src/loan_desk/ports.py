@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection
 
 from loan_desk.auth.scopes import ServerName
 from loan_desk.filings.redlines import Run, current_text
+from loan_desk.jobs.questions import FacilityChoice, Form, Question
 from loan_desk.loanbook.models import (
     Actor,
     ChangeSet,
@@ -112,7 +113,15 @@ class FilingList(Protocol):
         ...
 
 
-class FilingStore(FilingList, Protocol):
+class JobFilings(FilingList, Protocol):
+    """What the worker itself needs to know about filings."""
+
+    async def has_quote(self, loan_id: str, document_id: str, section_id: str, quote: str) -> bool:
+        """Does this section say these words now? Deleted ones don't count."""
+        ...
+
+
+class FilingStore(JobFilings, Protocol):
     async def get_outline(self, loan_id: str, document_id: str) -> Sequence[SectionSummary]:
         """The sections of one filing, in order, without their text. An unknown filing has none."""
         ...
@@ -202,6 +211,10 @@ class ApprovalBook(Protocol):
 class JobBook(Protocol):
     """What the worker itself does in the loan book: see what a job proposed, and take it back."""
 
+    async def get_tracked_terms(self, loan_id: str) -> TrackedTerms:
+        """The facilities that a person can choose from are in it."""
+        ...
+
     async def start_run(self, actor: Actor, job_id: UUID, loan_id: str, epoch: int) -> None:
         """Say that a run of the job begins. From then on, every older one is refused. Safe to
         repeat."""
@@ -278,7 +291,7 @@ class Step(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     document_id: str
-    state: Literal["pending", "running", "done"]
+    state: Literal["pending", "running", "blocked", "done"]  # blocked until a person has answered
     attempts: int = 0  # tries that have begun
     problem: str | None = None  # how the last try ended, if it didn't finish
     change_set_id: UUID | None = None  # what the loan book had when the step was done
@@ -302,8 +315,26 @@ class NotFinished(Exception):
     """The filing can't be marked as done yet. The message tells the agent what is missing."""
 
 
+class CannotAsk(Exception):
+    """This question isn't put to a person. The message tells the agent why."""
+
+
 class Checkpoint(Protocol):
     """What the agent can ask of the job itself."""
+
+    async def why_not_propose(self, document_id: str) -> str | None:
+        """Why the agent must not propose, submit or withdraw anything for this filing now, in words
+        for the agent: a person is asked about it. Once the agent has asked in this try, that goes
+        for every filing, because it has to stop."""
+        ...
+
+    async def ask_person(self, document_id: str, question: Question) -> str:
+        """Put a question to a person, or give the answer if they have answered it before. Safe to
+        repeat.
+
+        Raises CannotAsk.
+        """
+        ...
 
     async def job_state(self) -> str: ...
 
@@ -359,7 +390,21 @@ class JobRecord(RunLog, Protocol):
         ...
 
     async def finish(self, change_set: ChangeSet) -> None:
-        """The checkpoint: this filing is done. Safe to repeat, also with a newer proposal."""
+        """The checkpoint: this filing is done. Safe to repeat, also with a newer proposal. Nobody
+        has to answer a question about it any more."""
+        ...
+
+    async def ask(
+        self, document_id: str, question: Question, facilities: Sequence[FacilityChoice]
+    ) -> Form:
+        """Have this filing wait for a person's answer. If somebody has answered the same question
+        about this loan before, it doesn't wait, and this gives the answer. Safe to repeat.
+
+        Raises CannotAsk."""
+        ...
+
+    async def forms(self) -> Sequence[Form]:
+        """The job's open questions, and the answers about its loan, the newest last."""
         ...
 
     async def drop(self, document_id: str) -> None:

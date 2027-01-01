@@ -26,6 +26,7 @@ from loan_desk.loanbook.models import (
     RefusalCode,
     Refused,
     SetStatus,
+    TrackedTerms,
 )
 from loan_desk.mcp_servers.filing_text import as_written, in_every_text
 from loan_desk.mcp_servers.identity import EPOCH_HEADER, JOB_HEADER, LOAN_HEADER
@@ -147,6 +148,19 @@ class McpFilings:
         answer = await _call(self._url, "filings", self._tokens, "list_filings", loan_id=loan_id)
         return TypeAdapter(list[Filing]).validate_python(answer["result"])
 
+    async def has_quote(self, loan_id: str, document_id: str, section_id: str, quote: str) -> bool:
+        answer = await _call(
+            self._url,
+            "filings",
+            self._tokens,
+            "has_quote",
+            loan_id=loan_id,
+            document_id=document_id,
+            section_id=section_id,
+            quote=quote,
+        )
+        return bool(answer["result"])
+
 
 class _McpChangeSets:
     """Reads proposals from the loan book server, for one person."""
@@ -166,6 +180,12 @@ class _McpChangeSets:
 
 class McpJobBook(_McpChangeSets):
     """A JobBook over the loan book server, for the person who started the job."""
+
+    async def get_tracked_terms(self, loan_id: str) -> TrackedTerms:
+        answer = await _call(
+            self._url, "loanbook", self._tokens, "list_term_definitions", loan_id=loan_id
+        )
+        return TrackedTerms.model_validate(answer)
 
     async def start_run(self, actor: Actor, job_id: UUID, loan_id: str, epoch: int) -> None:
         await _call(

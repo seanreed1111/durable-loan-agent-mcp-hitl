@@ -71,7 +71,8 @@ STATES = {
 
 
 async def run_agent(loop: FilingLoop, analyst: Actor, loan_id: str, say: Say) -> None:
-    change_sets = await loop.run(JobRun(analyst, demo_job_id(loan_id), loan_id))
+    gone_through = await loop.run(JobRun(analyst, demo_job_id(loan_id), loan_id))
+    change_sets = gone_through.submitted
     say(f"The scripted agent went through {_count(len(change_sets), 'filing')}:")
     for change_set in change_sets:
         changes = _count(len(change_set.lines), "proposed change")

@@ -20,6 +20,7 @@ from loan_desk.api.desk import Desk
 from loan_desk.api.session import Session, SignedIn, signed_in
 from loan_desk.jobs.control import cancel_job, check_is_theirs, resume_job, start_job
 from loan_desk.jobs.events import JobEvent, events_after
+from loan_desk.jobs.forms import open_questions
 from loan_desk.jobs.states import Job, JobState, NoSuchJob, WaitingFor, find_job
 from loan_desk.jobs.steps import load_steps
 from loan_desk.loanbook.models import Id, NotWritten
@@ -36,13 +37,19 @@ class NewJob(BaseModel):
 
 class FilingProgress(BaseModel):
     document_id: str
-    state: Literal["not_started", "started", "submitted", "again"] = Field(
+    state: Literal["not_started", "started", "waits_for_answer", "submitted", "again"] = Field(
         description="`again` means that it was submitted once, and part of it has to be proposed "
-        "again: a person rejected it, or what it builds on has changed."
+        "again: a person rejected it, or what it builds on has changed. `waits_for_answer` means "
+        "that the agent has asked a person about it: see `open_questions`."
     )
     changes: int | None = Field(description="How many changes the agent proposed.")
     attempts: int = Field(description="Tries so far. A worker that was killed used one up.")
     problem: str | None = Field(description="Why the last try didn't finish it.")
+
+
+class OpenQuestion(BaseModel):
+    form_id: UUID = Field(description="Answer it at /forms/{form_id}/answer.")
+    document_id: str
 
 
 class Spend(BaseModel):
@@ -75,6 +82,7 @@ class JobView(BaseModel):
     not_written: list[NotWritten] = Field(
         description="What the filings change and isn't a loan term, once the job has succeeded."
     )
+    open_questions: list[OpenQuestion] = Field(description="What the agent has asked.")
     last_event_no: int
     spend: Spend
 
@@ -222,6 +230,10 @@ async def _view_on(conn: AsyncConnection, desk: Desk, job_id: UUID) -> JobView:
             for step in await load_steps(conn, job_id)
         ],
         not_written=events[-1].details.get("not_written", ()),
+        open_questions=[
+            OpenQuestion(form_id=form.form_id, document_id=form.document_id)
+            for form in await open_questions(conn, job_id)
+        ],
         last_event_no=events[-1].event_no,
         spend=await _spend(conn, desk, job),
     )
@@ -240,10 +252,13 @@ _SHOWN = {
 
 
 def progress(step: Step, *, is_again: bool = False) -> FilingProgress:
-    left = "again" if is_again else "started" if step.attempts else "not_started"
-    return FilingProgress(
-        state="submitted" if step.state == "done" else left, **step.model_dump(exclude={"state"})
-    )
+    if step.state == "blocked":
+        state = "waits_for_answer"
+    elif step.state == "done":
+        state = "submitted"
+    else:
+        state = "again" if is_again else "started" if step.attempts else "not_started"
+    return FilingProgress(state=state, **step.model_dump(exclude={"state"}))
 
 
 async def _spend(conn: AsyncConnection, desk: Desk, job: Job) -> Spend:

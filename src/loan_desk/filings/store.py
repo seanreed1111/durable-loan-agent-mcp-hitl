@@ -5,6 +5,7 @@ from collections.abc import Sequence
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
+from loan_desk.filings.quotes import find_quote
 from loan_desk.ports import Filing, SearchHit, Section, SectionSummary
 
 
@@ -54,6 +55,10 @@ class PostgresFilingStore:
 
     async def read_section(self, loan_id: str, document_id: str, section_id: str) -> Section | None:
         return next(iter(await self._read(loan_id, document_id, section_id)), None)
+
+    async def has_quote(self, loan_id: str, document_id: str, section_id: str, quote: str) -> bool:
+        section = await self.read_section(loan_id, document_id, section_id)
+        return section is not None and find_quote(section, quote) == "current"
 
     async def _read(
         self, loan_id: str, document_id: str, section_id: str | None

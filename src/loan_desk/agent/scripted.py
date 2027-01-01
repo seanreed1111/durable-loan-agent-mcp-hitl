@@ -8,6 +8,9 @@ A line of the script can have a ``mistake``, which is what the model proposes fi
 rejects that line, it proposes the right one. It can't read the person's reason, so for any other
 rejected line it has nothing better to offer.
 
+A filing of the script can have a ``question``. The model asks it unless the message holds the
+answer already, and a line with ``only_if`` is proposed only after that answer. It can't read notes.
+
 It keeps no state. What comes next follows from the conversation in the request, so a conversation
 that is carried on by another worker goes on there too. A filing that comes again is gone through
 again.
@@ -23,6 +26,7 @@ from pydantic import BaseModel, ConfigDict
 
 from loan_desk.agent.job_state import DO_AGAIN, LEAVE_ALONE
 from loan_desk.agent.scripted_api import Block, Request, call, say
+from loan_desk.jobs.questions import Question
 from loan_desk.loanbook.models import ProposedFacility, ProposedLine
 from loan_desk.loanbook.values import TermValue
 from loan_desk.mcp_servers.filing_text import harmless
@@ -35,32 +39,44 @@ _TERM = re.compile(r"^- (\S+) \((\S+)\): (.*)$", re.MULTILINE)
 
 class ScriptedLine(ProposedLine):
     mistake: TermValue | None = None
+    only_if: str | None = None  # the answer, such as passage_2
 
 
 class ScriptedFiling(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     document_id: str
+    question: Question | None = None
     facilities: tuple[ProposedFacility, ...] = ()
     lines: tuple[ScriptedLine, ...] = ()
+
+    def answer_in(self, asked: str) -> str | None:
+        """What a person has answered to the question, if the model is told so."""
+        if self.question is None:
+            return None
+        about = f"{re.escape(self.document_id)}, {self.question.kind}"
+        found = re.findall(rf"^- {about}, answered .*\(answer (\w+)\)$", asked, re.MULTILINE)
+        return found[-1] if found else None
 
     def proposal(self, asked: str) -> tuple[tuple[ProposedLine, ...], tuple[ProposedFacility, ...]]:
         """The lines and facilities to propose. ``asked`` is what the model is told about the
         filing, or only the part of it that says what to do again."""
+        answer = self.answer_in(asked)
+        known = [line for line in self.lines if line.only_if in (None, answer)]
         found = _REDO.search(asked)
         if found is None:
-            return tuple(_said(line, line.mistake) for line in self.lines), self.facilities
+            return tuple(_said(line, line.mistake) for line in known), self.facilities
         again = {(key, where): words for key, where, words in _TERM.findall(found[1])}
         lines = tuple(
             _said(line)
-            for line in self.lines
+            for line in known
             if (words := again.get((line.term_key, line.facility_id)))
             and not ("Rejected:" in words and words.startswith(f"{harmless(str(line.new_value))},"))
         )
         # The loan has the facility by now if a line that uses it was approved.
         done = asked[found.end() :] if LEAVE_ALONE in asked else ""
-        known = {where for _, where, words in _TERM.findall(done) if words != "rejected for good"}
-        needed = {line.facility_id for line in lines} - known
+        there = {where for _, where, words in _TERM.findall(done) if words != "rejected for good"}
+        needed = {line.facility_id for line in lines} - there
         return lines, tuple(f for f in self.facilities if f.facility_id in needed)
 
 
@@ -71,7 +87,7 @@ class Script(BaseModel):
 
 
 def _said(line: ScriptedLine, mistake: TermValue | None = None) -> ProposedLine:
-    fields = line.model_dump(exclude={"mistake"})
+    fields = line.model_dump(exclude={"mistake", "only_if"})
     return ProposedLine.model_validate(fields | ({"new_value": mistake} if mistake else {}))
 
 
@@ -80,8 +96,12 @@ def read_script(path: Path) -> Script:
 
 
 class ScriptedModel:
-    def __init__(self, script: Script) -> None:
-        self._script = {filing.document_id: filing for filing in script.filings}
+    def __init__(self, *scripts: Script) -> None:
+        """Together they can have only one filing of each name."""
+        filings = [filing for script in scripts for filing in script.filings]
+        self._script = {filing.document_id: filing for filing in filings}
+        if len(self._script) < len(filings):
+            raise ValueError("Two of the scripts have a filing of the same name.")
 
     def __call__(self, request: Request) -> list[Block]:
         blocks = list(_blocks(request))
@@ -107,13 +127,20 @@ class ScriptedModel:
         if filing is None:
             return [say(f"The script has nothing for {names['document_id']}.")]
         lines, facilities = filing.proposal(prompt)
+        question = filing.question if filing.answer_in(prompt) is None else None
+        passages = question.passages if question else ()
+        read = [(p.document_id, p.section_id) for p in passages]
+        read += [(filing.document_id, line.source_section) for line in lines]
         loan = {"loan_id": names["loan_id"]}
         steps = [call("mcp__loanbook__list_term_definitions", **loan)] if is_first else []
         steps.append(call("mcp__filings__get_outline", **names))
         steps += [
-            call("mcp__filings__read_section", **names, section_id=section_id)
-            for section_id in dict.fromkeys(line.source_section for line in lines)
+            call("mcp__filings__read_section", **loan, document_id=name, section_id=section_id)
+            for name, section_id in dict.fromkeys(read)
         ]
+        if question:
+            asks = question.model_dump(mode="json")
+            return [*steps, call("mcp__job__ask_person", document_id=filing.document_id, **asks)]
         if dated:
             steps.append(
                 call("mcp__loanbook__get_terms", **loan, as_of=dated[1], includes_pending=True)

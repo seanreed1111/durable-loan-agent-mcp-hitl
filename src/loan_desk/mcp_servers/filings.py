@@ -126,6 +126,13 @@ def filings_server(store: FilingStore, verifier: TokenVerifier, issuer: str) -> 
             view=f"changes since {old_document_id}",
         )
 
+    @server.tool(annotations=_READ_ONLY)
+    async def has_quote(
+        loan_id: LoanId, document_id: DocumentId, section_id: SectionId, quote: str
+    ) -> bool:
+        """Whether a section says these words now. For the worker, never for the agent."""
+        return await store.has_quote(loan_id, document_id, section_id, quote)
+
     return server
 
 

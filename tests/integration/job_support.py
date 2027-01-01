@@ -13,6 +13,7 @@ import httpx2
 from pydantic import SecretStr
 from sqlalchemy.ext.asyncio import AsyncEngine
 
+from loan_desk.agent.scripted import Script
 from loan_desk.api.app import create_app, open_desk
 from loan_desk.api.desk import Approvals
 from loan_desk.api.session import CSRF_HEADER, SESSION_COOKIE, Session
@@ -24,11 +25,21 @@ from loan_desk.jobs.queue import ProcrastinateQueue, work
 from loan_desk.jobs.reconciler import Reconciler
 from loan_desk.jobs.spend import SpendLimits
 from loan_desk.jobs.worker import JobWorker
+from loan_desk.loan_file import LoanFile
 from loan_desk.loanbook.models import Actor, ChangeSet
 from loan_desk.loanbook.seed import seed_loan
-from loan_desk.ports import AgentRunner, JobBook, JobQueue, RoleMissing, Token
+from loan_desk.ports import (
+    AgentRunner,
+    JobBook,
+    JobFilings,
+    JobQueue,
+    RoleMissing,
+    Token,
+    TokenSource,
+)
+from tests.direct_agent import DirectAgent
 from tests.integration.conftest import Desk
-from tests.support import LOAN, tiny_loan
+from tests.support import LOAN, both_scripts, ferry_loan, tiny_loan
 from tests.support.fake_keycloak import PEOPLE
 from tests.support.tokens import sign_ins
 
@@ -48,12 +59,32 @@ class _Role:
         self._session = session
 
     async def token(self, server: ServerName, **_: object) -> Token:
-        if "approver" not in PEOPLE[self._session.name.casefold()][2]:
+        if "approver" not in _roles(self._session.name):
             raise RoleMissing(f"{self._session.name} can't approve.")
         return Token(SecretStr("FAKEFAKEFAKE"), self._session.person, self._session.expires_at)
 
     def drop(self, server: ServerName, token: Token) -> None:
         pass
+
+
+def _sign_in_of(person: Actor) -> TokenSource:
+    """What the real one says too: the agent can't propose for somebody who isn't an analyst."""
+    return sign_ins(person) if "analyst" in _roles(person.name) else _NoAnalyst(person)
+
+
+class _NoAnalyst:
+    def __init__(self, person: Actor) -> None:
+        self._person = person
+
+    async def token(self, server: ServerName, **_: object) -> Token:
+        raise RoleMissing(f"{self._person.name} can't have loanbook:propose: role analyst.")
+
+    def drop(self, server: ServerName, token: Token) -> None:
+        pass
+
+
+def _roles(name: str) -> set[str]:
+    return PEOPLE[name.casefold()][2]
 
 
 class JobDesk:
@@ -66,6 +97,7 @@ class JobDesk:
         self.max_attempts = 5
         self.agent: AgentRunner = desk.agent
         self.book: JobBook = desk.loan_book
+        self.filings: JobFilings = desk.filings
         self.api_engine = api_engine
         self.worker_engine = worker_engine
         self._cookies: dict[str, str] = {}
@@ -77,13 +109,13 @@ class JobDesk:
     async def request(
         self, method: str, path: str, *, person: str = "Alice", **options: Any
     ) -> httpx2.Response:
-        """In a browser session of this person, who counts as an analyst."""
+        """In a browser session of this person."""
         desk = replace(
             open_desk(self.desk.settings, self.api_engine),
             queue=self.queue,
             limits=self.limits,
             filings=lambda _: self.desk.filings,
-            agent_sign_ins=sign_ins,
+            agent_sign_ins=_sign_in_of,
             is_still_known=_always,  # these sessions don't come from Keycloak
             approvals=self._approvals,
         )
@@ -128,11 +160,11 @@ class JobDesk:
             json={"payload_sha256": change_set.payload_sha256, "lines": lines},
         )
 
-    async def latest(self, document_id: str) -> ChangeSet:
+    async def latest(self, document_id: str, loan_id: str = LOAN) -> ChangeSet:
         """The newest proposal for a filing that wasn't withdrawn."""
         *_, newest = [
             s
-            for s in await self.desk.loan_book.get_change_sets(LOAN)
+            for s in await self.desk.loan_book.get_change_sets(loan_id)
             if s.document_id == document_id and s.status != "withdrawn"
         ]
         return newest
@@ -145,9 +177,9 @@ class JobDesk:
             headers={"Idempotency-Key": key or uuid4().hex},
         )
 
-    async def started(self) -> str:
+    async def started(self, loan_id: str = LOAN) -> str:
         """The address of a new job."""
-        response = await self.start()
+        response = await self.start(loan_id=loan_id)
         assert response.status_code == 202, response.text
         return response.headers["Location"]
 
@@ -168,7 +200,7 @@ class JobDesk:
             self.queue,
             self.agent,
             lambda _: self.book,
-            lambda _: self.desk.filings,
+            lambda _: self.filings,
             self.limits,
             max_attempts=self.max_attempts,
         )
@@ -225,6 +257,34 @@ class JobDesk:
         other = tiny.model_copy(update={"loan": loan})
         await seed_loan(self.desk.owner, other)
         await load_filings(self.desk.owner, loan_id, read_filings(other))
+
+    async def add_ferry_loan(self, loan_file: LoanFile | None = None) -> None:
+        """The loan with a question in it, and an agent that can do both loans. Safe to repeat."""
+        loan_file = loan_file or ferry_loan()
+        await seed_loan(self.desk.owner, loan_file)
+        await load_filings(self.desk.owner, loan_file.loan.loan_id, read_filings(loan_file))
+        self.agent = DirectAgent(
+            Script(filings=tuple(f for script in both_scripts() for f in script.filings)),
+            self.desk.loan_book,
+        )
+
+    async def questions(self, state: str | None = "open", person: str = "Alice") -> list[Any]:
+        """Newest first."""
+        found = await self.request(
+            "GET", "/forms", person=person, params={"state": state} if state else {}
+        )
+        assert found.status_code == 200, found.text
+        return found.json()
+
+    async def answer(
+        self, form_id: str, choice: str, note: str | None = None, *, person: str = "Alice"
+    ) -> httpx2.Response:
+        return await self.request(
+            "POST",
+            f"/forms/{form_id}/answer",
+            person=person,
+            json={"choice": choice, "note": note},
+        )
 
     async def proposals(self) -> list[str]:
         """The status of every change set, in filing order."""

@@ -75,6 +75,15 @@ class Desk:
             # That one has ended at Keycloak, so it is gone here too by now. They may have another.
         raise SignInNeeded(f"{stored.name} has to sign in again.")
 
+    async def check_is_analyst(self, session: Session) -> None:
+        """By what Keycloak says about their role. It is asked again every half hour. Raises
+        RoleMissing or SignInNeeded."""
+        if session.is_analyst is False:
+            raise RoleMissing(
+                f"Answering takes the role analyst, which {session.name} doesn't have."
+            )
+        await self.agent_sign_ins(session.person).token("loanbook")
+
     async def check_agent_can_work(self, session: Session) -> None:
         """For this person, and for long enough to go through a filing. Raises RoleMissing or
         SignInNeeded. A job would otherwise start only to wait for a sign-in."""

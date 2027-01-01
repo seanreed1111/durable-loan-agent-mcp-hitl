@@ -17,7 +17,13 @@ from loan_desk.auth.scopes import ClientId
 
 ModelSource = Literal["scripted", "local", "claude"]
 FaultPoint = Literal[
-    "before_proposal", "after_proposal", "before_checkpoint", "between_filings", "after_decision"
+    "before_proposal",
+    "after_proposal",
+    "before_checkpoint",
+    "between_filings",
+    "after_question",
+    "after_decision",
+    "after_answer",
 ]
 Usd = Annotated[Decimal, Field(gt=0, max_digits=8, decimal_places=2)]
 TokensKey = Annotated[SecretStr, Field(min_length=32)]
@@ -143,7 +149,7 @@ class Settings(BaseSettings):
     fault_point: FaultPoint | None = Field(
         default=None,
         description="Where a job's first run is held, for a test to kill it there. The job API has "
-        "one such point: after_decision.",
+        "two such points: after_decision and after_answer.",
     )
     fault_document_id: str | None = Field(
         default=None, description="At which filing. By default the first one that gets there."

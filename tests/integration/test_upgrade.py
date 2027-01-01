@@ -19,7 +19,7 @@ from loan_desk.loanbook.seed import seed_loan
 from loan_desk.settings import Settings
 from tests.integration.conftest import Desk, _connect, decision_on
 from tests.integration.job_support import open_job_desk
-from tests.support import LOAN, tiny_loan
+from tests.support import FERRY, LOAN, tiny_loan
 
 pytestmark = pytest.mark.integration
 
@@ -190,6 +190,32 @@ def _copy_loan_book(now: Settings, old: Settings) -> None:
         target.execute(
             "UPDATE loanbook.proposed_changes SET status = 'pending' WHERE status = 'stale'"
         )
+
+
+async def test_a_job_from_phase_8_can_ask_after_the_upgrade(template: Settings) -> None:
+    """One that waits for an approver stays as it is. One that is resumed can ask from then on."""
+    job = uuid4()
+    with _old_database(template, "0007") as settings:
+        with _connect(settings, settings.db_name) as owner:
+            owner.execute(JOB_OF_ALICE, {"job": job, **WAITS, "loan": FERRY})
+            owner.execute(
+                "INSERT INTO desk.job_events (job_id, event_no, kind, details) "
+                "VALUES (%s, 1, 'waiting_for_person', '{}')",
+                (job,),
+            )
+        await migrate(settings)
+        async with (
+            open_engine(settings, "desk_owner") as owner,
+            open_engine(settings, "loanbook_app") as app,
+            open_job_desk(Desk(settings, app, owner)) as jobs,
+        ):
+            await jobs.add_ferry_loan()
+            now = await jobs.get(f"/jobs/{job}")
+            assert (now["waiting_for"], now["open_questions"]) == (["approval"], [])
+            assert (await jobs.post(f"/jobs/{job}/resume")).status_code == 202
+            await jobs.work()
+            (question,) = await jobs.questions()
+            assert question["job_id"] == str(job)
 
 
 @pytest.mark.parametrize("had_decided", ["nothing", "no to a whole filing", "everything"])

@@ -1,7 +1,8 @@
 """How the agent is started: what it may use, what it is told, and what it can't reach.
 
-It gets the tools of the two MCP servers, two more of the job itself, and nothing else: no shell,
-no files, no web.
+It gets the tools of the two MCP servers, three more of the job itself, and nothing else: no shell,
+no files, no web. Once it has asked a person about a filing, it can't propose anything for it until
+there is an answer, not even while it works on another filing.
 """
 
 from collections.abc import Mapping
@@ -9,8 +10,15 @@ from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
 
+import structlog
 from claude_agent_sdk import ClaudeAgentOptions, HookMatcher, SessionStore
-from claude_agent_sdk.types import HookEvent, McpHttpServerConfig
+from claude_agent_sdk.types import (
+    HookContext,
+    HookEvent,
+    HookInput,
+    HookJSONOutput,
+    McpHttpServerConfig,
+)
 
 from loan_desk.agent.launcher import write_launcher
 from loan_desk.agent.prompts import SYSTEM_PROMPT
@@ -37,14 +45,20 @@ ALLOWED_TOOLS = (
     "mcp__loanbook__withdraw_change_set",
     "mcp__job__get_job_state",
     "mcp__job__finish_filing",
+    "mcp__job__ask_person",
 )
 # The servers offer these too, and leaving them off the list above isn't enough: the model would
 # still see them. A test compares both lists with what the servers offer.
 HIDDEN_TOOLS = (
+    "mcp__filings__has_quote",
     "mcp__loanbook__decide_change_set",
     "mcp__loanbook__renew_change_set",
     "mcp__loanbook__start_run",
 )
+# What the agent can change in the loan book.
+_PROPOSING = "mcp__loanbook__(propose_changes|submit_change_set|withdraw_change_set)"
+
+logger = structlog.get_logger()
 
 
 @dataclass(frozen=True)
@@ -128,7 +142,7 @@ def agent_options(
         resume=session_id if session.is_resumed else None,
         session_store=transcripts,
         session_store_flush="eager",  # each line at once, or a kill would lose the whole filing
-        hooks=dict(hooks) if hooks else None,
+        hooks=_with_gate(checkpoint, hooks or {}),
         max_turns=MAX_TURNS,
         max_budget_usd=None if max_usd is None else float(max_usd),
         include_partial_messages=True,  # the only place with the real token counts
@@ -136,6 +150,33 @@ def agent_options(
         env=env,
         cli_path=write_launcher(config_folder, env),
     )
+
+
+def _with_gate(
+    checkpoint: Checkpoint, hooks: Mapping[HookEvent, list[HookMatcher]]
+) -> dict[HookEvent, list[HookMatcher]]:
+    """The agent is told to stop once it has asked a person. This makes sure that it can't guess the
+    answer after all, or say that the filing changes nothing."""
+
+    async def refuse(call: HookInput, _: str | None, __: HookContext) -> HookJSONOutput:
+        assert call["hook_event_name"] == "PreToolUse"
+        try:
+            why = await checkpoint.why_not_propose(str(call["tool_input"].get("document_id")))
+        except Exception:  # Claude Code would let the call through
+            logger.exception("gate_failed")
+            why = "It can't be checked now whether a person is asked about this. Try again."
+        if why is None:
+            return {}
+        return {
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "deny",
+                "permissionDecisionReason": why,
+            }
+        }
+
+    gate = HookMatcher(matcher=_PROPOSING, hooks=[refuse])
+    return {**hooks, "PreToolUse": [*hooks.get("PreToolUse", []), gate]}
 
 
 def _headers_from_env(

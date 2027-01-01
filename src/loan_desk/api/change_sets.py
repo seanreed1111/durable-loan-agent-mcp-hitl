@@ -28,6 +28,7 @@ from loan_desk.jobs.decisions import (
     on_their_way,
     store,
 )
+from loan_desk.jobs.forms import waiting_for_answers
 from loan_desk.loanbook import rules
 from loan_desk.loanbook.models import (
     ChangeSet,
@@ -229,8 +230,12 @@ async def _why_not(
     if change_set.proposed_by == session.subject and not desk.allows_self_approval:
         return f"{session.name} started the job that proposed this, so someone else has to decide."
     if change_set.held_up_by:
-        return (
-            f"Filings are decided oldest first, and {change_set.held_up_by[0]} isn't settled yet."
+        first = change_set.held_up_by[0]
+        asked = await waiting_for_answers(desk.engine, loan_id=change_set.loan_id)
+        return f"Filings are decided oldest first, and {first} isn't settled yet." + (
+            " It waits until an analyst has answered the agent's question about it."
+            if any(form.document_id == first for form in asked)
+            else ""
         )
     if any(stored.subject == session.subject for stored in waiting):
         return "You have decided. The loan book still has to record it."

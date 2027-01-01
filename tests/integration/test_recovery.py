@@ -563,7 +563,7 @@ async def test_an_agent_that_takes_too_long_is_stopped_and_asked_again(desk: Des
 
     agent, record = Slow(), MemoryJobRecord()
     loop = FilingLoop(agent, desk.loan_book, desk.filings, record, stop_after=0.5)
-    assert len(await loop.run(JobRun(ALICE, uuid4(), LOAN))) == 3
+    assert len((await loop.run(JobRun(ALICE, uuid4(), LOAN))).submitted) == 3
     assert (agent.tries, [step.attempts for step in await record.steps()]) == (4, [2, 1, 1])
 
 

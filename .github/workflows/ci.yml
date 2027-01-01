@@ -124,7 +124,7 @@ jobs:
         run: docker compose logs --no-color
 
   # The job service on the whole Compose stack: kill the worker of a job at four points and see the
-  # other one finish it, then start a job, poll it, cancel it and approve one.
+  # other one finish it, then start a job, poll it, cancel it and approve one, and answer a question.
   compose:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -140,6 +140,7 @@ jobs:
       - run: cp .env.example .env
       - run: docker compose run --build --rm migrate
       - run: uv run desk loan seed loans/tiny-loan.toml
+      - run: uv run desk loan seed loans/ferry-loan.toml
       - run: docker compose up --build --detach --wait
       - run: uv run pytest -m compose -q
       - name: Logs on failure
