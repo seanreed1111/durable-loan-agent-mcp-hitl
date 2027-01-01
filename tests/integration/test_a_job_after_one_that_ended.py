@@ -301,30 +301,67 @@ async def test_what_came_too_late_in_a_job_before_is_in_the_next_ones_report(
     assert [(x["document_id"], x["value"]) for x in done["not_written"]] == [(FIRST, "2028-01-16")]
 
 
+class _Drafts(OneByOne):
+    """Has saved its lines for amendment 1 when Bob decides, and then submits them."""
+
+    def __init__(self, jobs: JobDesk) -> None:
+        super().__init__(jobs, conditional=MATURITY_WAITS)
+        self._jobs = jobs
+
+    async def work_on(self, task: FilingTask, checkpoint, log: object, **options: object) -> str:
+        run, name = task.run, task.filing.document_id
+        if name != FIRST:
+            return await super().work_on(task, checkpoint, log, **options)
+        names = (run.actor, run.job_id, run.loan_id, name)
+        lines, _ = SCRIPT[name].proposal(task.redo or "")
+        await self._book.propose_changes(*names, lines, epoch=run.epoch)
+        await decide(self._jobs, AGREEMENT, met=TOO_LATE)
+        submitted = await self._book.submit_change_set(*names, epoch=run.epoch)
+        assert "maturity_date" not in {line.term_key for line in submitted.lines}
+        return await checkpoint.finish_filing(name)
+
+
 async def test_a_draft_that_came_too_late_can_still_be_sent_without_that_line(
     jobs: JobDesk,
 ) -> None:
     """The agent had saved the line already when Bob decided."""
-
-    class Drafts(OneByOne):
-        async def work_on(
-            self, task: FilingTask, checkpoint, log: object, **options: object
-        ) -> str:
-            run, name = task.run, task.filing.document_id
-            if name != FIRST:
-                return await super().work_on(task, checkpoint, log, **options)
-            names = (run.actor, run.job_id, run.loan_id, name)
-            lines, _ = SCRIPT[name].proposal(task.redo or "")
-            await jobs.desk.loan_book.propose_changes(*names, lines, epoch=run.epoch)
-            await decide(jobs, AGREEMENT, met=TOO_LATE)
-            submitted = await jobs.desk.loan_book.submit_change_set(*names, epoch=run.epoch)
-            assert "maturity_date" not in {line.term_key for line in submitted.lines}
-            return await checkpoint.finish_filing(name)
-
-    jobs.agent = Drafts(jobs, conditional=MATURITY_WAITS)
+    jobs.agent = _Drafts(jobs)
     done = await approve_the_rest(jobs, await run(jobs))
     assert done["state"] == "succeeded"
     assert [(x["document_id"], x["value"]) for x in done["not_written"]] == [(FIRST, "2028-01-16")]
+
+
+async def test_that_line_is_reported_even_if_the_job_is_cancelled_after_that(
+    jobs: JobDesk,
+) -> None:
+    """And Bob had rejected the other line, so the next job only has to do that one again."""
+    jobs.agent = _Drafts(jobs)
+    job = await run(jobs)
+    assert [x.term_key for x in (await jobs.latest(FIRST)).lines] == ["applicable_margin"]
+    await decide(jobs, FIRST, 0)
+    await jobs.post(f"{job}/cancel")
+    await jobs.work()
+    jobs.agent = OneByOne(jobs, conditional=MATURITY_WAITS, also={(FIRST, "applicable_margin")})
+    done = await approve_the_rest(jobs, await run(jobs))
+    assert done["state"] == "succeeded"
+    assert [(x["document_id"], x["value"]) for x in done["not_written"]] == [(FIRST, "2028-01-16")]
+
+
+async def test_the_next_job_reports_for_one_that_was_cancelled_and_only_once(
+    jobs: JobDesk,
+) -> None:
+    """The cancelled one had settled the filing, so the next one doesn't go through it again."""
+    jobs.agent = OneByOne(jobs, conditional=MATURITY_WAITS)
+    job = await run(jobs)
+    await decide(jobs, AGREEMENT, met=TOO_LATE)
+    await jobs.work()
+    await decide(jobs, FIRST)
+    await jobs.post(f"{job}/cancel")
+    await jobs.work()
+    done = await approve_the_rest(jobs, await run(jobs))
+    assert [(x["document_id"], x["value"]) for x in done["not_written"]] == [(FIRST, "2028-01-16")]
+    later = await jobs.get(await run(jobs))
+    assert (later["state"], later["not_written"]) == ("succeeded", [])
 
 
 # --- In the terminal --------------------------------------------------------------------

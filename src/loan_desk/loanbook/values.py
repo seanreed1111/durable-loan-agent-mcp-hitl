@@ -22,8 +22,6 @@ def _refuse_floats(value: object) -> object:
 
 Number = Annotated[Decimal, BeforeValidator(_refuse_floats), Field(ge=0)]
 Text = Annotated[str, Field(min_length=1, max_length=1000)]
-# Such as "Term SOFR". Without the characters with which one step could be made to look like two.
-RateType = Annotated[str, Field(pattern=r"^[^;%+\n]{1,100}$")]
 
 
 class _Frozen(BaseModel):
@@ -74,7 +72,7 @@ class RateStep(_Frozen):
 
     starts: dt.date
     ends: dt.date | None = None  # the last day, or open-ended
-    rate_type: RateType
+    rate_type: Text  # such as "Term SOFR"
     percent: Number
     pik_percent: Number = Decimal(0)
 

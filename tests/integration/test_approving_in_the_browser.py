@@ -289,6 +289,8 @@ async def test_what_the_agent_has_nothing_better_for(site: Site, proposed: Chang
     await bob.open(address_of(site, await newest(site, AGREEMENT)))
     assert "The agent has nothing better to propose for what was rejected" in bob.shows()
     assert "0 changes" not in bob.shows()
+    path = f"/proposals/{(await newest(site, AGREEMENT)).change_set_id}/decide"
+    assert await post(bob, site, path) == 409  # there is nothing to decide, so no form either
     await bob.open(f"{site.settings.desk_url}/proposals")
     _, _, settled = bob.shows().partition("Settled")
     assert "2 written, 1 rejected, decided by Bob" in settled  # the first try is still listed
@@ -309,6 +311,9 @@ async def test_the_list_doesnt_say_that_an_ended_job_is_at_work(
     await site.work(servers, tmp_path)
     await bob.open(f"{site.settings.desk_url}/proposals")
     assert "The next job for this loan does it again" in bob.shows()
+    assert "asked for something better" not in bob.shows()
+    await bob.open(address_of(site, first))
+    assert "the next one for this loan does the rest again" in bob.shows()
     assert "asked for something better" not in bob.shows()
 
 

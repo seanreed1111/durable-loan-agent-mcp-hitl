@@ -192,7 +192,19 @@ class Walk:
             ) as refused:  # the approver's date for an earlier one came too late for it
                 assert refused.code == "out_of_order", self.did
                 self.did.append(f"{name}: {line.term_key} comes too late")
-        await self.book.submit_change_set(*names, has_no_changes=not sent)
+        luck = self.choose.random()
+        if luck < 0.1:
+            self.did.append(f"the agent is cut off before it submits {sent} for {name}")
+            return
+        if luck < 0.3:  # somebody decides while the draft is there
+            self.sets = list(await self.book.get_change_sets(self.loan_id))
+            if ready := [s for s in self.sets if self.can_be_decided(s)]:
+                await self.decide(ready[0])
+        try:
+            await self.book.submit_change_set(*names, has_no_changes=not sent)
+        except Refused as refused:  # a run that was cut off has saved some already
+            assert refused.code == "has_lines", self.did
+            await self.book.submit_change_set(*names)
         self.did.append(f"the agent proposes {sent} for {name}")
 
     async def decide(self, change_set: ChangeSet) -> None:
@@ -260,10 +272,10 @@ class Walk:
         written = {
             (s.document_id, x.term_key) for s in self.sets for x in s.lines if x.status == "applied"
         }
+        # By the last job, for those before it as well: they all ended too early.
+        jobs = [(job_id, ALICE.subject) for job_id in self.jobs]
         reported = {
-            (each.document_id, LABELS[each.term])
-            for job_id in self.jobs
-            for each in rules.not_written(self.sets, job_id, ALICE.subject)
+            (each.document_id, LABELS[each.term]) for each in rules.not_written(self.sets, jobs)
         }
         assert not written & reported, self.did
         for name, terms in self.truth.items():

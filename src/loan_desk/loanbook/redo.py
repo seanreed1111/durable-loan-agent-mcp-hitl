@@ -17,6 +17,7 @@ from loan_desk.loanbook.models import (
     CONDITIONS_NOT_MET,
     MOST_REWORKS,
     Actor,
+    ChangeLine,
     ChangeSet,
     LineDecision,
     LineStatus,
@@ -36,7 +37,7 @@ class TooLate:
     job_id: UUID
     loan_id: str
     document_id: str
-    line: ProposedLine
+    line: ProposedLine | ChangeLine
     reason: str
 
 

@@ -32,6 +32,7 @@ from loan_desk.jobs.states import (
     WaitingFor,
     change_state,
     find_job,
+    jobs_without_report,
     lock_job,
 )
 from loan_desk.jobs.steps import PostgresJobRecord, leave_step
@@ -260,7 +261,9 @@ class JobWorker:
         if any(rules.is_undecided(change_set) for change_set in submitted):
             return _Outcome(submitted)
         everything = await book.get_change_sets(job.loan_id)
-        return _Outcome(submitted, rules.not_written(everything, job.job_id, job.started_by))
+        async with self._engine.connect() as conn:
+            reports_for = [(job.job_id, job.started_by), *await jobs_without_report(conn, job)]
+        return _Outcome(submitted, rules.not_written(everything, reports_for))
 
     async def _until_lost(self, job: Job) -> "_Outcome":
         """Only ever ends by raising LeaseLost, or SignInNeeded if the job's person signs out."""

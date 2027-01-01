@@ -4,9 +4,9 @@ import datetime as dt
 from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator
 
-from loan_desk.loanbook.values import TermValue, ValueKind
+from loan_desk.loanbook.values import RateStepsValue, TermValue, ValueKind
 
 WHOLE_LOAN = "all"  # the facility id for terms that aren't per facility
 
@@ -26,6 +26,7 @@ LineStatus = Literal["pending", "applied", "rejected", "stale", "expired", "with
 RedoStatus = Literal["none", "open", "closed"]
 # The one reason that settles a rejected line at once. It is for conditions that won't be met.
 CONDITIONS_NOT_MET = "conditions_not_met"
+LONGEST_RATE_TYPE = 100
 MOST_REWORKS = 2  # after that, a rejected line isn't proposed again
 RefusalCode = Literal[
     "already_decided",
@@ -97,6 +98,16 @@ class ProposedLine(_Frozen):
     source_section: Text = Field(description="The section_id that the quote is from.")
     source_quote: Quote = Field(description="The words that make the change, copied exactly.")
     agent_reason: Text = Field(description="One sentence for the person who decides.")
+
+    @field_validator("new_value")
+    @classmethod
+    def _a_rate_has_a_plain_name(cls, value: TermValue) -> TermValue:
+        """One step could otherwise be made to look like two. Only for what is new: what is stored
+        already has to stay readable."""
+        for step in value.steps if isinstance(value, RateStepsValue) else ():
+            if len(step.rate_type) > LONGEST_RATE_TYPE or not {*";%+\n"}.isdisjoint(step.rate_type):
+                raise ValueError("A rate_type is only a name, such as Term SOFR.")
+        return value
 
 
 class ProposedFacility(_Frozen):

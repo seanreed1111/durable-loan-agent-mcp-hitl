@@ -80,13 +80,16 @@ def is_rejected_for_good(change_set: ChangeSet, line: ChangeLine) -> bool:
 
 
 def not_written(
-    everything: Sequence[ChangeSet], job_id: UUID, proposed_by: str
+    everything: Sequence[ChangeSet], jobs: Collection[tuple[UUID, str]]
 ) -> Sequence[NotWritten]:
-    """What a job has to report once it is done: the changes in its filings that didn't become a
-    loan term and won't, oldest filing first. For each term of a filing it is the last try, and
-    only if none was written by any job. What a person said no to in a job before this one counts
-    as well, and so does what the loan book couldn't take any more."""
-    mine = [s for s in everything if (s.job_id, s.proposed_by) == (job_id, proposed_by)]
+    """What a job has to report once it is done: the changes that didn't become a loan term and
+    won't, oldest filing first. ``jobs`` are the job itself, with whoever started it, and those that
+    ended without a report since the last one. It covers the filings that they settled.
+
+    For each term of a filing it is the last try, and only if none was written by any job. What a
+    person said no to in a job before this one counts as well, and so does what the loan book
+    couldn't take any more."""
+    mine = [s for s in everything if (s.job_id, s.proposed_by) in jobs]
     filings = {s.document_id for s in latest(mine) if settles(s)}
     last: dict[tuple[int, str, str], NotWritten] = {}
     written: set[tuple[int, str, str]] = set()

@@ -548,3 +548,25 @@ async def test_a_new_facility_cant_have_the_name_of_another(desk: Desk) -> None:
         [line],
         [known.model_copy(update={"facility_id": "incremental-2"})],
     )
+
+
+async def test_a_facility_that_was_rejected_doesnt_keep_its_name(desk: Desk) -> None:
+    """Bob rejects it because of its id, and the agent sends it again with the right one."""
+    *_, second = await desk.run_agent()
+    await desk.settle("credit-agreement")
+    await desk.settle("amendment-1")
+    (new,) = second.facilities
+    no = [
+        LineDecision(change_id=x.change_id, is_approved=False, reject_reason="Wrong id.")
+        for x in second.lines
+    ]
+    await desk.decide(second, *no)
+    line = next(x for x in second.lines if x.facility_id == new.facility_id)
+    better = ProposedLine.model_validate(
+        line.model_dump(include=set(ProposedLine.model_fields)) | {"facility_id": "right-id"}
+    )
+    names = (ALICE, desk.job_id, LOAN, "amendment-2")
+    renamed = new.model_copy(update={"facility_id": "right-id"})
+    await desk.loan_book.propose_changes(*names, [better], [renamed])
+    submitted = await desk.loan_book.submit_change_set(*names)
+    assert [x.facility_id for x in submitted.lines] == ["right-id"]

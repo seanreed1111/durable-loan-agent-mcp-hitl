@@ -106,6 +106,8 @@ async def store(
         )
         earlier = rows.mappings().one_or_none()
         if earlier is not None and earlier["is_the_same"]:
+            if earlier["outcome"] is None:  # the background deliverer wouldn't send it either
+                check_job_goes_on(job)
             return _stored(earlier)
         if earlier is not None and earlier["outcome"] is None:
             raise Refused(
@@ -418,6 +420,9 @@ class Deliverer:
                 except NOT_YET as error:
                     await note_problem(self._engine, stored, error)
                     continue
+                except RoleMissing as missing:
+                    await _settle(self._engine, self._queue, stored, missing)
+                    raise
                 await deliver(self._engine, self._queue, stored, book)
             except (Refused, RoleMissing) as refused:
                 logger.info("decision_refused", problem=str(refused))

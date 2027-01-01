@@ -232,6 +232,8 @@ async def decide(request: Request, session: SignedIn, change_set_id: UUID) -> Re
     try:
         proposal = await look_at(desk, session, change_set_id)
         change_set = proposal.change_set
+        if change_set.payload_sha256 is None:  # it was never up for a decision
+            raise Refused("not_pending", proposal.why_not or "")
         if form.get(SHA256) != change_set.payload_sha256:
             raise Refused(
                 "payload_changed",
@@ -242,7 +244,7 @@ async def decide(request: Request, session: SignedIn, change_set_id: UUID) -> Re
             raise Refused("not_pending", proposal.why_not or "")
         if problems:
             return await _show(request, session, change_set_id, form=form, problems=problems)
-        sent = NewDecision(payload_sha256=change_set.payload_sha256 or "", lines=lines)
+        sent = NewDecision(payload_sha256=change_set.payload_sha256, lines=lines)
         await decide_for(desk, session, change_set_id, sent)
     except NotRecordedYet:
         pass  # the page says so
@@ -369,7 +371,9 @@ async def _show(
         above,
         printable(change_set.document_id),
         printable(change_set.loan_id),
-        _about(proposal, token, form),
+        _about(
+            proposal, token, form, has_ended=bool(await of_ended_jobs(desk.engine, [change_set]))
+        ),
         _form(proposal, token, form, problems or {})
         if proposal.can_decide
         else Markup("").join(
@@ -384,7 +388,7 @@ def _earlier(proposal: Proposal, line: ChangeLine) -> EarlierTry | None:
     return next((t for t in proposal.earlier_tries if t.change_id == line.change_id), None)
 
 
-def _about(proposal: Proposal, token: str, form: FormData | None) -> Markup:
+def _about(proposal: Proposal, token: str, form: FormData | None, *, has_ended: bool) -> Markup:
     change_set = proposal.change_set
     told = Markup("<p>{}{}{}</p>\n").format(
         f"The agent proposes {_count(len(change_set.lines), 'change')} after reading this filing. "
@@ -409,12 +413,15 @@ def _about(proposal: Proposal, token: str, form: FormData | None) -> Markup:
         )
     if change_set.status == "decided":
         assert change_set.decided_at is not None
+        what_next = ""
+        if rules.needs_redo(change_set):
+            what_next = (
+                " The job has ended, so the next one for this loan does the rest again."
+                if has_ended
+                else " The agent is asked for something better for what was rejected."
+            )
         told += Markup("<p>{}, {}.{}</p>\n").format(
-            _outcome(change_set),
-            show_time(change_set.decided_at),
-            " The agent is asked for something better for what was rejected."
-            if rules.needs_redo(change_set)
-            else "",
+            _outcome(change_set), show_time(change_set.decided_at), what_next
         )
     elif proposal.why_not:
         told += Markup("<p>{}</p>\n").format(printable(proposal.why_not))

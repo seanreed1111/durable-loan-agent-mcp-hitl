@@ -471,6 +471,11 @@ class PostgresLoanBook:
                 if refused.code not in ("already_written", "nothing_to_remove", "out_of_order"):
                     raise
                 too_late.append(line.change_id)
+                if refused.code != "already_written":
+                    missed = redo.TooLate(
+                        actor, job_id, loan_id, filing.document_id, line, str(refused)
+                    )
+                    await redo.note_left_out(conn, missed)
         if too_late:
             await redo.set_stale(conn, too_late)
             change_set_id = await _replace(conn, actor, job_id, loan_id, filing, draft)
@@ -1146,7 +1151,8 @@ async def _save_facility(
 async def _check_name_is_free(
     conn: AsyncConnection, loan_id: str, change_set_id: UUID, facility: ProposedFacility
 ) -> None:
-    """A person tells facilities apart by their names, so two can't look the same."""
+    """A person tells facilities apart by their names, so two can't look the same. One that was
+    only proposed doesn't count any more once it was rejected, unless a line still rests on it."""
     known = await conn.execute(
         text(
             """
@@ -1154,9 +1160,15 @@ async def _check_name_is_free(
             UNION ALL
             SELECT p.facility_id, p.name FROM loanbook.change_sets this
             JOIN loanbook.change_sets s ON s.loan_id = this.loan_id AND s.job_id = this.job_id
-              AND s.proposed_by = this.proposed_by AND s.status IN ('draft', 'pending', 'decided')
+              AND s.proposed_by = this.proposed_by
             JOIN loanbook.proposed_facilities p ON p.change_set_id = s.change_set_id
-            WHERE this.change_set_id = :change_set_id
+            WHERE this.change_set_id = :change_set_id AND (
+              s.status IN ('draft', 'pending') OR EXISTS (
+                SELECT FROM loanbook.proposed_changes c JOIN loanbook.change_sets w
+                  USING (change_set_id)
+                WHERE c.facility_change_set_id = p.change_set_id
+                  AND c.facility_id = p.facility_id AND c.status = 'pending'
+                  AND w.status IN ('draft', 'pending')))
             """
         ),
         {"loan_id": loan_id, "change_set_id": change_set_id},

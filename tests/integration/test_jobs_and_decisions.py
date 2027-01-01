@@ -519,6 +519,31 @@ async def test_a_stored_decision_isnt_written_once_the_job_is_cancelled(jobs: Jo
     assert shown["not_recorded"] == "The job that proposed this was cancelled."
 
 
+@pytest.mark.parametrize("ends", ["cancelled", "failed"])
+async def test_sending_it_again_doesnt_get_round_that(jobs: JobDesk, ends: str) -> None:
+    job = await proposed(jobs)
+    agreement = await jobs.latest(AGREEMENT)
+    await store_while_away(jobs)
+    await (jobs.post(f"{job}/cancel") if ends == "cancelled" else fail(jobs, job))
+    answer = await jobs.decide(agreement)
+    assert (answer.status_code, answer.json()["code"]) == (409, "job_ended")
+    assert await count_written(jobs) == 0
+
+
+async def test_a_lost_role_ends_a_decision_for_a_cancelled_job_too(jobs: JobDesk) -> None:
+    job = await proposed(jobs)
+    await store_while_away(jobs)
+    await jobs.post(f"{job}/cancel")
+
+    class NoRole:
+        async def get_change_sets(self, *_: object) -> None:
+            raise RoleMissing("Bob isn't an approver any more.")
+
+    await deliver_all(jobs, NoRole())
+    assert await on_their_way(jobs.api_engine) == []
+    assert await count_written(jobs) == 0
+
+
 async def test_a_stored_decision_waits_until_a_failed_job_is_resumed(jobs: JobDesk) -> None:
     job = await proposed(jobs)
     await store_while_away(jobs)
