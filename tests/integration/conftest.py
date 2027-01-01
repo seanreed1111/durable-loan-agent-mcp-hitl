@@ -68,6 +68,8 @@ def template() -> Generator[Settings]:
                 "keycloak_port": fake_keycloak().port,
                 "agent_client_secret": SECRETS["desk-agent"],
                 "web_client_secret": SECRETS["desk-web"],
+                "agent_tokens_key": "agent-tokens-key-FAKEFAKEFAKE-for-tests",
+                "web_tokens_key": "web-tokens-key-FAKEFAKEFAKE-for-tests",
             }
         )
         asyncio.run(migrate(settings))

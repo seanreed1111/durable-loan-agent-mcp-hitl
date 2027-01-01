@@ -19,9 +19,10 @@ from loan_desk.agent.options import ModelConnection, ServerUrls
 from loan_desk.agent.runner import AgentStopped, SdkAgentRunner
 from loan_desk.agent.scripted import ScriptedModel, read_script
 from loan_desk.agent.scripted_api import ScriptedApi
-from loan_desk.api.app import NoDevUser, serve_api
-from loan_desk.auth.file_token_source import saved_sign_ins
-from loan_desk.auth.verifier import KeycloakUnreachable
+from loan_desk.api.app import serve_api
+from loan_desk.api.session import Sessions
+from loan_desk.auth.oauth_apps import sign_ins_of
+from loan_desk.auth.verifier import KeycloakRefuses, KeycloakUnreachable
 from loan_desk.clock import EASTERN, SystemClock
 from loan_desk.db import MissingPassword, database_url, migrate, open_engine
 from loan_desk.filings.inspection import find_files, inspect_files
@@ -31,8 +32,8 @@ from loan_desk.jobs.faults import Faults
 from loan_desk.jobs.filing_loop import FilingLoop
 from loan_desk.jobs.queue import ProcrastinateQueue, work
 from loan_desk.jobs.reconciler import Reconciler
+from loan_desk.jobs.sign_ins import find_person
 from loan_desk.jobs.spend import SpendLimits
-from loan_desk.jobs.states import Job
 from loan_desk.jobs.steps import MemoryJobRecord
 from loan_desk.jobs.worker import JobWorker
 from loan_desk.loan_file import read_loan_file
@@ -41,7 +42,7 @@ from loan_desk.loanbook.seed import SeedConflict, seed_loan
 from loan_desk.logs import configure_logging
 from loan_desk.mcp_client import McpApprovalBook, McpFilings, McpJobBook, ToolCallFailed
 from loan_desk.mcp_servers.serving import open_loan_book, serve_filings, serve_loan_book
-from loan_desk.ports import SignInNeeded
+from loan_desk.ports import RoleMissing, SignInNeeded, TokenSource
 from loan_desk.settings import MissingSecret, Settings
 
 DEMO_ANALYST = "alice"
@@ -93,8 +94,18 @@ async def loan_terms(settings: Settings, args: argparse.Namespace) -> None:
             await demo.show_terms(loan_book, loan, args.as_of, print)
 
 
+class WrongPort(Exception):
+    """People couldn't sign in there."""
+
+
 async def serve(settings: Settings, args: argparse.Namespace) -> None:
     configure_logging()
+    is_api_elsewhere = args.server is serve_api and args.port not in (None, settings.api_port)
+    if is_api_elsewhere and args.container_name is None:  # Compose publishes it at the right one
+        raise WrongPort(
+            "The port of the job API is part of the address that Keycloak sends people back to. "
+            f"Put DESK_API_PORT={args.port} in .env, and start Keycloak again."
+        )
     async with args.server(settings, args.port, args.container_name) as url:
         reach = "its Compose network" if args.container_name else "this computer"
         print(f"Listening on {url}, for {reach} only. Ctrl-C stops it.", flush=True)
@@ -116,12 +127,8 @@ async def run_worker(settings: Settings, model: ModelConnection) -> None:
     faults = Faults.of(settings)
     queue = ProcrastinateQueue()
     silent_after = settings.worker_stalled_after_seconds
-    sign_ins = saved_sign_ins(settings, "desk-agent")
-
-    async def who_started(job: Job) -> Actor:
-        return (await sign_ins(job.started_by_name).token("loanbook")).actor
-
     async with open_engine(settings, "desk_worker") as engine:
+        sign_ins = sign_ins_of(settings, "desk-agent", engine).of
         agent = SdkAgentRunner(
             model,
             ServerUrls(filings=settings.filings_url, loan_book=settings.loanbook_url),
@@ -133,9 +140,8 @@ async def run_worker(settings: Settings, model: ModelConnection) -> None:
             engine,
             queue,
             agent,
-            who_started,
-            lambda job: McpJobBook(settings.loanbook_url, sign_ins(job.started_by_name)),
-            lambda job: McpFilings(settings.filings_url, sign_ins(job.started_by_name)),
+            lambda job: McpJobBook(settings.loanbook_url, sign_ins(job.person)),
+            lambda job: McpFilings(settings.filings_url, sign_ins(job.person)),
             limits,
             max_attempts=settings.step_max_attempts,
             faults=faults,
@@ -183,45 +189,64 @@ def _scripted_model() -> Generator[ModelConnection]:
 async def demo_run(settings: Settings, _: argparse.Namespace) -> None:
     """Start both servers and the scripted model, and run the agent against them."""
     loan_id = read_loan_file(TINY_LOAN).loan.loan_id
-    sign_ins = saved_sign_ins(settings, "desk-agent")
-    sign_in = sign_ins(DEMO_ANALYST)
-    alice = (await sign_in.token("loanbook")).actor
-    with _scripted_model() as model:
-        async with serve_filings(settings) as filings, serve_loan_book(settings) as loan_book:
-            if not await McpFilings(filings, sign_in).list_filings(loan_id):
-                raise Refused(
-                    "not_found",
-                    f"The database has no filings for {loan_id}. "
-                    f"`desk loan seed {TINY_LOAN}` adds a loan with its filings.",
-                )
-            agent = SdkAgentRunner(
-                model,
-                ServerUrls(filings=filings, loan_book=loan_book),
-                sign_ins,
-                working_folder=settings.agent_folder,
+    async with open_engine(settings, "desk_api") as engine:
+        alice = await find_person(engine, DEMO_ANALYST)
+        if alice is None:
+            raise _not_signed_in(settings, DEMO_ANALYST)
+        sign_ins = sign_ins_of(settings, "desk-agent", engine).of
+        sign_in = sign_ins(alice)
+        await sign_in.token("loanbook")  # so that a problem with it shows before anything starts
+        with _scripted_model() as model:
+            await _run_the_demo(settings, model, alice, sign_in, loan_id)
+
+
+async def _run_the_demo(
+    settings: Settings, model: ModelConnection, alice: Actor, sign_in: TokenSource, loan_id: str
+) -> None:
+    async with serve_filings(settings) as filings, serve_loan_book(settings) as loan_book:
+        if not await McpFilings(filings, sign_in).list_filings(loan_id):
+            raise Refused(
+                "not_found",
+                f"The database has no filings for {loan_id}. "
+                f"`desk loan seed {TINY_LOAN}` adds a loan with its filings.",
             )
-            loop = FilingLoop(
-                agent,
-                McpJobBook(loan_book, sign_in),
-                McpFilings(filings, sign_in),
-                MemoryJobRecord(),
-                max_attempts=settings.step_max_attempts,
-            )
-            await demo.run_agent(loop, alice, loan_id, print)
+        agent = SdkAgentRunner(
+            model,
+            ServerUrls(filings=filings, loan_book=loan_book),
+            lambda _: sign_in,
+            working_folder=settings.agent_folder,
+        )
+        loop = FilingLoop(
+            agent,
+            McpJobBook(loan_book, sign_in),
+            McpFilings(filings, sign_in),
+            MemoryJobRecord(),
+            max_attempts=settings.step_max_attempts,
+        )
+        await demo.run_agent(loop, alice, loan_id, print)
 
 
 async def demo_review(settings: Settings, args: argparse.Namespace) -> None:
-    sign_in = saved_sign_ins(settings, "desk-web")(args.name)
-    approver = (await sign_in.token("loanbook")).actor
-    async with serve_loan_book(settings) as loan_book:
-        await demo.review(
-            McpApprovalBook(loan_book, sign_in),
-            approver,
-            read_loan_file(TINY_LOAN).loan.loan_id,
-            input,
-            print,
-            allows_self_approval=settings.allows_self_approval,
-        )
+    async with open_engine(settings, "desk_api") as engine:
+        session = await Sessions(engine, settings.tokens_key("desk-web")).newest_of(args.name)
+        if session is None:
+            raise _not_signed_in(settings, args.name)
+        web = sign_ins_of(settings, "desk-web", engine, account=session.session_key)
+        sign_in = web.of(session.person)
+        approver = (await sign_in.token("loanbook")).actor
+        async with serve_loan_book(settings) as loan_book:
+            await demo.review(
+                McpApprovalBook(loan_book, sign_in),
+                approver,
+                read_loan_file(TINY_LOAN).loan.loan_id,
+                input,
+                print,
+                allows_self_approval=settings.allows_self_approval,
+            )
+
+
+def _not_signed_in(settings: Settings, name: str) -> SignInNeeded:
+    return SignInNeeded(f"{name} isn't signed in. Sign in as {name} at {settings.desk_url}")
 
 
 # --- Arguments --------------------------------------------------------------------------
@@ -289,11 +314,14 @@ def build_parser() -> argparse.ArgumentParser:
     for name, server, port, does in (
         ("filings", serve_filings, 8101, "read, search and compare filings"),
         ("loanbook", serve_loan_book, 8102, "read loan terms, propose changes and decide on them"),
-        ("api", serve_api, 8000, "start, follow, resume and cancel jobs"),
+        ("api", serve_api, None, "sign in, and start, follow, resume and cancel jobs"),
     ):
         command = servers.add_parser(name, help=does)
         command.add_argument(
-            "--port", type=_port, default=port, help=f"on 127.0.0.1 (default: {port})"
+            "--port",
+            type=_port,
+            default=port,
+            help=f"on 127.0.0.1 (default: {port or 'DESK_API_PORT, which is 8000'})",
         )
         command.add_argument(
             "--container-name",
@@ -319,7 +347,7 @@ def build_parser() -> argparse.ArgumentParser:
         type=_name,
         required=True,
         metavar="NAME",
-        help="who decides, by user name in Keycloak: somebody who has signed in, such as bob",
+        help="who decides, by user name in Keycloak: somebody who is signed in, such as bob",
     )
     command.set_defaults(run=demo_review)
     return parser
@@ -355,13 +383,15 @@ def _run(command: Command, settings: Settings, args: argparse.Namespace) -> int:
         problem = f"refused ({refused.code}): {demo.printable(refused)}"
     except (
         AgentStopped,
+        KeycloakRefuses,
         KeycloakUnreachable,
         MissingPassword,
         MissingSecret,
-        NoDevUser,
+        RoleMissing,
         SeedConflict,
         SignInNeeded,
         ToolCallFailed,
+        WrongPort,
         UnreadableFiling,
     ) as error:
         problem = demo.printable(error)
@@ -372,7 +402,10 @@ def _run(command: Command, settings: Settings, args: argparse.Namespace) -> int:
     except OSError as error:
         if error.errno != errno.EADDRINUSE:
             raise
-        problem = "another program uses that port. Choose one with --port."
+        problem = (
+            "another program uses that port. Choose one with --port, or for the job API with "
+            "DESK_API_PORT in .env."
+        )
     except (tomllib.TOMLDecodeError, ValidationError) as error:
         problem = f"a loan file has a mistake in it: {error}"
     except OperationalError as error:

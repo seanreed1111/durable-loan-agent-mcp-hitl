@@ -6,7 +6,7 @@ nor can one that finds no Postgres for over a minute. Then the reconciler of ano
 """
 
 import asyncio
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from uuid import UUID, uuid4
 
 import structlog
@@ -14,12 +14,14 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from loan_desk.agent.runner import AgentStopped, OutOfCredit
-from loan_desk.auth.verifier import KeycloakUnreachable
+from loan_desk.auth.verifier import KeycloakRefuses, KeycloakUnreachable
 from loan_desk.jobs.events import add_event, events_after
 from loan_desk.jobs.faults import Faults
 from loan_desk.jobs.filing_loop import MAX_ATTEMPTS, FilingLoop
+from loan_desk.jobs.sign_ins import has_signed_in_since, has_signed_out
 from loan_desk.jobs.spend import SpendLimitReached, SpendLimits
 from loan_desk.jobs.states import (
+    CUT_SHORT_BY,
     Job,
     JobState,
     LeaseLost,
@@ -33,10 +35,19 @@ from loan_desk.jobs.steps import PostgresJobRecord, leave_step
 from loan_desk.jobs.transactions import write
 from loan_desk.loanbook.models import Actor, ChangeSet, Refused
 from loan_desk.mcp_client import ToolCallFailed
-from loan_desk.ports import AgentRunner, FilingList, JobBook, JobQueue, JobRun, SignInNeeded
+from loan_desk.ports import (
+    AgentRunner,
+    FilingList,
+    JobBook,
+    JobQueue,
+    JobRun,
+    RoleMissing,
+    SignInNeeded,
+)
 
 logger = structlog.get_logger()
 
+_NO_TOKEN = (KeycloakRefuses, KeycloakUnreachable, RoleMissing)  # and signing in wouldn't help
 LOOK_EVERY_SECONDS = 1.0  # how soon the worker notices that its job was cancelled
 
 
@@ -49,7 +60,6 @@ class JobWorker:
         engine: AsyncEngine,
         queue: JobQueue,
         agent: AgentRunner,
-        people: Callable[[Job], Awaitable[Actor]],
         books: Callable[[Job], JobBook],
         filings: Callable[[Job], FilingList],
         limits: SpendLimits,
@@ -60,7 +70,6 @@ class JobWorker:
         self._engine = engine
         self._queue = queue
         self._agent = agent
-        self._people = people  # who started a job, as Keycloak knows them
         self._books = books
         self._filings = filings
         self._limits = limits
@@ -99,21 +108,29 @@ class JobWorker:
                 return
             book = self._books(job)
             # From then on, an agent that is still at it can't propose anything more.
-            person = await self._people(job)
+            person = job.person
             await book.start_run(person, job_id, job.loan_id, job.lease_epoch)
             async for document_id in _withdraw_undecided(book, job, person):
                 withdrawn.insert(0, document_id)  # in filing order
-        except (KeycloakUnreachable, SignInNeeded, ToolCallFailed) as error:
+        except (*_NO_TOKEN, SignInNeeded, ToolCallFailed) as error:
             problem = str(error)
+            await self._note_withdrawn(job_id, withdrawn)
+            # Last, because this is how the next sign-in of the person knows that there is more.
             await write(self._engine, lambda conn: _add_still_open(conn, job_id, problem))
             raise  # so that the queue tries again
         except asyncio.CancelledError:  # the worker has to stop, so the next one does the rest
             await self._withdraw_later(job_id)
             raise
         finally:  # also when the rest has to wait for another try
-            if withdrawn:
-                await write(self._engine, lambda conn: _add_withdrawn(conn, job_id, withdrawn))
-                logger.info("proposals_withdrawn", job_id=str(job_id), document_ids=withdrawn)
+            await self._note_withdrawn(job_id, withdrawn)
+
+    async def _note_withdrawn(self, job_id: UUID, document_ids: list[str]) -> None:
+        if not document_ids:
+            return
+        withdrawn = list(document_ids)
+        document_ids.clear()  # so that nothing is noted twice
+        await write(self._engine, lambda conn: _add_withdrawn(conn, job_id, withdrawn))
+        logger.info("proposals_withdrawn", job_id=str(job_id), document_ids=withdrawn)
 
     async def _claim(self, job_id: UUID, claim_id: UUID) -> Job | None:
         async def claim(conn: AsyncConnection) -> Job:
@@ -158,7 +175,9 @@ class JobWorker:
             raise
         except (SpendLimitReached, OutOfCredit) as limit:
             waiting_for, problem = ("spend_limit",), str(limit)
-        except (AgentStopped, KeycloakUnreachable, SignInNeeded, ToolCallFailed) as error:
+        except SignInNeeded as ended:
+            waiting_for, problem = ("sign_in",), str(ended)
+        except (*_NO_TOKEN, AgentStopped, ToolCallFailed) as error:
             to, problem = "failed", str(error)
         except Exception as error:
             # Whatever it was, it ended this attempt. The person sees the reason and can resume.
@@ -168,9 +187,20 @@ class JobWorker:
 
         async def leave(conn: AsyncConnection) -> Job:
             now = await lock_job(conn, job.job_id)
-            if now.lease_epoch == job.lease_epoch and now.state == to:
+            has_moved = now.state == to or (waiting_for == ("sign_in",) and now.state == "queued")
+            if now.lease_epoch == job.lease_epoch and has_moved:
                 return now  # an earlier try did work, and only its answer got lost
-            await leave_step(conn, job.job_id, uses_up_try="spend_limit" not in waiting_for)
+            is_cut_short = not CUT_SHORT_BY.isdisjoint(waiting_for)
+            await leave_step(conn, job.job_id, uses_up_try=not is_cut_short)
+            if waiting_for == ("sign_in",) and await has_signed_in_since(
+                conn, job.started_by, job.updated_at
+            ):
+                # Between the moment that the token was refused and now. Nobody would come again.
+                queued = await change_state(
+                    conn, job.job_id, "queued", epoch=job.lease_epoch, reason="signed in again"
+                )
+                await self._queue.put_run(conn, job.job_id)
+                return queued
             return await change_state(
                 conn,
                 job.job_id,
@@ -183,7 +213,7 @@ class JobWorker:
         return await write(self._engine, leave)
 
     async def _run_while_ours(self, job: Job) -> Sequence[ChangeSet]:
-        """Run the agent, and stop it as soon as the job isn't this worker's any more."""
+        """Run the agent, and stop it as soon as it mustn't go on."""
         agent = asyncio.create_task(self._run_agent(job))
         lost = asyncio.create_task(self._until_lost(job))
         try:
@@ -196,7 +226,7 @@ class JobWorker:
             await asyncio.gather(agent, lost, return_exceptions=True)
 
     async def _run_agent(self, job: Job) -> Sequence[ChangeSet]:
-        run = JobRun(await self._people(job), job.job_id, job.loan_id, job.lease_epoch)
+        run = JobRun(job.person, job.job_id, job.loan_id, job.lease_epoch)
         book = self._books(job)
         await book.start_run(run.actor, run.job_id, run.loan_id, run.epoch)
         loop = FilingLoop(
@@ -210,17 +240,20 @@ class JobWorker:
         return await loop.run(run)
 
     async def _until_lost(self, job: Job) -> Sequence[ChangeSet]:
-        """Only ever ends by raising LeaseLost."""
+        """Only ever ends by raising LeaseLost, or SignInNeeded if the job's person signs out."""
         while True:
             await asyncio.sleep(LOOK_EVERY_SECONDS)
             try:
                 async with self._engine.connect() as conn:
                     now = await find_job(conn, job.job_id)
+                    is_out = await has_signed_out(conn, job.started_by)
             except DBAPIError:  # the next look may work, and if not, the agent's own writes fail
                 logger.warning("cannot_look_at_job", job_id=str(job.job_id), exc_info=True)
                 continue
             if now.state != "running" or now.lease_epoch != job.lease_epoch:
                 raise LeaseLost(f"The job is {now.state} now.")
+            if is_out:  # its tokens would still be good for up to half an hour
+                raise SignInNeeded(f"{job.started_by_name} has signed out.")
 
 
 async def _add_withdrawn(conn: AsyncConnection, job_id: UUID, document_ids: list[str]) -> None:
@@ -229,10 +262,10 @@ async def _add_withdrawn(conn: AsyncConnection, job_id: UUID, document_ids: list
 
 
 async def _add_still_open(conn: AsyncConnection, job_id: UUID, problem: str) -> None:
-    """Once for each problem, however often the queue tries."""
+    """Once for each problem in a row, however often the queue tries."""
     await lock_job(conn, job_id)
-    details = [event.details for event in await events_after(conn, job_id)]
-    if {"problem": problem} not in details:
+    *_, last = await events_after(conn, job_id)
+    if (last.kind, last.details) != ("proposals_still_open", {"problem": problem}):
         await add_event(conn, job_id, "proposals_still_open", problem=problem)
 
 

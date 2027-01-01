@@ -1,4 +1,4 @@
-"""Tokens for tests, without a file or a refresh."""
+"""Tokens for tests, without a sign-in or a refresh."""
 
 import datetime as dt
 
@@ -7,7 +7,6 @@ from pydantic import SecretStr
 from loan_desk.auth.scopes import RESOURCES, ServerName
 from loan_desk.loanbook.models import Actor
 from loan_desk.ports import Token, TokenSource
-from tests.support import ALICE, ZOE
 from tests.support.fake_keycloak import fake_keycloak
 
 
@@ -27,9 +26,9 @@ class SignedIn:
         pass  # each one is new anyway
 
 
-def sign_ins(name: str) -> TokenSource:
-    """An analyst's TokenSource by name, as ``saved_sign_ins`` gives it to the worker."""
-    return SignedIn({"alice": ALICE, "zoe": ZOE}[name.casefold()])
+def sign_ins(person: Actor) -> TokenSource:
+    """What each person has let the agent do, as ``sign_ins_of`` gives it to the worker."""
+    return SignedIn(person.model_copy(update={"client_id": "desk-agent"}))
 
 
 def tokens_of(actor: Actor) -> dict[ServerName, Token]:

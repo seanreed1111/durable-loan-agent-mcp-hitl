@@ -3,11 +3,14 @@
 A new implementation calls the same check from its own test.
 """
 
+import asyncio
 import datetime as dt
 from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import replace
 from uuid import UUID, uuid4
 
 import pytest
+from mcp.client.oauth import AuthContext, OAuthStore, StoreKey
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from loan_desk.auth.scopes import RESOURCES
@@ -231,3 +234,34 @@ async def check_token_source(source: TokenSource, person: Actor) -> None:
         source.drop(server, lasting)  # refused by the server, so the next one is another
         assert (await source.token(server)).expires_at >= lasting.expires_at
         source.drop(server, tokens[server])  # an old one that isn't in use any more
+
+
+async def check_oauth_store(store: OAuthStore) -> None:
+    """The MCP SDK's own Protocol. It says more about it in ``OAuthStore`` than is checked here."""
+    context = AuthContext(user_id=uuid4().hex, server_url=RESOURCES["filings"])
+    key = StoreKey(kind="tokens", context=context)
+    other = StoreKey(kind="tokens", context=replace(context, account="another browser"))
+    assert await store.get(key) is None
+    assert not await store.compare_and_set(key, "something", "new", None)
+    assert await store.compare_and_set(key, None, "first", None)
+    assert not await store.compare_and_set(key, None, "too late", None)
+    assert await store.get(key) == "first"
+    assert await store.get(other) is None
+
+    changes = [store.compare_and_set(key, "first", f"second {n}", 60) for n in range(8)]
+    changed = await asyncio.gather(*changes)
+    assert changed.count(True) == 1
+    assert await store.get(key) == f"second {changed.index(True)}"
+    begun = await asyncio.gather(
+        *(store.compare_and_set(other, None, f"first {n}", None) for n in range(8))
+    )
+    assert begun.count(True) == 1
+
+    assert await store.compare_and_set(key, await store.get(key), "short", 1)
+    assert await store.compare_and_set(other, await store.get(other), None, None)
+    assert await store.get(other) is None
+    await asyncio.sleep(1.1)
+    assert await store.get(key) is None  # it has run out, which is the same as not there
+    assert not await store.compare_and_set(key, "short", "late", None)
+    assert await store.compare_and_set(key, None, "again", None)
+    assert await store.get(key) == "again"

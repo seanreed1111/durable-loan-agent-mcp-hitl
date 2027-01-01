@@ -1,6 +1,7 @@
 """Shared by the unit and integration tests."""
 
 import datetime as dt
+import socket
 from pathlib import Path
 
 from loan_desk.loan_file import LoanFile, read_loan_file
@@ -35,6 +36,13 @@ class FixedClock:
 
     def now(self) -> dt.datetime:
         return self.moment
+
+
+def free_port() -> int:
+    """The desk's port is part of the address that Keycloak sends people back to. So the desk can't
+    just take any free one when it starts, as the servers do."""
+    with socket.create_server(("127.0.0.1", 0)) as free:
+        return free.getsockname()[1]
 
 
 def tiny_loan() -> LoanFile:

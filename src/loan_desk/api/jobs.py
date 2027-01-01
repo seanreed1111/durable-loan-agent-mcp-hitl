@@ -1,6 +1,7 @@
 """The job endpoints. They only change the job and the queue. The work is done by the worker.
 
-Until sign-in exists, in phase 7, every request counts as coming from ``DESK_DEV_USER``.
+Everybody who has signed in can follow every job. An analyst can start one, and only the person who
+started a job can resume or cancel it.
 """
 
 import datetime as dt
@@ -10,20 +11,21 @@ from decimal import Decimal
 from typing import Annotated, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Header, Query, Request, Response
+from fastapi import APIRouter, Depends, Header, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from loan_desk.api.desk import Desk
-from loan_desk.jobs.control import cancel_job, resume_job, start_job
+from loan_desk.api.session import Session, SignedIn, signed_in
+from loan_desk.jobs.control import cancel_job, check_is_theirs, resume_job, start_job
 from loan_desk.jobs.events import JobEvent, events_after
 from loan_desk.jobs.states import Job, JobState, NoSuchJob, WaitingFor, find_job
 from loan_desk.jobs.steps import load_steps
 from loan_desk.loanbook.models import Id
 from loan_desk.ports import Step
 
-router = APIRouter(prefix="/jobs", tags=["jobs"])
+router = APIRouter(prefix="/jobs", tags=["jobs"], dependencies=[Depends(signed_in)])
 
 
 class NewJob(BaseModel):
@@ -59,6 +61,7 @@ class JobView(BaseModel):
     waiting_for: tuple[WaitingFor, ...]
     problem: str | None = Field(description="Why it failed, or which limit it waits at.")
     started_by: str
+    started_by_id: str = Field(description="The person's id at Keycloak and in the loan book.")
     created_at: dt.datetime
     updated_at: dt.datetime
     attempts: int = Field(description="Runs that came to an end. A run cut short isn't one.")
@@ -90,15 +93,49 @@ def _desk(request: Request) -> Desk:
     return request.app.state.desk
 
 
+# --- What a person can do, here and on the page -----------------------------------------
+
+
+async def start_for(desk: Desk, session: Session, loan_id: str, idempotency_key: str) -> Job:
+    await desk.check_agent_can_work(session)
+    if not await desk.filings(session.person).list_filings(loan_id):
+        raise NoSuchLoan(f"There are no filings for {loan_id}. `desk loan seed` adds a loan.")
+    return await start_job(desk.engine, desk.queue, session.person, loan_id, idempotency_key)
+
+
+async def resume_for(desk: Desk, session: Session, job_id: UUID) -> None:
+    async with desk.engine.connect() as conn:
+        check_is_theirs(await find_job(conn, job_id), session.person)
+    await desk.check_agent_can_work(session)
+    await resume_job(desk.engine, desk.queue, session.person, job_id, desk.limits)
+
+
+async def cancel_for(desk: Desk, session: Session, job_id: UUID) -> None:
+    await cancel_job(desk.engine, desk.queue, session.person, job_id)
+
+
+async def newest_jobs(desk: Desk, limit: int) -> list["JobView"]:
+    async with _reading(desk) as conn:
+        ids = await conn.scalars(
+            text("SELECT job_id FROM desk.jobs ORDER BY job_id DESC LIMIT :limit"), {"limit": limit}
+        )
+        return [await _view_on(conn, desk, job_id) for job_id in ids.all()]
+
+
+# --- The endpoints ----------------------------------------------------------------------
+
+
 @router.post("", status_code=202)
 async def start(
-    request: Request, response: Response, new: NewJob, idempotency_key: IdempotencyKey
+    request: Request,
+    response: Response,
+    session: SignedIn,
+    new: NewJob,
+    idempotency_key: IdempotencyKey,
 ) -> JobView:
     """Start a job for a loan. Poll the address in `Location` to follow it."""
     desk = _desk(request)
-    if not await desk.filings.list_filings(new.loan_id):
-        raise NoSuchLoan(f"There are no filings for {new.loan_id}. `desk loan seed` adds a loan.")
-    job = await start_job(desk.engine, desk.queue, desk.person, new.loan_id, idempotency_key)
+    job = await start_for(desk, session, new.loan_id, idempotency_key)
     response.headers["Location"] = f"/jobs/{job.job_id}"
     return await _view(desk, job.job_id)
 
@@ -108,12 +145,7 @@ async def list_jobs(
     request: Request, limit: Annotated[int, Query(ge=1, le=100)] = 20
 ) -> list[JobView]:
     """The newest jobs first."""
-    desk = _desk(request)
-    async with _reading(desk) as conn:
-        ids = await conn.scalars(
-            text("SELECT job_id FROM desk.jobs ORDER BY job_id DESC LIMIT :limit"), {"limit": limit}
-        )
-        return [await _view_on(conn, desk, job_id) for job_id in ids.all()]
+    return await newest_jobs(_desk(request), limit)
 
 
 @router.get("/{job_id}")
@@ -134,18 +166,18 @@ async def read_events(
 
 
 @router.post("/{job_id}/resume", status_code=202)
-async def resume(request: Request, job_id: UUID) -> JobView:
+async def resume(request: Request, session: SignedIn, job_id: UUID) -> JobView:
     """Run a job again that failed or waits."""
     desk = _desk(request)
-    await resume_job(desk.engine, desk.queue, desk.person, job_id, desk.limits)
+    await resume_for(desk, session, job_id)
     return await _view(desk, job_id)
 
 
 @router.post("/{job_id}/cancel", status_code=202)
-async def cancel(request: Request, job_id: UUID) -> JobView:
+async def cancel(request: Request, session: SignedIn, job_id: UUID) -> JobView:
     """Stop a job for good. The worker takes back its undecided proposals a moment later."""
     desk = _desk(request)
-    await cancel_job(desk.engine, desk.queue, desk.person, job_id)
+    await cancel_for(desk, session, job_id)
     return await _view(desk, job_id)
 
 
@@ -172,6 +204,7 @@ async def _view_on(conn: AsyncConnection, desk: Desk, job_id: UUID) -> JobView:
     return JobView(
         **job.model_dump(include=_SHOWN),
         started_by=job.started_by_name,
+        started_by_id=job.started_by,
         filings=[progress(step) for step in await load_steps(conn, job_id)],
         last_event_no=events[-1].event_no,
         spend=await _spend(conn, desk, job),

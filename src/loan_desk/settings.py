@@ -9,7 +9,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Annotated, Literal
 
-from pydantic import Field, SecretStr, StringConstraints, ValidationInfo, field_validator
+from pydantic import Field, SecretStr, ValidationInfo, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from loan_desk.auth.scopes import ClientId
@@ -17,13 +17,21 @@ from loan_desk.auth.scopes import ClientId
 ModelSource = Literal["scripted", "local", "claude"]
 FaultPoint = Literal["before_proposal", "after_proposal", "before_checkpoint", "between_filings"]
 Usd = Annotated[Decimal, Field(gt=0, max_digits=8, decimal_places=2)]
+TokensKey = Annotated[SecretStr, Field(min_length=32)]
 
+DESK_NAME = "desk.localhost"  # browsers take every name under localhost to be this computer
 LOOKS_FOR_LOST_JOBS_EVERY_SECONDS = 30  # at most, see seconds_between_looks
 _MUST_BE_BACK_WITHIN_SECONDS = 240
 
 
 class MissingSecret(Exception):
     """A program needs a secret that isn't set."""
+
+
+def _present(name: str, secret: SecretStr | None) -> SecretStr:
+    if secret is None:
+        raise MissingSecret(f"{name} is not set. Copy the line from .env.example to .env.")
+    return secret
 
 
 class Settings(BaseSettings):
@@ -67,20 +75,21 @@ class Settings(BaseSettings):
     demo_password: SecretStr | None = Field(
         default=None, description="Of the two demo people in the local Keycloak, alice and bob."
     )
-    sign_in_folder: Path = Field(
-        default=Path(".sign-in"),
-        description="Where sign-ins are kept until phase 7, one folder for each program.",
-    )
 
-    dev_user: (
-        Annotated[
-            str,
-            StringConstraints(strip_whitespace=True, max_length=100, pattern=r"^[^\W_][\w .'-]*$"),
-        ]
-        | None
-    ) = Field(
+    # Sign-ins are kept in the database, encrypted with these. Whoever has only the database, or
+    # only a copy of it, can't use them.
+    agent_tokens_key: TokensKey | None = Field(
+        default=None, description="For the sign-ins that the agent works with."
+    )
+    web_tokens_key: TokensKey | None = Field(
         default=None,
-        description="Who the job API takes every request to be from, until phase 7.",
+        description="For those of people in the browser. The worker never has it.",
+    )
+    api_port: int = Field(
+        default=8000,
+        ge=1,
+        le=65535,
+        description="Where a browser finds the job API and its pages, on this computer.",
     )
 
     filings_url: str = Field(
@@ -189,6 +198,20 @@ class Settings(BaseSettings):
             )
         return value
 
+    @field_validator("web_tokens_key")
+    @classmethod
+    def _has_a_key_of_its_own(
+        cls, value: SecretStr | None, info: ValidationInfo
+    ) -> SecretStr | None:
+        if value is not None and value == info.data.get("agent_tokens_key"):
+            raise ValueError("has to differ from DESK_AGENT_TOKENS_KEY, which the worker has")
+        return value
+
+    @property
+    def desk_url(self) -> str:
+        """The one address at which people sign in. Keycloak sends them back to no other."""
+        return f"http://{DESK_NAME}:{self.api_port}"
+
     @property
     def sign_in_issuer(self) -> str:
         """Keycloak's name for itself, which is in every token. Compose gives it to Keycloak too."""
@@ -204,9 +227,13 @@ class Settings(BaseSettings):
             "desk-agent": ("DESK_AGENT_CLIENT_SECRET", self.agent_client_secret),
             "desk-web": ("DESK_WEB_CLIENT_SECRET", self.web_client_secret),
         }[client_id]
-        if secret is None:
-            raise MissingSecret(f"{name} is not set. Copy the line from .env.example to .env.")
-        return secret
+        return _present(name, secret)
+
+    def tokens_key(self, client_id: ClientId) -> SecretStr:
+        """What a program's sign-ins are encrypted with."""
+        if client_id == "desk-agent":
+            return _present("DESK_AGENT_TOKENS_KEY", self.agent_tokens_key)
+        return _present("DESK_WEB_TOKENS_KEY", self.web_tokens_key)
 
     @property
     def seconds_between_looks(self) -> float:

@@ -1,18 +1,17 @@
-"""Jobs on the whole Compose stack, as somebody with curl would use it.
+"""Jobs on the whole Compose stack, as somebody with curl would use it after signing in.
 
 It needs a stack with the tiny loan and no job yet:
 
     docker compose run --build --rm migrate
     uv run desk loan seed loans/tiny-loan.toml
     docker compose up --build --detach --wait
-    uv run python -m tests.support.keycloak_sign_in
     uv run pytest -m compose
 """
 
 import httpx2
 import pytest
 
-from tests.e2e.stack import follow, run, start
+from tests.e2e.stack import client_of, follow, run, start
 
 pytestmark = pytest.mark.compose
 
@@ -36,6 +35,7 @@ def test_start_poll_cancel_and_approve(client: httpx2.Client) -> None:
 
     job = start(client).headers["Location"]
     follow(client, job, "waiting_for_person")
+    client_of("bob").close()  # so that the review has his sign-in
     review = run("desk", "demo", "review", "--as", "bob", typed=APPROVE_ALL)
     assert "Done: 3 filings decided." in review
     assert client.post(f"{job}/resume").status_code == 202

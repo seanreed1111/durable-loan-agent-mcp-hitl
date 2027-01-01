@@ -53,7 +53,7 @@ async def jobs(
             job_desk.agent = SdkAgentRunner(
                 connection, servers, sign_ins, working_folder=tmp_path / "agent"
             )
-            job_desk.book = McpJobBook(servers.loan_book, sign_ins("alice"))
+            job_desk.book = McpJobBook(servers.loan_book, sign_ins(ALICE))
             yield job_desk
 
 

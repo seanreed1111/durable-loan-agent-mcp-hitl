@@ -3,6 +3,7 @@ from pathlib import Path
 import pytest
 from pydantic import SecretStr, ValidationError
 
+from loan_desk.cli import format_settings_error
 from loan_desk.settings import MissingSecret, Settings
 
 
@@ -66,12 +67,24 @@ def test_the_spending_limits_have_defaults_and_cant_be_switched_off() -> None:
             Settings.model_validate({"credit_period_start_day": day})
 
 
-@pytest.mark.parametrize("name", ["", "  ", "\x1b[2J", "${HOME}", "x" * 101])
-def test_a_dev_user_is_a_plain_name(name: str) -> None:
-    assert Settings(_env_file=None).dev_user is None
-    assert Settings.model_validate({"dev_user": " Zoë O'Brien "}).dev_user == "Zoë O'Brien"
-    with pytest.raises(ValidationError):
-        Settings.model_validate({"dev_user": name})
+def test_each_key_is_long_enough_and_unlike_the_other() -> None:
+    agent, web = "agent-tokens-key-FAKEFAKEFAKE-0001", "web-tokens-key-FAKEFAKEFAKE-000001"
+    settings = Settings.model_validate({"agent_tokens_key": agent, "web_tokens_key": web})
+    assert settings.tokens_key("desk-agent").get_secret_value() == agent
+    assert settings.tokens_key("desk-web").get_secret_value() == web
+    with pytest.raises(ValidationError, match="has to differ from DESK_AGENT_TOKENS_KEY") as same:
+        Settings.model_validate({"agent_tokens_key": agent, "web_tokens_key": agent})
+    with pytest.raises(ValidationError, match="at least 32") as short:
+        Settings.model_validate({"agent_tokens_key": "short-FAKEFAKEFAKE"})
+    for refused in (same, short):
+        assert "FAKEFAKEFAKE" not in format_settings_error(refused.value)
+    with pytest.raises(MissingSecret, match="DESK_WEB_TOKENS_KEY is not set"):
+        Settings(_env_file=None).tokens_key("desk-web")
+
+
+def test_the_desk_has_one_address() -> None:
+    assert Settings(_env_file=None).desk_url == "http://desk.localhost:8000"
+    assert Settings.model_validate({"api_port": 8001}).desk_url == "http://desk.localhost:8001"
 
 
 def test_a_dead_worker_is_noticed_after_a_minute() -> None:
