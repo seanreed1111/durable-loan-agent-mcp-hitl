@@ -1,6 +1,10 @@
 # Data fetched from rag-source-datasets (see AGENTS.md)
 data/rag/
 
+# What the kill benchmark leaves of a trial, and logs of jobs that went wrong
+benchmarks/trial-results/
+benchmarks/kept-logs/
+
 # Local settings and keys
 .env
 

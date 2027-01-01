@@ -1,0 +1,197 @@
+"""The file of the kill benchmark, which has to survive a stop, and the results from it."""
+
+import datetime as dt
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from benchmarks.kill_points import Where
+from benchmarks.one_job import Arm, JobResult, Kill
+from benchmarks.report import NotFinished, as_markdown, wanted, work_out, write
+from benchmarks.results_file import Conditions, FaultRow, ResultsFile, Row, WrongFile
+
+CONDITIONS = Conditions(
+    is_trial=False,
+    commit="c" * 40,
+    protocol_sha256="a" * 64,
+    data_commit="d" * 40,
+    clean_run=112,
+    budget=224,
+    expected_kills=(0.5, 1, 2, 4),
+    seeds=(1, 100),
+    stalled_after_seconds=4,
+    versions={"Python": "3.13.1"},
+    computer={"Processors": "4"},
+)
+# As many as the formula expects.
+WITHOUT = {0.5: 91, 1: 73, 2: 40, 4: 9}
+NOON = dt.datetime(2027, 1, 2, 17, 0, tzinfo=dt.UTC)
+
+
+def _result(**changes: Any) -> JobResult:
+    fields: dict[str, Any] = {
+        "reached_approval": True,
+        "is_right": True,
+        "has_no_duplicates": True,
+        "audit_log_is_intact": True,
+        "requests": 112,
+        "budget": 224,
+        "ran_out_of_budget": False,
+        "kills": (),
+        "summaries": 0,
+        "state": "waiting_for_person",
+        "problems": (),
+        "seconds": 30.0,
+    }
+    return JobResult.model_validate(fields | changes)
+
+
+def _row(arm: Arm, rate: float, seed: int, **changes: Any) -> Row:
+    return Row(
+        arm=arm,
+        expected_kills=rate,
+        seed=seed,
+        ended_at=NOON + dt.timedelta(minutes=seed),
+        at_once=2,
+        result=_result(**changes),
+    )
+
+
+OUT = {"reached_approval": False, "ran_out_of_budget": True, "is_right": False, "requests": 224}
+
+
+def _full(path: Path, **wrong: Any) -> ResultsFile:
+    """Every job of the 800. With ``wrong``, one job ends like that."""
+    file = ResultsFile(path)
+    file.begin(CONDITIONS)
+    for arm, rate, seed in sorted(wanted(CONDITIONS)):
+        is_out = arm == "without_checkpoints" and seed > WITHOUT[rate]
+        changes: dict[str, Any] = dict(OUT) if is_out else {}
+        if wrong and (arm, rate, seed) == ("with_checkpoints", 4, 7):
+            changes = wrong
+        file.rows.append(_row(arm, rate, seed, **changes))
+    return file
+
+
+@pytest.mark.parametrize(
+    "check", ["reached_approval", "is_right", "has_no_duplicates", "audit_log_is_intact"]
+)
+def test_a_job_is_only_finished_if_all_four_are_true(check: str) -> None:
+    assert _result().is_completed
+    assert not _result(**{check: False}).is_completed
+
+
+def test_the_benchmark_goes_on_where_it_was(tmp_path: Path) -> None:
+    path = tmp_path / "jobs.jsonl"
+    file = ResultsFile(path)
+    file.begin(CONDITIONS)
+    kill = Kill(request=3, where=Where.AFTER_THE_WRITE, tool="x", seconds_until_next_request=5.5)
+    file.add(_row("with_checkpoints", 1, 1, kills=(kill,)))
+    file.add(
+        FaultRow(arm="with_checkpoints", expected_kills=1, seed=2, ended_at=NOON, fault="It broke.")
+    )
+    again = ResultsFile(path)
+    again.begin(CONDITIONS)
+    assert (again.rows, again.faults) == (file.rows, file.faults)
+    assert len(path.read_text().splitlines()) == 3
+
+
+def test_half_a_line_is_dropped_and_its_job_is_run_again(tmp_path: Path) -> None:
+    path = tmp_path / "jobs.jsonl"
+    file = ResultsFile(path)
+    file.begin(CONDITIONS)
+    file.add(_row("with_checkpoints", 1, 1))
+    file.add(_row("with_checkpoints", 1, 2))
+    path.write_bytes(path.read_bytes()[:-40])
+    again = ResultsFile(path)
+    assert [row.seed for row in again.rows] == [1]
+    again.add(_row("with_checkpoints", 1, 2))
+    assert [row.seed for row in ResultsFile(path).rows] == [1, 2]
+
+
+@pytest.mark.parametrize("name", sorted(CONDITIONS.model_dump().keys() - {"computer"}))
+def test_jobs_under_other_conditions_cant_be_added(tmp_path: Path, name: str) -> None:
+    path = tmp_path / "jobs.jsonl"
+    ResultsFile(path).begin(CONDITIONS)
+    now = CONDITIONS.model_dump()[name]
+    other = {
+        bool: lambda: not now,
+        int: lambda: now + 1,
+        str: lambda: f"{now}x",
+        tuple: lambda: tuple(part + 1 for part in now),
+        dict: lambda: {"Python": "3.13.2"},
+    }[type(now)]()
+    changed = CONDITIONS.model_copy(update={name: other})
+    with pytest.raises(WrongFile, match=name):
+        ResultsFile(path).begin(changed)
+
+
+def test_another_computer_may_go_on(tmp_path: Path) -> None:
+    path = tmp_path / "jobs.jsonl"
+    ResultsFile(path).begin(CONDITIONS)
+    ResultsFile(path).begin(CONDITIONS.model_copy(update={"computer": {"Processors": "8"}}))
+
+
+def test_a_job_cant_have_two_results(tmp_path: Path) -> None:
+    path = tmp_path / "jobs.jsonl"
+    file = ResultsFile(path)
+    file.begin(CONDITIONS)
+    for _ in range(2):
+        file.add(_row("with_checkpoints", 1, 1))
+    with pytest.raises(WrongFile, match="two results"):
+        ResultsFile(path)
+
+
+def test_there_are_no_results_before_the_last_job(tmp_path: Path) -> None:
+    file = _full(tmp_path / "jobs.jsonl")
+    assert len(file.rows) == 800
+    file.rows.pop()
+    with pytest.raises(NotFinished, match="1 of 800 jobs"):
+        work_out(file)
+    with pytest.raises(NotFinished, match="nothing"):
+        work_out(ResultsFile(tmp_path / "other.jsonl"))
+
+
+def test_the_results_have_everything_that_the_protocol_promises(tmp_path: Path) -> None:
+    file = _full(tmp_path / "jobs.jsonl")
+    fault = FaultRow(
+        arm="with_checkpoints", expected_kills=1, seed=2, ended_at=NOON, fault="It broke."
+    )
+    file.faults = [fault, fault]
+    results = work_out(file)
+    assert [(g.expected_kills, g.arm, g.completed) for g in results.groups] == [
+        (rate, arm, count)
+        for rate in (0.5, 1, 2, 4)
+        for arm, count in (("with_checkpoints", 100), ("without_checkpoints", WITHOUT[rate]))
+    ]
+    assert results.fits_the_formula
+    text = as_markdown(results)
+    assert "| 2 | Without checkpoints | 40 of 100 | 30.9% to 49.8% | 39.9% |" in text
+    assert "no job. Every one that didn't finish had run out of its budget" in text
+    assert "2 times: It broke." in text
+    assert "2027-01-02 12:01 PM EST to 2027-01-02 1:40 PM EST" in text
+    for what in ("c" * 40, "d" * 40, "a" * 64, "1 to 100", "3.13.1"):
+        assert what in text
+    assert "wrong with this benchmark" not in text
+    for path in write(results, tmp_path):
+        assert path.read_text()
+
+
+def test_a_wrong_result_shows_and_isnt_hidden_among_those_out_of_budget(tmp_path: Path) -> None:
+    results = work_out(_full(tmp_path / "jobs.jsonl", is_right=False))
+    assert [g.ended_wrong for g in results.groups].count(1) == 1
+    assert "1 with checkpoints, 0 without checkpoints" in as_markdown(results)
+    (worst,) = [g for g in results.groups if (g.arm, g.expected_kills) == ("with_checkpoints", 4)]
+    assert worst.completed == 99
+
+
+def test_counts_that_dont_fit_the_formula_are_said_to_be_wrong_at_the_top(tmp_path: Path) -> None:
+    file = _full(tmp_path / "jobs.jsonl")
+    file.rows = [
+        row.model_copy(update={"result": _result()}) if row.expected_kills == 4 else row
+        for row in file.rows
+    ]
+    results = work_out(file)
+    assert not results.fits_the_formula
+    assert "**Something is wrong with this benchmark:**" in as_markdown(results)[:200]
