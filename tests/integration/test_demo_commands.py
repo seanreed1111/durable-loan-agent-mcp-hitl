@@ -242,3 +242,80 @@ def test_a_server_runs_until_ctrl_c(seeded: Shell) -> None:
     with socket.create_server(("127.0.0.1", 0)) as taken:
         code, shown = seeded(f"serve loanbook --port {taken.getsockname()[1]}")
     assert (code, "another program uses that port" in shown) == (1, True)
+
+
+# --- desk audit -------------------------------------------------------------------------
+
+
+def test_one_command_traces_a_term_back_to_its_quote_its_proposal_and_its_approver(
+    seeded: Shell,
+) -> None:
+    seeded("demo run")
+    assert seeded("demo review --as Dana", APPROVE_ALL)[0] == 0
+    terms = seeded("loan terms --as-of 2026-12-28")[1]
+    maturity = terms.split("Maturity date, Initial Term Loan")[1].split("\n\n")[0]
+    (trace,) = re.findall(r"Trace +desk (audit show --term-version \d+)", maturity)
+    code, shown = seeded(trace)
+    assert code == 0
+    said = " ".join(shown.split())
+    quote = 'From June 1, 2026, "Maturity Date" means, for the Initial Term Loan, June 30, 2029.'
+    for part in (
+        "Maturity date, Initial Term Loan Value 2029-06-30 In force from 2026-06-01",
+        "Filing amendment-2 (Second Amendment) Section 1 Quote",
+        quote,
+        "Person Alice, whose job the agent worked on Job ",
+        "Sent in Alice through desk-agent, ",
+        "Person Dana, 20",
+        "Logged Dana through desk-web, ",
+    ):
+        assert part in said, part
+    assert shown.count(" EST (row ") == 2
+
+    (job,) = re.findall(r"Job +(\S+)", shown)
+    code, shown = seeded(f"audit show --job {job}")
+    assert code == 0
+    for tool in (
+        *("filings.read_section", "loanbook.propose_changes"),  # by the agent
+        *("filings.list_filings", "loanbook.get_change_sets"),  # by the worker
+    ):
+        assert f"{tool}: ok" in shown, tool
+    assert shown.count("loanbook.decide_change_set: ok") == 3
+    assert "Tool call     toolu_" in shown
+
+    code, shown = seeded("audit verify")
+    assert code == 0
+    (last,) = re.findall("Last hash: ([0-9a-f]{64})", shown)
+    assert seeded(f"audit verify --expect-last-hash {last}")[0] == 0
+    code, shown = seeded(f"audit verify --expect-last-hash {'a' * 64}")
+    assert code == 1
+    assert "desk: the hash aaa" in shown
+
+
+@pytest.mark.parametrize(
+    ("command", "said"),
+    [
+        ("audit show --term-version 99", "There is no term version 99"),
+        (
+            "audit show --job 00000000-0000-0000-0000-000000000001",
+            "The audit log has no call for job",
+        ),
+    ],
+)
+def test_what_isnt_in_the_log_is_said(seeded: Shell, command: str, said: str) -> None:
+    code, shown = seeded(command)
+    assert (code, said in shown) == (1, True), shown
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "audit show",
+        "audit show --term-version x",
+        "audit show --job x",
+        "audit show --term-version 1 --job 00000000-0000-0000-0000-000000000001",
+        "audit verify --expect-last-hash abc",
+    ],
+)
+def test_a_wrong_audit_command_is_explained(shell: Shell, command: str) -> None:
+    with pytest.raises(SystemExit, match="2"):
+        shell(command)

@@ -31,7 +31,7 @@ from loan_desk.loanbook.models import (
 from loan_desk.loanbook.values import TermValue
 from loan_desk.mcp_servers.filing_text import as_written, harmless, in_every_text
 from loan_desk.mcp_servers.identity import EPOCH_HEADER, ScopedServer, caller, epoch_on, job_on
-from loan_desk.ports import LoanBook
+from loan_desk.ports import AuditLog, LoanBook
 
 LoanId = Annotated[str, Field(description="The loan, as given in the task.")]
 DocumentId = Annotated[str, Field(description="The filing's document_id.")]
@@ -108,8 +108,10 @@ def _explains_refusals[**P, T](tool: Callable[P, Awaitable[T]]) -> Callable[P, A
     return wrapped
 
 
-def loan_book_server(loan_book: LoanBook, verifier: TokenVerifier, issuer: str) -> ScopedServer:
-    server = ScopedServer("loanbook", verifier=verifier, issuer=issuer)
+def loan_book_server(
+    loan_book: LoanBook, verifier: TokenVerifier, issuer: str, log: AuditLog
+) -> ScopedServer:
+    server = ScopedServer("loanbook", verifier=verifier, issuer=issuer, log=log)
 
     @server.tool(annotations=_READ_ONLY)
     async def list_term_definitions(loan_id: LoanId) -> TrackedTerms:

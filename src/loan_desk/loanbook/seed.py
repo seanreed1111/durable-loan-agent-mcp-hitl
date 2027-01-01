@@ -1,13 +1,11 @@
 """Write a loan, its first facilities and the term definitions. Runs as the owner role."""
 
-import json
-
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
+from loan_desk.audit.log import Event, append, fingerprint
 from loan_desk.loan_file import LoanFile
 from loan_desk.loanbook.models import WHOLE_LOAN
-from loan_desk.loanbook.service import sha256_of
 
 
 class SeedConflict(Exception):
@@ -50,16 +48,15 @@ async def seed_loan(engine: AsyncEngine, loan_file: LoanFile) -> bool:
                 name = " ".join(str(row[column]) for column in key)
                 raise SeedConflict(f"{table} already holds a different {name}. Nothing changed.")
         if written:
-            await conn.execute(
-                text(
-                    """
-                    SELECT audit.append(NULL, NULL, 'desk-cli', 'loanbook', 'seed_loan', 'ok',
-                                        NULL, NULL, CAST(:ids AS jsonb), :sha256)
-                    """
+            content = loan_file.model_dump(mode="json", exclude={"filings"})
+            await append(
+                conn,
+                Event(
+                    server="loanbook",
+                    tool="seed_loan",
+                    outcome="ok",
+                    arguments_sha256=fingerprint(content),
+                    ids={"loan_id": loan.loan_id},
                 ),
-                {
-                    "ids": json.dumps({"loan_id": loan.loan_id}),
-                    "sha256": sha256_of(loan_file.model_dump(mode="json", exclude={"filings"})),
-                },
             )
     return written > 0

@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
+from loan_desk.audit.log import Event, append, fingerprint
 from loan_desk.filings.outline import FilingSection, outline
 from loan_desk.filings.parsing import UnreadableFiling, parse_filing
 from loan_desk.loan_file import LoanFile
@@ -69,19 +70,15 @@ async def load_filings(
         outcomes = {filing.document_id: await _save(conn, loan_id, filing) for filing in filings}
         changed = [f for f in filings if outcomes[f.document_id] != "unchanged"]
         if changed:
-            await conn.execute(
-                text(
-                    """
-                    SELECT audit.append(NULL, NULL, 'desk-cli', 'filings', 'load_filings', 'ok',
-                                        NULL, NULL, CAST(:ids AS jsonb), :sha256)
-                    """
+            await append(
+                conn,
+                Event(
+                    server="filings",
+                    tool="load_filings",
+                    outcome="ok",
+                    arguments_sha256=fingerprint([f.file_sha256 for f in changed]),
+                    ids={"loan_id": loan_id, "document_ids": [f.document_id for f in changed]},
                 ),
-                {
-                    "ids": json.dumps(
-                        {"loan_id": loan_id, "document_ids": [f.document_id for f in changed]}
-                    ),
-                    "sha256": sha256_of([f.file_sha256 for f in changed]),
-                },
             )
     return outcomes
 

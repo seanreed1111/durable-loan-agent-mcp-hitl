@@ -119,6 +119,15 @@ jobs:
           grep -q '2029-06-30' "$RUNNER_TEMP/maturity.txt"
           grep -q 'by bob, ' "$RUNNER_TEMP/maturity.txt"
           grep -q 'From June 1, 2026' "$RUNNER_TEMP/maturity.txt"
+      - name: One command traces it back to the quote, the proposal and bob, and the log is intact
+        run: |
+          version=$(grep -A 9 'Maturity date, Initial Term Loan' "$RUNNER_TEMP/terms.txt" \
+            | sed -n 's/.*--term-version //p' | head -n 1)
+          uv run desk audit show --term-version "$version" | tee "$RUNNER_TEMP/trace.txt"
+          grep -q 'From June 1, 2026' "$RUNNER_TEMP/trace.txt"
+          grep -q 'Sent in *alice through desk-agent' "$RUNNER_TEMP/trace.txt"
+          grep -q 'Logged *bob through desk-web' "$RUNNER_TEMP/trace.txt"
+          uv run desk audit verify
       - name: Logs on failure
         if: failure()
         run: docker compose logs --no-color

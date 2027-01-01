@@ -5,11 +5,13 @@ import asyncio
 import contextlib
 import datetime as dt
 import errno
+import re
 import signal
 import sys
 import tomllib
 from collections.abc import Callable, Coroutine, Generator, Sequence
 from pathlib import Path
+from uuid import UUID
 
 from pydantic import ValidationError
 from sqlalchemy.exc import OperationalError, ProgrammingError
@@ -21,6 +23,9 @@ from loan_desk.agent.scripted import ScriptedModel, read_script
 from loan_desk.agent.scripted_api import ScriptedApi
 from loan_desk.api.app import serve_api
 from loan_desk.api.session import Sessions
+from loan_desk.audit.show import AuditProblem, show_calls, show_check, show_trace
+from loan_desk.audit.trace import calls_of_job, trace_term
+from loan_desk.audit.verify import check_log
 from loan_desk.auth.oauth_apps import sign_ins_of
 from loan_desk.auth.verifier import KeycloakRefuses, KeycloakUnreachable
 from loan_desk.clock import EASTERN, SystemClock
@@ -96,6 +101,19 @@ async def loan_terms(settings: Settings, args: argparse.Namespace) -> None:
             await demo.show_terms(loan_book, loan, args.as_of, print)
 
 
+async def audit_show(settings: Settings, args: argparse.Namespace) -> None:
+    async with open_engine(settings, "loanbook_app") as engine:  # the one that may read the log
+        if args.job is not None:
+            show_calls(args.job, await calls_of_job(engine, args.job), print)
+        else:
+            show_trace(await trace_term(engine, args.term_version), print)
+
+
+async def audit_verify(settings: Settings, args: argparse.Namespace) -> None:
+    async with open_engine(settings, "loanbook_app") as engine:
+        show_check(await check_log(engine, args.expect_last_hash), args.expect_last_hash, print)
+
+
 class WrongPort(Exception):
     """People couldn't sign in there."""
 
@@ -143,8 +161,8 @@ async def run_worker(settings: Settings, model: ModelConnection) -> None:
             engine,
             queue,
             agent,
-            lambda job: McpJobBook(settings.loanbook_url, sign_ins(job.person)),
-            lambda job: McpFilings(settings.filings_url, sign_ins(job.person)),
+            lambda job: McpJobBook(settings.loanbook_url, sign_ins(job.person), job.job_id),
+            lambda job: McpFilings(settings.filings_url, sign_ins(job.person), job.job_id),
             limits,
             max_attempts=settings.step_max_attempts,
             faults=faults,
@@ -221,10 +239,11 @@ async def _run_the_demo(
             working_folder=settings.agent_folder,
             compact_window=settings.compact_window_tokens,
         )
+        job_id = demo.demo_job_id(loan_id)
         loop = FilingLoop(
             agent,
-            McpJobBook(loan_book, sign_in),
-            McpFilings(filings, sign_in),
+            McpJobBook(loan_book, sign_in, job_id),
+            McpFilings(filings, sign_in, job_id),
             MemoryJobRecord(),
             max_attempts=settings.step_max_attempts,
         )
@@ -281,6 +300,18 @@ def _port(raw: str) -> int:
     return int(raw)
 
 
+def _number(raw: str) -> int:
+    if not (raw.isascii() and raw.isdecimal() and len(raw) < 19):
+        raise argparse.ArgumentTypeError("write a number, such as 3")
+    return int(raw)
+
+
+def _sha256(raw: str) -> str:
+    if not re.fullmatch("[0-9a-f]{64}", raw):
+        raise argparse.ArgumentTypeError("write the 64 characters after 'Last hash:'")
+    return raw
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="desk",
@@ -311,6 +342,27 @@ def build_parser() -> argparse.ArgumentParser:
         help="the terms on this date (default: today)",
     )
     command.set_defaults(run=loan_terms)
+
+    audit = groups.add_parser("audit", help="who did what, and is the log of it unchanged")
+    audits = audit.add_subparsers(required=True, metavar="...")
+    command = audits.add_parser("show", help="trace a loan term, or list the calls of a job")
+    about = command.add_mutually_exclusive_group(required=True)
+    about.add_argument(
+        "--term-version",
+        type=_number,
+        metavar="ID",
+        help="a loan term back to its quote, its proposal and its approver",
+    )
+    about.add_argument("--job", type=UUID, metavar="ID", help="every tool call for this job")
+    command.set_defaults(run=audit_show)
+    command = audits.add_parser("verify", help="check that no row was changed or taken out")
+    command.add_argument(
+        "--expect-last-hash",
+        type=_sha256,
+        metavar="HASH",
+        help="the last hash from an earlier check; fails if the log doesn't have it any more",
+    )
+    command.set_defaults(run=audit_verify)
 
     filings = groups.add_parser("filings", help="loan filings as HTML files").add_subparsers(
         required=True, metavar="..."
@@ -399,6 +451,7 @@ def _run(command: Command, settings: Settings, args: argparse.Namespace) -> int:
         problem = f"refused ({refused.code}): {demo.printable(refused)}"
     except (
         AgentStopped,
+        AuditProblem,
         KeycloakRefuses,
         KeycloakUnreachable,
         MissingPassword,
