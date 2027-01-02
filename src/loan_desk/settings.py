@@ -23,10 +23,13 @@ FaultPoint = Literal[
     "between_filings",
     "after_note",
     "during_compaction",
+    "during_first_look",
     "after_question",
     "after_decision",
     "after_answer",
 ]
+Effort = Literal["low", "medium", "high", "xhigh", "max"]
+ModelName = Annotated[str, Field(pattern=r"^claude-[a-z0-9-]{1,80}$")]
 Usd = Annotated[Decimal, Field(gt=0, max_digits=8, decimal_places=2)]
 TokensKey = Annotated[SecretStr, Field(min_length=32)]
 
@@ -80,6 +83,32 @@ class Settings(BaseSettings):
         le=1_000_000,
         description="How much of the model's memory one conversation of the agent may fill, with "
         "about 33,000 tokens to spare. Then a summary takes the place of the older part.",
+    )
+
+    # With routing, a cheaper model goes through long filings first. agent/router.py has the rules.
+    uses_model_routing: bool = Field(
+        default=False,
+        description="Has a cheaper model look for passages that matter in a long filing. The main "
+        "model reads those, and still decides everything.",
+    )
+    screen_model: ModelName = Field(
+        default="claude-haiku-5-5", description="The model for the first look at a long filing."
+    )
+    screen_effort: Effort = "low"
+    redo_effort: Effort = Field(
+        default="high",
+        description="For what has to be done again, after a rejection for example. Only with "
+        "routing on. The main model does it.",
+    )
+    screen_min_tokens: int = Field(
+        default=8_000, ge=1, description="From what length on a filing gets a first look."
+    )
+    screen_stop_tokens: int = Field(
+        default=90_000,
+        ge=40_000,  # it needs room for the instructions, the tools and one part of the filing
+        le=150_000,  # Claude Code would sum up the conversation from about 167,000 on
+        description="How much one session of a first look may take in. A longer filing is split "
+        "over several. The default model costs five times as much beyond 100,000.",
     )
 
     # Keycloak signs people in. Its name for itself is fixed, because every token carries it. Where

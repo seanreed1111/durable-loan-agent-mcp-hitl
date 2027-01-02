@@ -171,7 +171,7 @@ def test_what_the_browser_keeps_in_between(keycloak: FakeKeycloak) -> None:
         (login, None),
         (login, ""),
         (login, "zz"),
-        (login, cookie[:-2] + "00"),
+        (login, cookie[:-2] + f"{int(cookie[-2:], 16) ^ 1:02x}"),
         (other, cookie),
     ):
         with pytest.raises(SignInRefused, match="didn't begin in this browser"):

@@ -6,7 +6,9 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from loan_desk.filings.quotes import find_quote
-from loan_desk.ports import Filing, SearchHit, Section, SectionSummary
+from loan_desk.filings.signals import flags_of
+from loan_desk.loanbook.models import TermDefinition
+from loan_desk.ports import Filing, FilingFlags, SearchHit, Section, SectionSummary
 
 
 class PostgresFilingStore:
@@ -59,6 +61,11 @@ class PostgresFilingStore:
     async def has_quote(self, loan_id: str, document_id: str, section_id: str, quote: str) -> bool:
         section = await self.read_section(loan_id, document_id, section_id)
         return section is not None and find_quote(section, quote) == "current"
+
+    async def flag_sections(
+        self, loan_id: str, document_id: str, terms: Sequence[TermDefinition]
+    ) -> FilingFlags:
+        return await flags_of(self, loan_id, document_id, terms)
 
     async def _read(
         self, loan_id: str, document_id: str, section_id: str | None

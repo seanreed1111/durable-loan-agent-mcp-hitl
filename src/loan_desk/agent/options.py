@@ -24,12 +24,13 @@ from claude_agent_sdk.types import (
 from loan_desk.agent.compaction import compaction_hooks
 from loan_desk.agent.launcher import write_launcher
 from loan_desk.agent.prompts import SYSTEM_PROMPT
+from loan_desk.agent.router import EFFORT, MODEL
 from loan_desk.auth.scopes import ServerName
 from loan_desk.mcp_client import request_headers
 from loan_desk.mcp_servers.job import job_server
 from loan_desk.ports import Checkpoint, JobRun, Session, Token
+from loan_desk.settings import Effort
 
-MODEL = "claude-opus-5-5"
 MAX_TURNS = 100  # for one filing
 
 ALLOWED_TOOLS = (
@@ -54,6 +55,7 @@ ALLOWED_TOOLS = (
 # still see them. A test compares both lists with what the servers offer.
 HIDDEN_TOOLS = (
     "mcp__filings__has_quote",
+    "mcp__filings__flag_sections",
     "mcp__loanbook__decide_change_set",
     "mcp__loanbook__renew_change_set",
     "mcp__loanbook__start_run",
@@ -93,39 +95,19 @@ def agent_options(
     system_prompt: str = SYSTEM_PROMPT,
     max_usd: Decimal | None = None,
     hooks: Mapping[HookEvent, list[HookMatcher]] | None = None,
+    model_name: str = MODEL,
+    effort: Effort = EFFORT,
 ) -> ClaudeAgentOptions:
     """``working_folder`` is named near the start of every request, and a transcript is found by it.
     So all workers use the same one. ``config_folder`` is new for each filing, so that nothing is
     left over from another. ``compact_window`` is how many tokens Claude Code may take the model's
     memory for. It sums up the conversation about 33,000 tokens before that."""
-    headers: dict[ServerName, dict[str, str]] = {}
-    values: dict[str, str] = {}
-    for server, token in tokens.items():
-        headers[server], its_values = _headers_from_env(
-            server, request_headers(token, run.job_id, run.loan_id, run.epoch)
-        )
-        values |= its_values
+    headers, values = headers_from_env(run, tokens)
     session_id = str(session.session_id)
-    env = {
-        **values,
-        # All four ways to sign in, set or blanked, whatever the shell holds.
-        "ANTHROPIC_API_KEY": model.api_key,
-        "ANTHROPIC_AUTH_TOKEN": "",
-        "ANTHROPIC_BASE_URL": model.base_url,
-        "CLAUDE_CODE_OAUTH_TOKEN": "",
-        "CLAUDE_CONFIG_DIR": str(config_folder),
-        "HOME": str(config_folder),  # away from other sign-ins on this computer
-        "CLAUDE_CODE_AUTO_COMPACT_WINDOW": str(compact_window),
-        "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",  # what it knows is in the database
-        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
-        "ENABLE_TOOL_SEARCH": "false",
-        "FORCE_PROMPT_CACHING_5M": "1",
-        "NO_PROXY": "127.0.0.1,localhost",
-        "no_proxy": "127.0.0.1,localhost",
-    }
+    env = claude_env(model, config_folder, compact_window) | values
     return ClaudeAgentOptions(
-        model=MODEL,
-        effort="medium",
+        model=model_name,
+        effort=effort,
         system_prompt=system_prompt,
         verbatim_prompts=True,
         tools=[],
@@ -192,17 +174,41 @@ def _gate(checkpoint: Checkpoint) -> Mapping[HookEvent, list[HookMatcher]]:
     return {"PreToolUse": [HookMatcher(matcher=_PROPOSING, hooks=[refuse])]}
 
 
-def _headers_from_env(
-    server: ServerName, headers: dict[str, str]
-) -> tuple[dict[str, str], dict[str, str]]:
-    """The headers with ``${NAME}`` for each value, and those values as environment variables.
+def claude_env(model: ModelConnection, config_folder: Path, compact_window: int) -> dict[str, str]:
+    """What every Claude Code of the desk is started with."""
+    return {
+        # All four ways to sign in, set or blanked, whatever the shell holds.
+        "ANTHROPIC_API_KEY": model.api_key,
+        "ANTHROPIC_AUTH_TOKEN": "",
+        "ANTHROPIC_BASE_URL": model.base_url,
+        "CLAUDE_CODE_OAUTH_TOKEN": "",
+        "CLAUDE_CONFIG_DIR": str(config_folder),
+        "HOME": str(config_folder),  # away from other sign-ins on this computer
+        "CLAUDE_CODE_AUTO_COMPACT_WINDOW": str(compact_window),
+        "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",  # what it knows is in the database
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+        "ENABLE_TOOL_SEARCH": "false",
+        "FORCE_PROMPT_CACHING_5M": "1",
+        "NO_PROXY": "127.0.0.1,localhost",
+        "no_proxy": "127.0.0.1,localhost",
+    }
+
+
+def headers_from_env(
+    run: JobRun, tokens: Mapping[ServerName, Token]
+) -> tuple[dict[ServerName, dict[str, str]], dict[str, str]]:
+    """For each server, the headers with ``${NAME}`` for each value, and for all of them together
+    those values as environment variables.
 
     A value written into the configuration itself would show in the computer's process list, and
     one of them is a token.
     """
-    prefix = f"DESK_{server.upper()}_HEADER_"
-    variables = {name: prefix + name.upper().replace("-", "_") for name in headers}
-    return (
-        {name: f"${{{variable}}}" for name, variable in variables.items()},
-        {variables[name]: value for name, value in headers.items()},
-    )
+    headers: dict[ServerName, dict[str, str]] = {}
+    values: dict[str, str] = {}
+    for server, token in tokens.items():
+        prefix = f"DESK_{server.upper()}_HEADER_"
+        own = request_headers(token, run.job_id, run.loan_id, run.epoch)
+        variables = {name: prefix + name.upper().replace("-", "_") for name in own}
+        headers[server] = {name: f"${{{variable}}}" for name, variable in variables.items()}
+        values |= {variables[name]: value for name, value in own.items()}
+    return headers, values

@@ -17,7 +17,7 @@ import structlog
 from claude_agent_sdk import HookMatcher
 from claude_agent_sdk.types import HookContext, HookEvent, HookInput, HookJSONOutput
 
-from loan_desk.ports import FilingTask, JobRun
+from loan_desk.ports import FilingTask, FirstLookTask, JobRun
 from loan_desk.settings import FaultPoint, Settings
 
 logger = structlog.get_logger()
@@ -68,3 +68,18 @@ def hooks_that_hold(faults: Faults, task: FilingTask) -> dict[HookEvent, list[Ho
         return {}
 
     return {event: [HookMatcher(matcher=tool, hooks=[hold], timeout=_HELD_FOR_SECONDS)]}
+
+
+def hooks_that_hold_a_first_look(
+    faults: Faults, task: FirstLookTask
+) -> dict[HookEvent, list[HookMatcher]]:
+    """Right before the cheaper model hands in what it has found."""
+
+    async def hold(_: HookInput, __: str | None, ___: HookContext) -> HookJSONOutput:
+        await faults.reach("during_first_look", task.run, task.filing.document_id)
+        return {}
+
+    if faults.point != "during_first_look":
+        return {}
+    tool = "mcp__screen__report_passages"
+    return {"PreToolUse": [HookMatcher(matcher=tool, hooks=[hold], timeout=_HELD_FOR_SECONDS)]}

@@ -28,6 +28,8 @@ EventKind = Literal[
     "proposals_withdrawn",
     "proposals_still_open",
     "conversation_lost",
+    "first_look_done",
+    "first_look_failed",
     "question_asked",
     "question_answered",
     "question_closed",

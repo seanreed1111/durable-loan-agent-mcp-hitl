@@ -28,15 +28,20 @@ from loan_desk.ports import (
     Filing,
     FilingStore,
     FilingTask,
+    FirstLook,
+    FoundPassage,
     JobBook,
     JobFilings,
     JobQueue,
     JobRecord,
     JobRun,
     LoanBook,
+    PassedOn,
+    Route,
     TokenSource,
 )
 from tests.direct_agent import go_through
+from tests.support import tiny_loan
 
 
 def check_clock(clock: Clock) -> None:
@@ -97,6 +102,12 @@ async def check_filing_store(store: FilingStore, loan_id: str) -> None:
             assert not await store.has_quote("no-such-loan", *where[1:], heading)
             hits = await store.search(loan_id, f'"{heading}"', document_id=filing.document_id)
             assert section.section_id in {hit.section_id for hit in hits}
+        flags = await store.flag_sections(loan_id, filing.document_id, tiny_loan().terms)
+        assert [s.section_id for s in flags.sections] == [s.section_id for s in sections]
+        assert flags == await store.flag_sections(loan_id, filing.document_id, tiny_loan().terms)
+        assert any(section.flags for section in flags.sections)
+    unknown = await store.flag_sections(loan_id, "no-such-filing", tiny_loan().terms)
+    assert unknown.sections == ()
     assert await store.list_filings("no-such-loan") == []
     assert await store.list_sections(loan_id, "no-such-filing") == []
     assert await store.list_sections("no-such-loan", filings[0].document_id) == []
@@ -189,6 +200,7 @@ async def check_job_record(record: JobRecord, filings: Sequence[Filing]) -> None
         step = (await record.steps())[0]
         assert (step.state, step.problem, step.changes) == ("done", None, 0)
     await check_notes(record, first, second)
+    await check_first_looks(record, first, second)
     await record.drop(second)
     assert second not in [step.document_id for step in await record.steps()]
     await record.note_problem(first, "It was withdrawn.")
@@ -209,6 +221,33 @@ async def check_job_record(record: JobRecord, filings: Sequence[Filing]) -> None
         None,
     )
     assert await record.usd_left(first) is None  # nothing here costs money
+
+
+async def check_first_looks(record: JobRecord, first: str, second: str) -> None:
+    """What came of one stays for the next run. One that was cut off stays too."""
+    route = Route(step="first_look", model="claude-haiku-5-5", effort="low", reason="It is long.")
+    assert await record.first_looks(first) == []
+    begun = await record.begin_first_look(first, route, "abc", ["1", "2"])
+    look = FirstLook(look_id=begun, fingerprint="abc", section_ids=("1", "2"))
+    assert await record.first_looks(first) == [look]
+    done = look.model_copy(
+        update={
+            "outcome": "reported",
+            "passages": (FoundPassage(section_id="1", term_key="t", quote='"<x>" means 1.'),),
+            "unread": ("2",),
+        }
+    )
+    await record.end_first_look(first, done)
+    failed = look.model_copy(update={"outcome": "failed", "problem": "Later."})
+    await record.end_first_look(first, failed)  # it is over, so this changes nothing
+    cut_off = await record.begin_first_look(first, route, "abc", ["3"])
+    assert await record.first_looks(first) == [
+        done,
+        FirstLook(look_id=cut_off, fingerprint="abc", section_ids=("3",)),
+    ]
+    assert await record.first_looks(second) == []
+    passed_on = PassedOn(compared_with=None, sections=(), left_out=("1",))
+    await record.take_route(first, route.model_copy(update={"step": "filing"}), passed_on)
 
 
 async def check_notes(record: JobRecord, first: str, second: str) -> None:

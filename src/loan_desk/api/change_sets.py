@@ -29,6 +29,7 @@ from loan_desk.jobs.decisions import (
     store,
 )
 from loan_desk.jobs.forms import waiting_for_answers
+from loan_desk.jobs.model_routes import FirstLookNote, first_looks_of
 from loan_desk.loanbook import rules
 from loan_desk.loanbook.models import (
     ChangeSet,
@@ -102,6 +103,10 @@ class Proposal(BaseModel):
     )
     earlier_tries: Sequence[EarlierTry]
     newer: UUID | None = Field(description="What the agent proposed for the same filing since.")
+    first_look: FirstLookNote | None = Field(
+        description="If a cheaper model went through this filing first: its name, the sections "
+        "that the agent was told to read, and those that were left out."
+    )
 
 
 def _desk(request: Request) -> Desk:
@@ -161,7 +166,13 @@ async def look_closer(
         not_recorded=await _not_recorded(desk, session, change_set),
         earlier_tries=_earlier_tries(change_set, of_the_job),
         newer=max(newer, key=lambda s: s.revision).change_set_id if newer else None,
+        first_look=await _first_look(desk, change_set),
     )
+
+
+async def _first_look(desk: Desk, change_set: ChangeSet) -> FirstLookNote | None:
+    async with desk.engine.connect() as conn:
+        return (await first_looks_of(conn, change_set.job_id)).get(change_set.document_id)
 
 
 async def _not_recorded(desk: Desk, session: Session, change_set: ChangeSet) -> str | None:

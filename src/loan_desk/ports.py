@@ -7,7 +7,7 @@ import datetime as dt
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import Literal, NamedTuple, Protocol
+from typing import Literal, NamedTuple, NoReturn, Protocol
 from uuid import UUID
 
 from claude_agent_sdk import SessionStore
@@ -29,8 +29,10 @@ from loan_desk.loanbook.models import (
     ProposedFacility,
     ProposedLine,
     SetStatus,
+    TermDefinition,
     TrackedTerms,
 )
+from loan_desk.settings import Effort
 
 
 class Filing(BaseModel):
@@ -70,6 +72,35 @@ class SearchHit(BaseModel):
     document_id: str
     section_id: str
     text: str  # the current text of the paragraph that was found
+
+
+Flag = Literal["redline", "differs", "amended_since", "term_words"]
+
+
+class FlaggedSection(BaseModel):
+    """What the program itself can tell about a section, without a model."""
+
+    model_config = ConfigDict(frozen=True)
+
+    section_id: str
+    length: int  # characters, deleted words included
+    flags: tuple[Flag, ...] = ()
+    term_keys: tuple[str, ...] = ()  # the tracked terms whose words are in it
+
+
+class FilingFlags(BaseModel):
+    """Which sections of a filing may change a tracked term, by fixed rules."""
+
+    model_config = ConfigDict(frozen=True)
+
+    fingerprint: str  # of the filing and the tracked terms, so that a change in either shows
+    compared_with: str | None  # the full copy of the agreement before this one, if this is one too
+    sections: tuple[FlaggedSection, ...]
+    gone: tuple[str, ...] = ()  # sections of that copy that this one doesn't have
+
+    @property
+    def length(self) -> int:
+        return sum(section.length for section in self.sections)
 
 
 class AuditLog(Protocol):
@@ -126,6 +157,12 @@ class JobFilings(FilingList, Protocol):
 
     async def has_quote(self, loan_id: str, document_id: str, section_id: str, quote: str) -> bool:
         """Does this section say these words now? Deleted ones don't count."""
+        ...
+
+    async def flag_sections(
+        self, loan_id: str, document_id: str, terms: Sequence[TermDefinition]
+    ) -> FilingFlags:
+        """What the program can tell about each section. An unknown filing has no sections."""
         ...
 
 
@@ -286,6 +323,87 @@ class JobRun:
     epoch: int = 0  # 0 for a run that no worker has claimed, as in the demo
 
 
+RouteStep = Literal["first_look", "filing", "redo"]
+
+
+class Route(BaseModel):
+    """Which model does one step of a job, and why."""
+
+    model_config = ConfigDict(frozen=True)
+
+    step: RouteStep
+    model: str
+    effort: Effort
+    reason: str
+
+
+@dataclass(frozen=True)
+class FilingFacts:
+    """All that a route may depend on. None of it comes from a model, but for how a first look
+    went."""
+
+    tokens: int  # about how long the filing is
+    is_all_flagged: bool = False  # the program points to every section, so none could be left out
+    first_look: Literal["done", "failed"] | None = None  # None if there was none
+
+
+class ModelRouter(Protocol):
+    def route(self, step: RouteStep, facts: FilingFacts | None = None) -> Route | None:
+        """The model for a step, by fixed rules, or None if the filing doesn't need that step. Only
+        a first look can be left out. ``facts`` are there only if somebody has looked at how long
+        the filing is."""
+        ...
+
+
+class FoundPassage(BaseModel):
+    """What the first look hands on. It has no field for words of the model's own."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    section_id: str
+    term_key: str
+    quote: str
+
+
+class FirstLook(BaseModel):
+    """One session of a cheaper model, which went through some sections of a filing."""
+
+    model_config = ConfigDict(frozen=True)
+
+    look_id: UUID
+    fingerprint: str  # of the filing and the tracked terms, as they were then
+    section_ids: tuple[str, ...]  # the ones that it was given
+    # It stays at begun if the worker was killed or had to stop in the middle of it. Stopped means
+    # that it couldn't go on for a reason outside of it, such as a spending limit.
+    outcome: Literal["begun", "reported", "failed", "stopped"] = "begun"
+    passages: tuple[FoundPassage, ...] = ()
+    unread: tuple[str, ...] = ()  # sections that it was given and never opened in full
+    problem: str | None = None
+
+
+class PassedSection(BaseModel):
+    """A section that the main model is told to read, and who says so."""
+
+    model_config = ConfigDict(frozen=True)
+
+    section_id: str
+    flags: tuple[Flag, ...] = ()  # the program
+    term_keys: tuple[str, ...] = ()  # the program, for the flag term_words
+    found_for: tuple[str, ...] = ()  # the first look, by term
+    is_unread: bool = False  # the first look never opened it, so it can't have ruled it out
+
+
+class PassedOn(BaseModel):
+    """What came of a first look, as the main model is told and as people are shown."""
+
+    model_config = ConfigDict(frozen=True)
+
+    compared_with: str | None
+    sections: tuple[PassedSection, ...]
+    left_out: tuple[str, ...]  # nobody has found anything in these
+    gone: tuple[str, ...] = ()
+
+
 class Session(NamedTuple):
     """A conversation of the agent."""
 
@@ -317,6 +435,8 @@ class FilingTask:
     problem: str | None = None  # why the last try at this filing didn't finish
     is_first_try: bool = True
     redo: str | None = None  # what to do again, in words, if it was done before
+    route: Route | None = None  # None for the one model that does everything by default
+    passed_on: PassedOn | None = None  # by a first look, if there was one
 
 
 class NotFinished(Exception):
@@ -385,6 +505,26 @@ class JobRecord(RunLog, Protocol):
 
     async def steps(self) -> Sequence[Step]:
         """In filing order."""
+        ...
+
+    async def take_route(
+        self, document_id: str, route: Route, passed_on: PassedOn | None = None
+    ) -> None:
+        """From now on, what a model uses counts as used on this route."""
+        ...
+
+    async def begin_first_look(
+        self, document_id: str, route: Route, fingerprint: str, section_ids: Sequence[str]
+    ) -> UUID:
+        """Take this route, and note that the first look has begun. Gives its id."""
+        ...
+
+    async def end_first_look(self, document_id: str, look: FirstLook) -> None:
+        """Keep what came of it, so that no other run has to repeat it."""
+        ...
+
+    async def first_looks(self, document_id: str) -> Sequence[FirstLook]:
+        """Of this job, the oldest first. Those that only began are in it too."""
         ...
 
     async def usd_left(self, document_id: str) -> Decimal | None:
@@ -456,6 +596,56 @@ class AgentRunner(Protocol):
         Gives the last thing that the agent said, also if it stopped too early. Safe to repeat.
         ``max_usd`` stops it once the model has cost that much.
         """
+        ...
+
+
+@dataclass(frozen=True)
+class FirstLookTask:
+    """Some sections of a long filing, for a cheaper model to go through."""
+
+    run: JobRun
+    filing: Filing
+    route: Route
+    sections: Sequence[FlaggedSection]
+    terms: Sequence[TermDefinition]
+    stop_tokens: int  # once the conversation has taken in this much, it ends
+
+
+class PassagesRefused(Exception):
+    """A report of a first look isn't taken. The message tells the model why."""
+
+
+class FirstLookDesk(Protocol):
+    """What a first look can do: say what it has found."""
+
+    def has_read(self, section_id: str, view: str, page: int, pages: int) -> None:
+        """The model had been sent this page of a section when it wrote a report that was taken."""
+        ...
+
+    async def report(self, passages: Sequence[FoundPassage]) -> str:
+        """Hand in the passages. Raises PassagesRefused if one of them isn't in the filing."""
+        ...
+
+    async def refuse(self, problem: str, kind: str) -> NoReturn:
+        """A report that isn't right. Always raises PassagesRefused, with the problem. ``kind`` is
+        what people are told. It is in fixed words, because the problem can repeat the model's."""
+        ...
+
+    @property
+    def has_report(self) -> bool: ...
+
+
+class Screener(Protocol):
+    async def look(
+        self,
+        task: FirstLookTask,
+        desk: FirstLookDesk,
+        log: RunLog,
+        *,
+        max_usd: Decimal | None = None,
+    ) -> None:
+        """Have a cheaper model go through the sections, and report to the desk. It can't reach the
+        loan book. Raises if it couldn't be done. Coming back without a report is a failure too."""
         ...
 
 

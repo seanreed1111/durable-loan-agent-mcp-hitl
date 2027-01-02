@@ -30,8 +30,11 @@ from loan_desk.agent.job_state import (
 )
 from loan_desk.agent.memory import NewNote, Note
 from loan_desk.agent.prompts import reminder
+from loan_desk.agent.reading_list import short_reading_list
+from loan_desk.agent.router import OneModelRouter
 from loan_desk.agent.runner import AgentStopped, TryFailed
 from loan_desk.jobs.faults import Faults
+from loan_desk.jobs.first_look import FirstLooks
 from loan_desk.jobs.questions import FacilityChoice, Form, Question
 from loan_desk.loanbook import rules
 from loan_desk.loanbook.models import ChangeSet, Refused
@@ -39,12 +42,16 @@ from loan_desk.ports import (
     AgentRunner,
     CannotAsk,
     Filing,
+    FilingFacts,
     FilingTask,
     JobBook,
     JobFilings,
     JobRecord,
     JobRun,
+    ModelRouter,
     NotFinished,
+    PassedOn,
+    Screener,
     Step,
 )
 
@@ -58,6 +65,7 @@ LONGEST_REMINDER = 9_500
 _ROOM_FOR_ITS_BEGINNING = LONGEST_REMINDER - SHORTEST_MAX_LENGTH - 2
 # How many characters of each reason for a rejection. The first number with which they all fit.
 _REASONS_IN_IT = (2_000, 1_000, 500, 250, 100)
+_LONGEST_READING_LIST = 2_500  # of the characters in a reminder
 _BEYOND_16_BITS = re.compile("[\U00010000-\U0010ffff]")
 
 logger = structlog.get_logger()
@@ -93,6 +101,15 @@ class GoneThrough:
 
 
 @dataclass(frozen=True)
+class Routing:
+    """Which model does what. By default one does everything."""
+
+    router: ModelRouter = field(default_factory=OneModelRouter)
+    screener: Screener | None = None  # without one, nothing gets a first look
+    screen_stop_tokens: int = 90_000
+
+
+@dataclass(frozen=True)
 class FilingLoop:
     agent: AgentRunner
     book: JobBook
@@ -102,6 +119,7 @@ class FilingLoop:
     stop_after: float = STOP_AFTER_SECONDS
     skips_checkpoints: bool = False  # for the kill benchmark
     faults: Faults | None = None
+    routing: Routing = field(default_factory=Routing)
     # Filings that an earlier run found to change nothing, if this one has to look for itself.
     _in_doubt: set[str] = field(default_factory=set)
     _still_true: dict[UUID, bool] = field(default_factory=dict)  # of each answer, in this run
@@ -238,13 +256,23 @@ class FilingLoop:
                 f"The agent didn't finish {name} in {self.max_attempts} tries. "
                 f"The last one: {step.problem or 'its worker was stopped.'}"
             )
+        redo = render_redo(run, name, now.everything)
+        facts: FilingFacts | None = None
+        passed_on: PassedOn | None = None
+        # What is to be done again is listed already, line by line.
+        if redo is None and self.routing.screener is not None:
+            facts, passed_on = await self._first_looks(self.routing.screener).at(run, filing)
+            now = await self._look(run)  # that can have taken a while
         max_usd = await self.record.usd_left(name)
         session = await self.record.begin(name, step.attempts + 1)
+        route = self.routing.router.route("filing" if redo is None else "redo", facts)
+        if route is not None:
+            await self.record.take_route(name, route, passed_on)
         steps = [
             s.model_copy(update={"state": "running"}) if s.document_id == name else s
             for s in now.steps
         ]
-        checkpoint = _LoanBookCheckpoint(self, run, filings, filing)
+        checkpoint = _LoanBookCheckpoint(self, run, filings, filing, passed_on)
         task = FilingTask(
             run=run,
             filing=filing,
@@ -252,7 +280,9 @@ class FilingLoop:
             job_state=render_job_state(filings, steps, now.own, name, now.forms, now.notes),
             problem=step.problem,
             is_first_try=step.attempts == 0,
-            redo=render_redo(run, name, now.everything),
+            redo=redo,
+            route=route,
+            passed_on=passed_on,
         )
         try:
             async with asyncio.timeout(self.stop_after):
@@ -273,6 +303,17 @@ class FilingLoop:
             logger.warning("try_failed", job_id=str(run.job_id), document_id=name, problem=problem)
             await self.record.note_problem(name, problem)
 
+    def _first_looks(self, screener: Screener) -> FirstLooks:
+        return FirstLooks(
+            screener,
+            self.routing.router,
+            self.book,
+            self.filings,
+            self.record,
+            stop_tokens=self.routing.screen_stop_tokens,
+            stop_after=self.stop_after,
+        )
+
 
 def is_of(run: JobRun, change_set: ChangeSet) -> bool:
     """Anybody can use a job's id for a proposal, so the person counts too."""
@@ -291,13 +332,19 @@ class _LoanBookCheckpoint:
     """A Checkpoint for one filing. It believes the loan book and not the agent."""
 
     def __init__(
-        self, loop: FilingLoop, run: JobRun, filings: Sequence[Filing], filing: Filing
+        self,
+        loop: FilingLoop,
+        run: JobRun,
+        filings: Sequence[Filing],
+        filing: Filing,
+        passed_on: PassedOn | None = None,
     ) -> None:
         self._loop = loop
         self._run = run
         self._filings = filings
         self._filing = filing
         self._current = filing.document_id
+        self._passed_on = passed_on
         self._has_asked = False
 
     async def why_not_propose(self, document_id: str) -> str | None:
@@ -317,13 +364,18 @@ class _LoanBookCheckpoint:
     async def job_state(self) -> str:
         now = await self._loop._look(self._run)
         begins = ""
+        to_read = (
+            None
+            if self._passed_on is None or self._current in now.submitted
+            else short_reading_list(self._passed_on, _LONGEST_READING_LIST)
+        )
         for longest_reason in _REASONS_IN_IT:
             redo = (
                 None
                 if self._current in now.submitted
                 else render_redo(self._run, self._current, now.everything, longest_reason)
             )
-            begins = reminder(self._run.loan_id, self._filing, self._what_next(now), redo)
+            begins = reminder(self._run.loan_id, self._filing, self._what_next(now), redo, to_read)
             if len(begins) <= _ROOM_FOR_ITS_BEGINNING:
                 break
         else:
