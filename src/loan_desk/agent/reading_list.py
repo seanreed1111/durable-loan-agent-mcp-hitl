@@ -89,7 +89,7 @@ def reasons(section: PassedSection, passed_on: PassedOn) -> Sequence[str]:
     if "differs" in section.flags:
         found.append(f"differs from {passed_on.compared_with}")
     if "amended_since" in section.flags:
-        found.append(f"was amended after {passed_on.compared_with}")
+        found.append(f"may have been amended after {passed_on.compared_with}")
     if "term_words" in section.flags:
         found.append(f"has the words of {', '.join(section.term_keys)}")
     return found

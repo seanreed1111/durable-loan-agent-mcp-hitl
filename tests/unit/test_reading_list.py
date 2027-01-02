@@ -51,7 +51,8 @@ def test_each_section_says_who_points_to_it() -> None:
     assert lines[start + 1 : start + 4] == [
         "- 1.1: the first look points to it for maturity_date; differs from old-copy",
         "- 2.1: the first look didn't read all of it",
-        "- 3.1: has redlines; was amended after old-copy; has the words of minimum_liquidity",
+        "- 3.1: has redlines; may have been amended after old-copy; has the words of "
+        "minimum_liquidity",
     ]
     assert lines[start + 4].startswith("old-copy has these sections and this filing doesn't: 6.1.")
     assert "Nobody has found anything in the others: 9.1, 9.2." in lines[start + 5]

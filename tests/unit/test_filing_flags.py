@@ -125,6 +125,10 @@ def test_a_new_copy_that_leaves_an_amendment_out_again_shows() -> None:
         ("See \u00a7 7.", "7.1 7.2"),
         ("Clause 7.2, and Section 8.1(b)", "7.2 8.1"),
         ("Annex II is replaced.", "annex-ii annex-ii/1"),
+        ("Section six point one is amended.", "6.1"),
+        ("Article Seven is deleted, and so is Section Eight.", "7.1 7.2 8.1"),
+        ("Sections six to eight are amended.", "6.1 7.1 7.2 8.1"),
+        ("Section Twenty-Seven is amended, and Section seventeen.", ""),
         ("Section 7.10 is amended, as is Section 78.", ""),
         ("The parties met on page 7.", ""),
     ],
@@ -134,6 +138,64 @@ def test_an_amendment_can_name_sections_in_many_ways(text: str, named: str) -> N
     copy = [section(section_id, f"Words of {section_id}.") for section_id in ids]
     found = flags(copy, copy, [section("2", text)])
     assert " ".join(i for i, why in found.items() if why) == named
+
+
+def headed(section_id: str, heading: str, text: str) -> Section:
+    return section(section_id, text).model_copy(update={"heading": heading})
+
+
+CASH = "The Borrower must keep $5,000,000 of cash on hand at each month end."
+WORDED = [
+    headed("1.1", "Section 1.1 Defined Terms", '"Cash Sweep" means a payment out of spare money.'),
+    headed("6.3", "Section 6.3 Cash on Hand", CASH),
+    headed("6.4", "Section 6.4 Debt", "Debt stays below 3.50 to 1.00 of EBITDA."),
+    headed("6.5", "Section 6.5 Fees", "A fee of 2.5% falls due on March 31, 2027."),
+    headed("7.1", "Section 7.1 Inspection of the Warehouses", "The Lender may look at them."),
+    headed("annex-i", "Annex I", "The offices of the parties."),
+    headed("annex-v", "ANNEX V", "The form of a notice."),
+]
+
+
+@pytest.mark.parametrize(
+    ("text", "named"),
+    [
+        ("The cash on hand covenant is amended by replacing $5,000,000 with $8,000,000.", "6.3"),
+        ("The covenant on cash that it has at hand is waived.", "6.3"),
+        ("What the Borrower has to keep goes up from $5,000,000.00 to $8,000,000.", "6.3"),
+        ("The Lender won't ask for warehouse inspections this year.", "7.1"),
+        ("The cap of 3.5:1 is now 4.00:1.00.", "6.4"),
+        ("What was 2.50 % is now 3%.", "6.5"),
+        ("March 31, 2027 becomes June 30, 2027.", "6.5"),
+        ('The definition of "Cash Sweep" is replaced.', "1.1"),
+        ('A 12" pipe, and the definition of \u201cCash Sweep,\u201d are left out.', "1.1"),
+        ("The Borrower (i) says so, (v) means it, and I agree.", ""),
+        ("A cap of 13.5 to 1, $5,000, 12.5% and March 3, 2027.", ""),
+    ],
+)
+def test_an_amendment_can_mean_a_section_without_its_number(text: str, named: str) -> None:
+    """Then a copy that says the old words again is a change back, and only the amendment in between
+    tells."""
+    found = _flag(WORDED, WORDED, [section("2", text)])
+    assert " ".join(s.section_id for s in found.sections if "amended_since" in s.flags) == named
+
+
+def test_an_amendment_that_crosses_the_old_words_out_counts_too() -> None:
+    crossed = Run(text="$5,000,000", mark="deleted")
+    amendment = [section("2", "It has to keep this much: ", crossed)]
+    assert flags(WORDED, WORDED, amendment)["6.3"] == ("amended_since",)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "The covenant on ready money is amended: eight million dollars in place of five.",
+        "The third covenant of the agreement is waived.",
+    ],
+)
+def test_what_an_amendment_says_in_no_known_way_isnt_flagged(text: str) -> None:
+    """What the program can't catch. If the next copy says the old words again, only a model can
+    notice. docs/model-routing-and-caching.md says so."""
+    assert flags(WORDED, WORDED, [section("2", text)])["6.3"] == ()
 
 
 def test_sections_with_the_same_number_are_kept_apart() -> None:

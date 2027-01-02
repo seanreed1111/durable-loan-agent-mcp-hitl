@@ -7,13 +7,17 @@ model says:
 - ``redline``: words in it are marked as deleted or inserted.
 - ``differs``: the filing is a full copy of the agreement, and the copy before it has this section
   with other words, or not at all.
-- ``amended_since``: a filing between the two copies names this section. The new copy may leave an
-  amendment out again, and then it says the same as the old copy.
+- ``amended_since``: a filing between the two copies may be about this section. It names its number
+  or its heading, or it has an amount, a rate, a date or a term in quotes that is in the section
+  too. The new copy may leave an amendment out again, and then it says the same as the old copy.
 - ``term_words``: it has the words of a tracked term.
 
 The rules are wide on purpose. A section too many costs a little reading, and one too few can cost a
-change. They can't be complete: a change in other words, in a filing that there is nothing to
-compare with, is left to the models.
+change. They can't be complete. These two are left to the models:
+
+- a change that doesn't name its term, in a filing that isn't a full copy.
+- a full copy that leaves an amendment out again, if that amendment says what it changes in none of
+  the ways above, as in "the covenant on ready money is waived".
 """
 
 import hashlib
@@ -54,6 +58,28 @@ _DOTTED = re.compile(r"(?<![\d.])\d+(?:\.\d+)+(?!\d)")
 _ATTACHMENT = re.compile(
     r"(?i:\b(exhibit|annex|appendix|schedule))\s+([A-Z](?:-\d+)?|[IVX]+|\d+(?:\.\d+)*)(?![\w.]*\w)"
 )
+_KINDS = frozenset({"section", "article", "clause", "paragraph", "exhibit", "annex", "schedule"})
+_NUMERAL = re.compile(r"\b(?:[IVXLC]{1,5}|[A-Z])\b", re.IGNORECASE)  # of an annex
+_MONTH = (
+    r"(?:January|February|March|April|May|June|July|August|September|October|November|December)"
+)
+_FIGURE = re.compile(
+    rf"\$ ?\d[\d,]*(?:\.\d+)?|\d+(?:\.\d+)? ?%|\d+(?:\.\d+)? ?(?:to|:) ?1(?:\.0+)?(?!\.?\d)"
+    rf"|{_MONTH} \d{{1,2}}, \d{{4}}"
+)
+_ZEROS = re.compile(r"(?:\.|(\.\d*[1-9]))0+(?!\d)")  # 3.50 is 3.5, and 1.00 is 1
+# Between any two quotes, so that a stray one doesn't hide those after it
+_IN_QUOTES = re.compile(r'(?="([^"]{2,80})")')
+_UNITS = (
+    "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven",
+    "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen",
+)  # fmt: skip
+_TENS = ("twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety")
+_IN_WORDS = {word: i for i, word in enumerate(_UNITS, start=1)} | {
+    word: 10 * i for i, word in enumerate(_TENS, start=2)
+}
+_SPELLED = rf"(?:(?:{'|'.join(_TENS)})(?:[\s-]+(?:{'|'.join(_UNITS[:9])}))?|{'|'.join(_UNITS)})\b"
+_SPELLED_OUT = re.compile(rf"\b{_SPELLED}(?:\s+point\s+{_SPELLED})*", re.IGNORECASE)
 _ROMAN = {"I": 1, "V": 5, "X": 10, "L": 50, "C": 100}
 _Number = tuple[int, ...]
 
@@ -84,8 +110,9 @@ def flag(
     amended: set[int] = set()
     if copy is not None:
         changed, gone = _compare(earlier[copy][1], sections)
-        between = [section.text for _, those in earlier[copy + 1 :] for section in those]
-        amended = _named_in(between, sections)
+        between = [section for _, those in earlier[copy + 1 :] for section in those]
+        texts = [text for section in between for text in (section.text, _with_redlines(section))]
+        amended = _named_in(texts, sections) | _spoken_of_in(texts, sections)
     return FilingFlags(
         fingerprint=_sha256(sections, terms),
         compared_with=None if copy is None else earlier[copy][0],
@@ -104,7 +131,7 @@ def _flag(
     differs: bool,
     is_amended: bool,
 ) -> FlaggedSection:
-    everything = "\n".join(full_text(runs) for runs in section.blocks)
+    everything = _with_redlines(section)
     stems = _stems(f"{section.heading}\n{everything}")
     term_keys = tuple(key for key, names in words.items() if any(name <= stems for name in names))
     flags: dict[Flag, bool] = {
@@ -119,6 +146,11 @@ def _flag(
         flags=tuple(name for name, is_set in flags.items() if is_set),
         term_keys=term_keys,
     )
+
+
+def _with_redlines(section: Section) -> str:
+    """Its text with the deleted words."""
+    return "\n".join(full_text(runs) for runs in section.blocks)
 
 
 def _compare(old: Sequence[Section], new: Sequence[Section]) -> tuple[set[int], Sequence[str]]:
@@ -212,7 +244,7 @@ def _named_in(texts: Iterable[str], sections: Sequence[Section]) -> set[int]:
     named: set[_Number] = set()
     ranges: list[tuple[_Number, _Number]] = []
     attachments: set[str] = set()
-    for text in texts:
+    for text in map(_in_digits, texts):
         named |= {_as_numbers(found) for found in _DOTTED.findall(text)}
         attachments |= {f"{kind}-{number}".casefold() for kind, number in _ATTACHMENT.findall(text)}
         for reference in _REFERENCE.findall(text):
@@ -236,6 +268,41 @@ def _named_in(texts: Iterable[str], sections: Sequence[Section]) -> set[int]:
     return found_here
 
 
+def _spoken_of_in(texts: Iterable[str], sections: Sequence[Section]) -> set[int]:
+    """Which of these sections the texts may be about without their number, by position: a paragraph
+    has all the telling words of the heading, or both have a figure or a term in quotes."""
+    paragraphs = [stems for text in texts for line in text.split("\n") if (stems := _stems(line))]
+    marks = {mark for text in texts for mark in _marks_in(text)}
+    found: set[int] = set()
+    for i, section in enumerate(sections):
+        heading = _telling_words(_NUMERAL.sub("", section.heading), _KINDS)
+        is_headed = section.section_id != PREAMBLE and bool(heading)
+        if (is_headed and any(heading <= paragraph for paragraph in paragraphs)) or (
+            marks & _marks_in(section.text)
+        ):
+            found.add(i)
+    return found
+
+
+def _marks_in(text: str) -> set[str]:
+    """Amounts, rates, ratios, dates and terms in quotes, each written in one way."""
+    found = _FIGURE.findall(plain := normalize(text)) + _IN_QUOTES.findall(plain)
+    return {
+        _ZEROS.sub(r"\1", re.sub(r"[\s,]|[.;]$", "", m)).replace(":", "to").casefold()
+        for m in found
+    }
+
+
+def _in_digits(text: str) -> str:
+    """With "six point two" as 6.2. Words that only look like a section's number do no harm."""
+
+    def digits(found: re.Match[str]) -> str:
+        parts = re.split(r"\s+point\s+", found[0].casefold())
+        return ".".join(str(sum(_IN_WORDS[w] for w in re.split(r"[\s-]+", p))) for p in parts)
+
+    return _SPELLED_OUT.sub(digits, text)
+
+
 def _as_numbers(number: str) -> _Number:
     """6.2 as (6, 2), and VI as (6,). Nothing if it is neither."""
     parts = number.split(".")
@@ -255,11 +322,16 @@ def _names_of(term: TermDefinition) -> Sequence[AbstractSet[str]]:
     the words of one of the two."""
     found: list[frozenset[str]] = []
     for name in (term.label, term.term_key.replace("_", " ").replace("-", " ")):
-        words = [word.casefold() for word in _WORD.findall(name)]
-        telling = [word for word in words if word not in _SAYS_LITTLE] or words
-        if telling:
-            found.append(frozenset(word[:_STEM_LENGTH] for word in telling))
+        if telling := _telling_words(name):
+            found.append(telling)
     return found
+
+
+def _telling_words(name: str, to_leave_out: AbstractSet[str] = frozenset()) -> frozenset[str]:
+    """The stems of the words that say what it is about, or of all if none does."""
+    words = [w for word in _WORD.findall(name) if (w := word.casefold()) not in to_leave_out]
+    telling = [word for word in words if word not in _SAYS_LITTLE] or words
+    return frozenset(word[:_STEM_LENGTH] for word in telling)
 
 
 def _stems(text: str) -> set[str]:

@@ -65,12 +65,17 @@ These sections are always passed on, whatever the cheaper model says ([`filings/
 |---|---|
 | `redline` | Words in the section are marked as deleted or inserted |
 | `differs` | The filing is a full copy of the agreement, and the full copy before it doesn't have this section with the same words |
-| `amended_since` | A filing between the two copies names the section, alone, in a list or in a range. The new copy may leave that amendment out again, and then it says the same as the old one |
+| `amended_since` | A filing between the two copies may be about the section. It gives its number, in digits or words, alone, in a list or in a range. Or it has all the telling words of its heading in one paragraph. Or it has an amount, a rate, a ratio, a date or a term in quotes that is in the section too. The new copy may leave that amendment out again, and then it says the same as the old one |
 | `term_words` | The section has the words of a tracked term, in any form that begins alike: "matures" counts for "maturity" |
 
 A filing is a full copy if it has at least half of the numbered sections of the first filing. Sections of the old copy that the new one doesn't have are listed for the main model too, because a term can be deleted with one.
 
-**What they can't catch:** a change in words that don't name the term, in a long filing that isn't a full copy, if the cheaper model misses it too. Nobody is told to read that section then. A test shows exactly this happening. It is why routing is off by default, and why the sections that were left out are shown to people.
+**What they can't catch.** In these two cases all depends on the cheaper model. If it misses the change too, nobody is told to read that section:
+
+- **A long filing that isn't a full copy changes something in words that don't name the term.** A test shows exactly this happening.
+- **A full copy leaves an amendment out again, and the program couldn't tell what that amendment was about.** An example is "The covenant on ready money is waived" for a section with the heading "Cash on Hand". The copy then says the same as the one before it, so nothing differs. If the section doesn't name a tracked term either, it gets no flag. A test shows that too.
+
+They are why routing is off by default, and why the sections that were left out are shown to people.
 
 ## When it goes wrong
 
