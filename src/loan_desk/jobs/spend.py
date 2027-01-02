@@ -25,7 +25,12 @@ class SpendLimitReached(Exception):
 
 
 async def record_use(
-    conn: AsyncConnection, job_id: UUID, attempt: int, source: ModelSource, use: ModelUse
+    conn: AsyncConnection,
+    job_id: UUID,
+    attempt: int,
+    source: ModelSource,
+    use: ModelUse,
+    route_id: UUID | None = None,
 ) -> None:
     """Safe to repeat for a reply, which has an id."""
     await conn.execute(
@@ -33,15 +38,21 @@ async def record_use(
             """
             INSERT INTO desk.model_usage
               (job_id, message_id, document_id, attempt, model_source, model, started_at, seconds,
-               input_tokens, output_tokens, cache_write_tokens, cache_read_tokens, usd)
+               input_tokens, output_tokens, cache_write_tokens, cache_read_tokens, usd, route_id)
             VALUES
               (:job_id, :message_id, :document_id, :attempt, :source, :model, :started_at,
                :seconds, :input_tokens, :output_tokens, :cache_write_tokens, :cache_read_tokens,
-               :usd)
+               :usd, :route_id)
             ON CONFLICT (job_id, message_id) DO NOTHING
             """
         ),
-        {"job_id": job_id, "attempt": attempt, "source": source, **use.model_dump()},
+        {
+            "job_id": job_id,
+            "attempt": attempt,
+            "source": source,
+            "route_id": route_id,
+            **use.model_dump(),
+        },
     )
 
 

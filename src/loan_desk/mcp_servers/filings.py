@@ -10,9 +10,10 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp_types import ToolAnnotations
 from pydantic import Field
 
+from loan_desk.loanbook.models import TermDefinition
 from loan_desk.mcp_servers.filing_text import as_it_reads, as_marked, compare, harmless, pages
 from loan_desk.mcp_servers.identity import ScopedServer
-from loan_desk.ports import AuditLog, Filing, FilingStore, Section
+from loan_desk.ports import AuditLog, Filing, FilingFlags, FilingStore, Section
 
 SECTIONS_PER_PAGE = 200
 MOST_HITS = 20
@@ -134,6 +135,14 @@ def filings_server(
     ) -> bool:
         """Whether a section says these words now. For the worker, never for the agent."""
         return await store.has_quote(loan_id, document_id, section_id, quote)
+
+    @server.tool(annotations=_READ_ONLY)
+    async def flag_sections(
+        loan_id: LoanId, document_id: DocumentId, terms: list[TermDefinition]
+    ) -> FilingFlags:
+        """Which sections may change one of these terms, by fixed rules. For the worker, never for
+        a model."""
+        return await store.flag_sections(loan_id, document_id, terms)
 
     return server
 

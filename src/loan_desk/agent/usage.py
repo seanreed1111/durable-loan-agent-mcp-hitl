@@ -32,7 +32,16 @@ class Price(NamedTuple):
 
 
 # From Anthropic's price list in December 2026. A test compares them with what the SDK charges.
-PRICES = {"claude-opus-5-5": Price(Decimal(4), Decimal(20), Decimal(5), Decimal("0.20"))}
+PRICES = {
+    "claude-opus-5-5": Price(Decimal(4), Decimal(20), Decimal(5), Decimal("0.20")),
+    "claude-sonnet-5-6": Price(Decimal(2), Decimal(10), Decimal("2.50"), Decimal("0.10")),
+    "claude-haiku-5-5": Price(Decimal("0.10"), Decimal("0.50"), Decimal("0.125"), Decimal("0.01")),
+}
+# What a request costs, the answer included, once its prompt is longer than that.
+LONG_PROMPT_TOKENS = 100_000
+LONG_PROMPT_PRICES = {
+    "claude-haiku-5-5": Price(Decimal("0.50"), Decimal("2.50"), Decimal("0.625"), Decimal("0.05")),
+}
 
 
 class Tokens(NamedTuple):
@@ -54,10 +63,16 @@ class Tokens(NamedTuple):
     def plus(self, other: "Tokens", times: int = 1) -> "Tokens":
         return Tokens(*(a + times * b for a, b in zip(self, other, strict=True)))
 
+    @property
+    def prompt(self) -> int:
+        return self.input + self.cache_write + self.cache_read
+
     def cost(self, model: str) -> Decimal:
-        """An unknown model counts as the dearest one, so that a limit is never missed."""
-        price = next((p for name, p in PRICES.items() if model.startswith(name)), None)
-        price = price or max(PRICES.values(), key=lambda p: p.output)
+        """Of one request. An unknown model counts as the dearest one, so that a limit is never
+        missed."""
+        prices = PRICES | (LONG_PROMPT_PRICES if self.prompt > LONG_PROMPT_TOKENS else {})
+        price = next((p for name, p in prices.items() if model.startswith(name)), None)
+        price = price or max(prices.values(), key=lambda p: p.output)
         return sum((n * p for n, p in zip(self, price, strict=True)), Decimal(0)) / 1_000_000
 
 

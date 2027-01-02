@@ -399,6 +399,8 @@ def _about(proposal: Proposal, token: str, form: FormData | None, *, has_ended: 
         if change_set.rework_no and change_set.lines
         else "",
     )
+    if proposal.first_look:
+        told += Markup("<p>{}</p>\n").format(printable(proposal.first_look.in_words()))
     if proposal.newer is not None:
         told += Markup(
             '<p>The agent has proposed something for this filing since. <a href="/proposals/{}">'

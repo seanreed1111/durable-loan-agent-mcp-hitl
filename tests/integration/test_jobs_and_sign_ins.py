@@ -74,7 +74,15 @@ async def test_no_token_is_kept_with_the_job(jobs: JobDesk) -> None:
     await jobs.work()
     kept = [
         str(dict(row))
-        for table in ("session_entries", "job_events", "jobs", "job_steps", "model_usage")
+        for table in (
+            "session_entries",
+            "job_events",
+            "jobs",
+            "job_steps",
+            "model_usage",
+            "model_routes",
+            "screenings",
+        )
         for row in await jobs.desk.rows(f"SELECT * FROM desk.{table}")
     ]
     kept += [str(dict(row)) for row in await jobs.desk.rows("SELECT * FROM audit.events")]

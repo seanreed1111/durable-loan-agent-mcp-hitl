@@ -21,6 +21,7 @@ from loan_desk.auth.scopes import ServerName
 from loan_desk.clock import SystemClock
 from loan_desk.db import database_url, open_engine
 from loan_desk.filings.load import load_filings, read_filings
+from loan_desk.jobs.filing_loop import Routing
 from loan_desk.jobs.queue import ProcrastinateQueue, work
 from loan_desk.jobs.reconciler import Reconciler
 from loan_desk.jobs.spend import SpendLimits
@@ -96,6 +97,7 @@ class JobDesk:
         self.limits = NEVER_REACHED
         self.max_attempts = 5
         self.skips_checkpoints = False
+        self.routing = Routing()
         self.agent: AgentRunner = desk.agent
         self.book: JobBook = desk.loan_book
         self.filings: JobFilings = desk.filings
@@ -205,6 +207,7 @@ class JobDesk:
             self.limits,
             max_attempts=self.max_attempts,
             skips_checkpoints=self.skips_checkpoints,
+            routing=self.routing,
         )
 
     async def work(self, *, waits: bool = False) -> None:

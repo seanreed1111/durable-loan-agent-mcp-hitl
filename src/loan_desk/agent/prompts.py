@@ -5,6 +5,7 @@ request repeats both, and the API charges far less for a start that it has just 
 that varies goes in here. It goes in the message for a filing, which comes after.
 """
 
+from loan_desk.agent.reading_list import reading_list
 from loan_desk.mcp_servers.filing_text import harmless
 from loan_desk.ports import Filing, FilingTask
 
@@ -100,11 +101,17 @@ def _again(redo: str) -> str:
     return f"Part of this filing has to be done again.\n{redo}"
 
 
-def reminder(loan_id: str, filing: Filing, what_next: str, redo: str | None) -> str:
+def reminder(
+    loan_id: str, filing: Filing, what_next: str, redo: str | None, to_read: str | None = None
+) -> str:
     """The message for a filing again, for an agent that is in the middle of it. Where the job
     stands comes after this."""
     parts = [f"You are working on this filing.\n{_about(loan_id, filing)}", what_next]
-    return "\n\n".join([*parts, _again(redo)] if redo else parts)
+    if redo:
+        parts.append(_again(redo))
+    if to_read:
+        parts.append(to_read)
+    return "\n\n".join(parts)
 
 
 def filing_prompt(task: FilingTask) -> str:
@@ -117,5 +124,7 @@ def filing_prompt(task: FilingTask) -> str:
         )
     if task.redo:
         parts.append(_again(task.redo))
+    if task.passed_on:
+        parts.append(reading_list(task.passed_on))
     parts.append(task.job_state)
     return "\n\n".join(parts)

@@ -26,11 +26,12 @@ from loan_desk.loanbook.models import (
     RefusalCode,
     Refused,
     SetStatus,
+    TermDefinition,
     TrackedTerms,
 )
 from loan_desk.mcp_servers.filing_text import as_written, in_every_text
 from loan_desk.mcp_servers.identity import EPOCH_HEADER, JOB_HEADER, LOAN_HEADER
-from loan_desk.ports import Filing, SignInNeeded, Token, TokenSource
+from loan_desk.ports import Filing, FilingFlags, SignInNeeded, Token, TokenSource
 
 
 class ToolCallFailed(Exception):
@@ -170,6 +171,21 @@ class McpFilings:
             quote=quote,
         )
         return bool(answer["result"])
+
+    async def flag_sections(
+        self, loan_id: str, document_id: str, terms: Sequence[TermDefinition]
+    ) -> FilingFlags:
+        answer = await _call(
+            self._url,
+            "filings",
+            self._tokens,
+            "flag_sections",
+            job_id=self._job_id,
+            loan_id=loan_id,
+            document_id=document_id,
+            terms=[term.model_dump(mode="json") for term in terms],
+        )
+        return FilingFlags.model_validate(answer)
 
 
 class _McpChangeSets:

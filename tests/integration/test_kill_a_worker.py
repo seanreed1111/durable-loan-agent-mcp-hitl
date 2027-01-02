@@ -224,6 +224,37 @@ async def _killed_and_finished(
     assert [_content(s) for s in found] == [_content(s) for s in clean]
 
 
+async def test_a_kill_during_a_first_look_repeats_only_that_one(
+    workers: Workers, model: Model
+) -> None:
+    """Right before the cheaper model hands in what it has found in the second filing."""
+    routing: dict[str, Any] = {"uses_model_routing": True, "screen_min_tokens": 1}
+    victim = await workers.start_first_and_hold_it(
+        "during_first_look", fault_document_id="amendment-1", **routing
+    )
+    jobs = workers.jobs
+    job = await jobs.started()
+    await workers.until(lambda: victim.has_said("held_by_a_fault"))
+    await workers.start_second(**routing)
+    await victim.kill()
+    done = await jobs.until(job, "waiting_for_person", "failed")
+    assert (done["problem"], done["waiting_for"]) == (None, ["approval"])
+    assert [f["attempts"] for f in done["filings"]] == [1, 1, 1]  # it costs the filing no try
+    looks = await jobs.desk.rows(
+        "SELECT r.document_id, s.outcome FROM desk.screenings s "
+        "JOIN desk.model_routes r USING (route_id) ORDER BY r.taken_at"
+    )
+    assert [tuple(row.values()) for row in looks] == [
+        ("credit-agreement", "reported"),
+        ("amendment-1", "begun"),
+        ("amendment-1", "reported"),
+        ("amendment-2", "reported"),
+    ]
+    found = await jobs.desk.loan_book.get_change_sets(LOAN)
+    clean = await jobs.desk.run_agent()
+    assert [_content(s) for s in found] == [_content(s) for s in clean]
+
+
 async def test_a_note_survives_the_worker_that_saved_it_and_is_there_once(
     workers: Workers, model: Model
 ) -> None:

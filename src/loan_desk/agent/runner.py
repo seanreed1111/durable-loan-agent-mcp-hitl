@@ -5,7 +5,8 @@ of a worker that was killed, if the caller says so. ``jobs/filing_loop.py`` goes
 filing, and decides by the loan book whether one is done, not by what the agent says.
 """
 
-from collections.abc import Callable, Sequence
+import re
+from collections.abc import Callable, Collection, Sequence
 from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -16,6 +17,7 @@ from claude_agent_sdk import (
     ClaudeAgentOptions,
     ClaudeSDKClient,
     ClaudeSDKError,
+    Message,
     MirrorErrorMessage,
     ResultMessage,
     SystemMessage,
@@ -25,19 +27,19 @@ from claude_agent_sdk import (
 from loan_desk.agent.launcher import MANAGED_SETTINGS
 from loan_desk.agent.options import (
     ALLOWED_TOOLS,
-    MODEL,
     ModelConnection,
     ServerUrls,
     agent_options,
 )
 from loan_desk.agent.prompts import filing_prompt
+from loan_desk.agent.router import OneModelRouter
 from loan_desk.agent.usage import UsageMeter
 from loan_desk.auth.oauth_apps import AGENT_TOKENS_LAST
-from loan_desk.auth.scopes import TOOL_SCOPES
+from loan_desk.auth.scopes import TOOL_SCOPES, ServerName
 from loan_desk.clock import SystemClock
 from loan_desk.jobs.faults import Faults, hooks_that_hold
 from loan_desk.loanbook.models import Actor
-from loan_desk.ports import Checkpoint, FilingTask, RunLog, TokenSource
+from loan_desk.ports import Checkpoint, FilingTask, ModelUse, RunLog, Token, TokenSource
 
 logger = structlog.get_logger()
 
@@ -53,6 +55,10 @@ class TryFailed(AgentStopped):
 class OutOfCredit(AgentStopped):
     """The model can't go on because of money: a limit, a used-up credit, or an error that may
     well be one. Whether to go on is for a person to say, so it isn't a failed try."""
+
+    def __init__(self, problem: str, *, may_be_something_else: bool = False) -> None:
+        super().__init__(problem)
+        self.may_be_something_else = may_be_something_else
 
 
 class SdkAgentRunner:
@@ -84,14 +90,13 @@ class SdkAgentRunner:
         *,
         max_usd: Decimal | None = None,
     ) -> str:
-        _check_computer()
+        check_computer()
         sign_in = self._sign_ins(task.run.actor)
         tokens = {
-            server: await sign_in.token(server, good_for=AGENT_TOKENS_LAST)
-            for server in TOOL_SCOPES
+            server: await token_for(sign_in, server, task.run.actor) for server in TOOL_SCOPES
         }
-        if any(token.actor.subject != task.run.actor.subject for token in tokens.values()):
-            raise AgentStopped("The agent's sign-in isn't of the person whose job this is.")
+        route = task.route or OneModelRouter().route("filing")
+        assert route is not None
         self._working_folder.mkdir(parents=True, exist_ok=True)
         with TemporaryDirectory(prefix="loan-desk-") as config_folder:
             options = agent_options(
@@ -107,17 +112,45 @@ class SdkAgentRunner:
                 compact_window=self._compact_window,
                 max_usd=max_usd,
                 hooks=hooks_that_hold(self._faults, task) if self._faults else None,
+                model_name=route.model,
+                effort=route.effort,
             )
-            said = await _hold_conversation(options, task, log)
-        return said
+            return await hold_conversation(
+                options,
+                filing_prompt(task),
+                task.filing.document_id,
+                route.model,
+                ALLOWED_TOOLS,
+                log,
+            )
 
 
-async def _hold_conversation(options: ClaudeAgentOptions, task: FilingTask, log: RunLog) -> str:
+async def token_for(sign_in: TokenSource, server: ServerName, person: Actor) -> Token:
+    """One that lasts as long as a try at a filing can take."""
+    token = await sign_in.token(server, good_for=AGENT_TOKENS_LAST)
+    if token.actor.subject != person.subject:
+        raise AgentStopped("The agent's sign-in isn't of the person whose job this is.")
+    return token
+
+
+async def hold_conversation(
+    options: ClaudeAgentOptions,
+    prompt: str,
+    document_id: str,
+    model: str,
+    tools: Collection[str],
+    log: RunLog,
+    *,
+    on_use: Callable[[ModelUse], None] = lambda _: None,
+    on_message: Callable[[Message], None] = lambda _: None,
+) -> str:
+    """One message, and all that the model does about it. ``on_use`` hears of every reply, and can
+    raise to stop it there. ``on_message`` hears of everything that the model says and is sent."""
     try:
         client = await _open(options)
         try:
-            await client.query(filing_prompt(task))
-            return await _finish_turn(client, task.filing.document_id, log)
+            await client.query(prompt)
+            return await _finish_turn(client, document_id, model, tools, log, on_use, on_message)
         finally:
             await client.disconnect()
     except ClaudeSDKError as error:
@@ -140,29 +173,47 @@ async def _open(options: ClaudeAgentOptions) -> ClaudeSDKClient:
     return client
 
 
-async def _finish_turn(client: ClaudeSDKClient, document_id: str, log: RunLog) -> str:
+async def _finish_turn(
+    client: ClaudeSDKClient,
+    document_id: str,
+    model: str,
+    tools: Collection[str],
+    log: RunLog,
+    on_use: Callable[[ModelUse], None],
+    on_message: Callable[[Message], None],
+) -> str:
     """Wait for the end of the turn, and return the last thing the agent said."""
     said = ""
-    meter = UsageMeter(MODEL, SystemClock())
+    meter = UsageMeter(model, SystemClock())
     async for message in client.receive_response():
+        on_message(message)
         if use := meter.read(message, document_id):
-            if not use.model.startswith(MODEL):
-                logger.warning("another_model_answered", expected=MODEL, answered=use.model)
+            if not use.model.startswith(model):
+                logger.warning("another_model_answered", expected=model, answered=use.model)
             await log.model_used(use)
+            on_use(use)
         if isinstance(message, MirrorErrorMessage):
             # The stored conversation has a hole now. This one goes on, but nobody should resume it.
             logger.warning("transcript_not_saved", document_id=document_id, problem=message.error)
             await log.forget_session()
         elif isinstance(message, SystemMessage) and message.subtype == "init":
-            _check_tools(message.data.get("tools", []))
+            _check_tools(message.data.get("tools", []), tools)
         elif isinstance(message, AssistantMessage):
             said = "\n".join(b.text for b in message.content if isinstance(b, TextBlock)) or said
         elif isinstance(message, ResultMessage) and message.is_error:
-            problem = OutOfCredit if _is_about_money(message) else TryFailed
             reason = message.result or "; ".join(message.errors or []) or said or "no reason given"
             kind = "" if message.subtype == "success" else f" ({message.subtype})"
-            raise problem(f"The agent stopped on {document_id}{kind}: {reason}")
+            problem = f"The agent stopped on {document_id}{kind}: {reason}"
+            if _is_about_money(message):
+                is_unclear = message.api_error_status == 400 and not _SAYS_MONEY.search(reason)
+                raise OutOfCredit(problem, may_be_something_else=is_unclear)
+            raise TryFailed(problem)
     return said
+
+
+_SAYS_MONEY = re.compile(
+    r"credit|billing|balance|spend|limit|quota|usage|pa(?:y|id)", re.IGNORECASE
+)
 
 
 def _is_about_money(result: ResultMessage) -> bool:
@@ -173,7 +224,7 @@ def _is_about_money(result: ResultMessage) -> bool:
     )
 
 
-def _check_computer() -> None:
+def check_computer() -> None:
     for place in MANAGED_SETTINGS:
         if place.exists():
             raise AgentStopped(
@@ -182,9 +233,9 @@ def _check_computer() -> None:
             )
 
 
-def _check_tools(tools: Sequence[str]) -> None:
+def _check_tools(tools: Sequence[str], allowed: Collection[str]) -> None:
     """The agent must have exactly the tools it is meant to have, or it doesn't start."""
-    if missing := set(ALLOWED_TOOLS) - set(tools):
+    if missing := set(allowed) - set(tools):
         raise AgentStopped(f"The agent can't reach these tools: {', '.join(sorted(missing))}")
-    if extra := set(tools) - set(ALLOWED_TOOLS):
+    if extra := set(tools) - set(allowed):
         raise AgentStopped(f"The agent has tools it shouldn't have: {', '.join(sorted(extra))}")

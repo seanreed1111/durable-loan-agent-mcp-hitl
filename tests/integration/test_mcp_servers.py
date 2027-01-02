@@ -90,7 +90,7 @@ async def test_every_tool_is_either_allowed_or_hidden(servers: ServerUrls) -> No
             assert tool.description
             assert tool.annotations is not None
             is_reading = tool.name.startswith(
-                ("get_", "list_", "read_", "search_", "compare_", "has_")
+                ("get_", "list_", "read_", "search_", "compare_", "has_", "flag_")
             )
             assert tool.annotations.read_only_hint is is_reading
     assert offered == set(ALLOWED_TOOLS) | set(HIDDEN_TOOLS)

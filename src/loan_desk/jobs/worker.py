@@ -20,7 +20,7 @@ from loan_desk.auth.verifier import KeycloakRefuses, KeycloakUnreachable
 from loan_desk.jobs.decisions import has_decision_since
 from loan_desk.jobs.events import add_event, events_after
 from loan_desk.jobs.faults import Faults
-from loan_desk.jobs.filing_loop import MAX_ATTEMPTS, FilingLoop
+from loan_desk.jobs.filing_loop import MAX_ATTEMPTS, FilingLoop, Routing
 from loan_desk.jobs.forms import has_answer_since
 from loan_desk.jobs.sign_ins import has_signed_in_since, has_signed_out
 from loan_desk.jobs.spend import SpendLimitReached, SpendLimits
@@ -77,6 +77,7 @@ class JobWorker:
         max_attempts: int = MAX_ATTEMPTS,
         skips_checkpoints: bool = False,
         faults: Faults | None = None,
+        routing: Routing | None = None,
     ) -> None:
         self._engine = engine
         self._queue = queue
@@ -87,6 +88,7 @@ class JobWorker:
         self._max_attempts = max_attempts
         self._skips_checkpoints = skips_checkpoints
         self._faults = faults
+        self._routing = routing or Routing()
 
     async def run(self, job_id: UUID) -> None:
         log = logger.bind(job_id=str(job_id))
@@ -259,6 +261,7 @@ class JobWorker:
             max_attempts=self._max_attempts,
             skips_checkpoints=self._skips_checkpoints,
             faults=self._faults,
+            routing=self._routing,
         )
         gone_through = await loop.run(run)
         waiting_for: list[WaitingFor] = []

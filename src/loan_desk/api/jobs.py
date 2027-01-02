@@ -21,6 +21,7 @@ from loan_desk.api.session import Session, SignedIn, signed_in
 from loan_desk.jobs.control import cancel_job, check_is_theirs, resume_job, start_job
 from loan_desk.jobs.events import JobEvent, events_after
 from loan_desk.jobs.forms import open_questions
+from loan_desk.jobs.model_routes import FirstLookNote, first_looks_of
 from loan_desk.jobs.states import Job, JobState, NoSuchJob, WaitingFor, find_job
 from loan_desk.jobs.steps import load_steps
 from loan_desk.loanbook.models import Id, NotWritten
@@ -45,6 +46,11 @@ class FilingProgress(BaseModel):
     changes: int | None = Field(description="How many changes the agent proposed.")
     attempts: int = Field(description="Tries so far. A worker that was killed used one up.")
     problem: str | None = Field(description="Why the last try didn't finish it.")
+    first_look: FirstLookNote | None = Field(
+        default=None,
+        description="If a cheaper model went through this filing first: its name, the sections "
+        "that the agent was told to read, and those that were left out or are gone.",
+    )
 
 
 class OpenQuestion(BaseModel):
@@ -221,12 +227,15 @@ async def _view_on(conn: AsyncConnection, desk: Desk, job_id: UUID) -> JobView:
         if event.kind in ("filing_submitted", "filing_reopened")
     }
     again = {document_id for document_id, is_open in was_done.items() if is_open}
+    looks = await first_looks_of(conn, job_id)
     return JobView(
         **job.model_dump(include=_SHOWN),
         started_by=job.started_by_name,
         started_by_id=job.started_by,
         filings=[
-            progress(step, is_again=step.document_id in again)
+            progress(step, is_again=step.document_id in again).model_copy(
+                update={"first_look": looks.get(step.document_id)}
+            )
             for step in await load_steps(conn, job_id)
         ],
         not_written=events[-1].details.get("not_written", ()),

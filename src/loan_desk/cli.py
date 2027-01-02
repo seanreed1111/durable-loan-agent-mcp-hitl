@@ -18,7 +18,9 @@ from sqlalchemy.exc import OperationalError, ProgrammingError
 
 from loan_desk import __version__, demo
 from loan_desk.agent.options import ModelConnection, ServerUrls
+from loan_desk.agent.router import router_of
 from loan_desk.agent.runner import AgentStopped, SdkAgentRunner
+from loan_desk.agent.screening import SdkScreener
 from loan_desk.agent.scripted import ScriptedModel, read_script
 from loan_desk.agent.scripted_api import ScriptedApi
 from loan_desk.api.app import serve_api
@@ -35,12 +37,13 @@ from loan_desk.filings.load import load_filings, read_filings
 from loan_desk.filings.parsing import UnreadableFiling
 from loan_desk.jobs.decisions import deliver, of_ended_jobs, store
 from loan_desk.jobs.faults import Faults
-from loan_desk.jobs.filing_loop import FilingLoop
+from loan_desk.jobs.filing_loop import FilingLoop, Routing
 from loan_desk.jobs.queue import ProcrastinateQueue, work
 from loan_desk.jobs.reconciler import Reconciler
 from loan_desk.jobs.sign_ins import find_person
 from loan_desk.jobs.spend import SpendLimits
 from loan_desk.jobs.steps import MemoryJobRecord
+from loan_desk.jobs.usage_show import show_usage, usage_of
 from loan_desk.jobs.worker import JobWorker
 from loan_desk.loan_file import read_loan_file
 from loan_desk.loanbook.models import Actor, ChangeSet, Decision, DecisionResult, Refused
@@ -114,6 +117,10 @@ async def audit_verify(settings: Settings, args: argparse.Namespace) -> None:
         show_check(await check_log(engine, args.expect_last_hash), args.expect_last_hash, print)
 
 
+async def usage_show(settings: Settings, args: argparse.Namespace) -> None:
+    show_usage(await usage_of(settings, args.job), print)
+
+
 class WrongPort(Exception):
     """People couldn't sign in there."""
 
@@ -167,6 +174,7 @@ async def run_worker(settings: Settings, model: ModelConnection) -> None:
             max_attempts=settings.step_max_attempts,
             skips_checkpoints=settings.skips_checkpoints,
             faults=faults,
+            routing=_routing(settings, model, settings.filings_url, sign_ins, faults),
         )
         reconciler = Reconciler(
             engine, queue, silent_after=silent_after, every=settings.seconds_between_looks
@@ -185,6 +193,26 @@ async def run_worker(settings: Settings, model: ModelConnection) -> None:
             finally:
                 looking.cancel()
                 await asyncio.gather(looking, return_exceptions=True)
+
+
+def _routing(
+    settings: Settings,
+    model: ModelConnection,
+    filings_url: str,
+    sign_ins: Callable[[Actor], TokenSource],
+    faults: Faults | None = None,
+) -> Routing:
+    router = router_of(settings)
+    if not settings.uses_model_routing:
+        return Routing(router)
+    screener = SdkScreener(
+        model,
+        filings_url,
+        sign_ins,
+        working_folder=settings.agent_folder,
+        faults=faults,
+    )
+    return Routing(router, screener, settings.screen_stop_tokens)
 
 
 @contextlib.contextmanager
@@ -247,6 +275,7 @@ async def _run_the_demo(
             McpFilings(filings, sign_in, job_id),
             MemoryJobRecord(),
             max_attempts=settings.step_max_attempts,
+            routing=_routing(settings, model, filings, lambda _: sign_in),
         )
         await demo.run_agent(loop, alice, loan_id, print)
 
@@ -364,6 +393,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="the last hash from an earlier check; fails if the log doesn't have it any more",
     )
     command.set_defaults(run=audit_verify)
+
+    usage = groups.add_parser("usage", help="which model did what in a job, and why")
+    usages = usage.add_subparsers(required=True, metavar="...")
+    command = usages.add_parser(
+        "show", help="each step of a job with its model, the reason and what it used"
+    )
+    command.add_argument("--job", type=UUID, metavar="ID", required=True, help="the job's id")
+    command.set_defaults(run=usage_show)
 
     filings = groups.add_parser("filings", help="loan filings as HTML files").add_subparsers(
         required=True, metavar="..."

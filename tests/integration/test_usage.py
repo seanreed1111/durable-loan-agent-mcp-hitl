@@ -1,5 +1,6 @@
 """What each reply cost adds up to what the Agent SDK says the session cost."""
 
+from collections.abc import Iterable
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -8,9 +9,10 @@ from uuid import uuid4
 import pytest
 from claude_agent_sdk import InMemorySessionStore, Message, ResultMessage, SystemMessage
 
+from loan_desk.agent import scripted_api
 from loan_desk.agent.options import MODEL
-from loan_desk.agent.scripted_api import ScriptedApi
-from loan_desk.agent.usage import UsageMeter
+from loan_desk.agent.scripted_api import ScriptedApi, say
+from loan_desk.agent.usage import PRICES, Tokens, UsageMeter
 from loan_desk.clock import SystemClock
 from loan_desk.ports import ModelUse
 from tests.integration.agent_support import FakeFilings, options_for, run
@@ -78,6 +80,42 @@ async def test_the_rows_add_up_with_a_compaction_and_with_a_resumed_session(
     assert (until_then[-1].message_id or "").startswith("compaction-")
     real = _total(first) - sum(u.usd for u in _measure(first) if (u.message_id or "")[:4] == "msg_")
     assert real <= until_then[-1].usd <= 2 * real
+
+
+@pytest.mark.parametrize(
+    "tokens",
+    [
+        Tokens(input=30_000, cache_write=30_000, cache_read=40_000, output=1_000),
+        Tokens(input=30_000, cache_write=30_000, cache_read=40_001, output=1_000),
+    ],
+    ids=["a prompt of 100,000", "one token more"],
+)
+@pytest.mark.parametrize("model", PRICES)
+async def test_every_price_is_the_sdks_price(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, model: str, tokens: Tokens
+) -> None:
+    """One of the models costs more once the prompt is over 100,000 tokens."""
+    real = scripted_api._events
+
+    def events(*arguments: Any) -> Iterable[dict[str, Any]]:
+        for event in real(*arguments):
+            if event["type"] == "message_start":
+                event["message"]["usage"] = {
+                    "input_tokens": tokens.input,
+                    "cache_creation_input_tokens": tokens.cache_write,
+                    "cache_read_input_tokens": tokens.cache_read,
+                    "output_tokens": 1,
+                }
+            elif event["type"] == "message_delta":
+                event["usage"] = {"output_tokens": tokens.output}
+            yield event
+
+    monkeypatch.setattr(scripted_api, "_events", events)
+    with ScriptedApi(lambda _: [say("done")]) as api:
+        async with FakeFilings().serve() as servers:
+            messages = await run(options_for(api.url, servers, tmp_path, model=model), "go")
+    assert len(api.requests) == 1
+    assert _total(messages) == tokens.cost(model).quantize(Decimal("0.000001"))
 
 
 def _is_compaction(message: Message) -> bool:

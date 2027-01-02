@@ -38,6 +38,7 @@ TOOL_SCOPES: Mapping[ServerName, Mapping[str, Scope]] = MappingProxyType(
                 "search_filings": "filings:read",
                 "compare_section": "filings:read",
                 "has_quote": "filings:read",
+                "flag_sections": "filings:read",
             }
         ),
         "loanbook": MappingProxyType(

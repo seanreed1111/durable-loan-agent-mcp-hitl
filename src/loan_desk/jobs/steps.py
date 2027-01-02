@@ -5,6 +5,7 @@ at the first step that isn't done, whatever happened to the one before it.
 """
 
 import datetime as dt
+import json
 from collections.abc import Collection, Sequence
 from decimal import Decimal
 from typing import cast
@@ -24,7 +25,16 @@ from loan_desk.jobs.spend import SpendLimits, record_use
 from loan_desk.jobs.states import Job, lock_job, storable
 from loan_desk.jobs.transactions import write
 from loan_desk.loanbook.models import ChangeSet
-from loan_desk.ports import CannotAsk, Filing, ModelUse, Session, Step
+from loan_desk.ports import (
+    CannotAsk,
+    Filing,
+    FirstLook,
+    ModelUse,
+    PassedOn,
+    Route,
+    Session,
+    Step,
+)
 
 # A model keeps the start of a conversation in its cache for five minutes. After that, resuming
 # costs more than starting again from the state of the job, and only the state is sure to be right.
@@ -88,6 +98,7 @@ class PostgresJobRecord:
         self._job = job
         self._limits = limits
         self._notes_from: dt.datetime | None = None  # older ones are forgotten
+        self._route_id: UUID | None = None  # what a model uses now counts as used on this one
         # The cast is for the type checker, which wants the Protocol's optional methods too.
         self.transcripts = cast(
             SessionStore, PostgresSessionStore(engine, job.job_id, job.lease_epoch)
@@ -167,8 +178,15 @@ class PostgresJobRecord:
         return Session(fresh, is_resumed=False)
 
     async def _is_warm(self, conn: AsyncConnection) -> bool:
+        """A first look is another conversation, with a cache of its own."""
         last = await conn.scalar(
-            text("SELECT max(started_at) FROM desk.model_usage WHERE job_id = :job_id"),
+            text(
+                """
+                SELECT max(u.started_at)
+                FROM desk.model_usage u LEFT JOIN desk.model_routes r USING (route_id)
+                WHERE u.job_id = :job_id AND r.step IS DISTINCT FROM 'first_look'
+                """
+            ),
             {"job_id": self._job.job_id},
         )
         return last is not None and self._limits.clock.now() - last < RESUMES_WITHIN
@@ -342,12 +360,150 @@ class PostgresJobRecord:
         kept = await write(self._engine, lambda conn: notes.notes_of(conn, self._job.job_id))
         return [n for n in kept if self._notes_from is None or n.saved_at >= self._notes_from]
 
+    async def take_route(
+        self, document_id: str, route: Route, passed_on: PassedOn | None = None
+    ) -> None:
+        route_id = uuid4()
+
+        async def take(conn: AsyncConnection) -> None:
+            await self._lock(conn)
+            await self._add_route(conn, route_id, document_id, route, passed_on)
+
+        await write(self._engine, take)
+        self._route_id = route_id
+
+    async def _add_route(
+        self,
+        conn: AsyncConnection,
+        route_id: UUID,
+        document_id: str,
+        route: Route,
+        passed_on: PassedOn | None = None,
+    ) -> None:
+        """Safe to repeat."""
+        await conn.execute(
+            text(
+                """
+                INSERT INTO desk.model_routes
+                  (route_id, job_id, document_id, attempt, step, model, effort, reason, passed_on)
+                VALUES
+                  (:route_id, :job_id, :document_id, :attempt, :step, :model, :effort, :reason,
+                   CAST(:passed_on AS jsonb))
+                ON CONFLICT (route_id) DO NOTHING
+                """
+            ),
+            {
+                "route_id": route_id,
+                "job_id": self._job.job_id,
+                "document_id": document_id,
+                "attempt": self._job.attempts + 1,
+                "passed_on": None if passed_on is None else passed_on.model_dump_json(),
+                **route.model_dump(),
+            },
+        )
+
+    async def begin_first_look(
+        self, document_id: str, route: Route, fingerprint: str, section_ids: Sequence[str]
+    ) -> UUID:
+        look_id = uuid4()
+
+        async def begin(conn: AsyncConnection) -> None:
+            await self._lock(conn)
+            await self._add_route(conn, look_id, document_id, route)
+            await conn.execute(
+                text(
+                    """
+                    INSERT INTO desk.screenings (route_id, fingerprint, section_ids)
+                    VALUES (:look_id, :fingerprint, :section_ids)
+                    ON CONFLICT (route_id) DO NOTHING
+                    """
+                ),
+                {
+                    "look_id": look_id,
+                    "fingerprint": fingerprint,
+                    "section_ids": list(section_ids),
+                },
+            )
+
+        await write(self._engine, begin)
+        self._route_id = look_id
+        return look_id
+
+    async def end_first_look(self, document_id: str, look: FirstLook) -> None:
+        async def end(conn: AsyncConnection) -> None:
+            await self._lock(conn)
+            problem = None if look.problem is None else storable(look.problem)
+            is_new = await conn.scalar(
+                text(
+                    """
+                    UPDATE desk.screenings
+                    SET outcome = :outcome, passages = CAST(:passages AS jsonb), unread = :unread,
+                        problem = :problem, ended_at = clock_timestamp()
+                    WHERE route_id = :look_id AND outcome = 'begun'
+                    RETURNING true
+                    """
+                ),
+                {
+                    "look_id": look.look_id,
+                    "outcome": look.outcome,
+                    "passages": json.dumps([p.model_dump() for p in look.passages]),
+                    "unread": list(look.unread),
+                    "problem": problem,
+                },
+            )
+            if is_new:
+                details = {"document_id": document_id, "sections": len(look.section_ids)}
+                if look.outcome == "failed":
+                    await add_event(
+                        conn, self._job.job_id, "first_look_failed", problem=problem, **details
+                    )
+                else:
+                    await add_event(
+                        conn,
+                        self._job.job_id,
+                        "first_look_done",
+                        passages=len(look.passages),
+                        **details,
+                    )
+
+        await write(self._engine, end)
+
+    async def first_looks(self, document_id: str) -> Sequence[FirstLook]:
+        """A run that skips checkpoints forgets what earlier ones have found, but not that they
+        were cut off, or a filing that brings the worker down would do so for ever."""
+
+        async def read(conn: AsyncConnection) -> Sequence[FirstLook]:
+            rows = await conn.execute(
+                text(
+                    """
+                    SELECT s.route_id AS look_id, s.fingerprint, s.section_ids, s.outcome,
+                           s.passages, s.unread, s.problem
+                    FROM desk.screenings s JOIN desk.model_routes r USING (route_id)
+                    WHERE r.job_id = :job_id AND r.document_id = :document_id
+                      AND (s.outcome = 'begun' OR CAST(:since AS timestamptz) IS NULL
+                           OR r.taken_at >= :since)
+                    ORDER BY r.taken_at, r.route_id
+                    """
+                ),
+                {
+                    "job_id": self._job.job_id,
+                    "document_id": document_id,
+                    "since": self._notes_from,
+                },
+            )
+            return [FirstLook.model_validate(dict(row)) for row in rows.mappings()]
+
+        return await write(self._engine, read)
+
     async def model_used(self, use: ModelUse) -> None:
         job_id, attempt = self._job.job_id, self._job.attempts + 1
+        route_id = self._route_id
         # Written down first, and also for a job that somebody else has by now: it has been used.
         await write(
             self._engine,
-            lambda conn: record_use(conn, job_id, attempt, self._limits.model_source, use),
+            lambda conn: record_use(
+                conn, job_id, attempt, self._limits.model_source, use, route_id
+            ),
         )
         await write(self._engine, lambda conn: self._limits.check(conn, job_id, use.document_id))
 
@@ -364,6 +520,7 @@ class MemoryJobRecord:
         self._steps: dict[str, Step] = {}
         self._session: UUID | None = None
         self._notes: dict[str, Note] = {}
+        self._looks: dict[str, list[FirstLook]] = {}
 
     async def plan(self, filings: Sequence[Filing]) -> None:
         ordered = {f.document_id: Step(document_id=f.document_id, state="pending") for f in filings}
@@ -391,6 +548,10 @@ class MemoryJobRecord:
     async def start_over(self, *, keep: Collection[str]) -> None:
         self._session = None
         self._notes.clear()
+        self._looks = {
+            name: [look for look in looks if look.outcome == "begun"]
+            for name, looks in self._looks.items()
+        }
         for document_id in self._steps.keys() - set(keep):
             self._change(
                 document_id, state="pending", problem=None, change_set_id=None, changes=None
@@ -428,6 +589,26 @@ class MemoryJobRecord:
 
     async def notes(self) -> Sequence[Note]:
         return list(self._notes.values())
+
+    async def take_route(
+        self, document_id: str, route: Route, passed_on: PassedOn | None = None
+    ) -> None: ...
+
+    async def begin_first_look(
+        self, document_id: str, route: Route, fingerprint: str, section_ids: Sequence[str]
+    ) -> UUID:
+        look = FirstLook(look_id=uuid4(), fingerprint=fingerprint, section_ids=tuple(section_ids))
+        self._looks.setdefault(document_id, []).append(look)
+        return look.look_id
+
+    async def end_first_look(self, document_id: str, look: FirstLook) -> None:
+        self._looks[document_id] = [
+            look if (each.look_id, each.outcome) == (look.look_id, "begun") else each
+            for each in self._looks[document_id]
+        ]
+
+    async def first_looks(self, document_id: str) -> Sequence[FirstLook]:
+        return list(self._looks.get(document_id, ()))
 
     async def model_used(self, use: ModelUse) -> None: ...
 

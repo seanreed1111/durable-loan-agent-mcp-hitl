@@ -271,7 +271,7 @@ def _job(job: JobView, session: Session, token: str) -> Markup:
         buttons += button("/cancel-job", "Cancel", token, fields={"job_id": str(job.job_id)})
     done = sum(filing.state == "submitted" for filing in job.filings)
     return Markup(
-        '<div class="job"><p><strong>{}</strong>: {}</p>\n{}{}'
+        '<div class="job"><p><strong>{}</strong>: {}</p>\n{}{}{}'
         '<p class="quiet">Started by {}, {}. Filings done: {} of {}. '
         '<a href="/jobs/{}">All about it, as JSON</a></p>\n{}</div>\n'
     ).format(
@@ -279,6 +279,7 @@ def _job(job: JobView, session: Session, token: str) -> Markup:
         _standing(job, session),
         Markup("<p>{}</p>\n").format(printable(job.problem)) if job.problem else _not_written(job),
         _questions(job),
+        _first_looks(job),
         printable(job.started_by),
         show_time(job.created_at),
         done,
@@ -294,6 +295,17 @@ def _questions(job: JobView) -> Markup:
             each.form_id, printable(each.document_id)
         )
         for each in job.open_questions
+    )
+
+
+def _first_looks(job: JobView) -> Markup:
+    """A filing that changes nothing has no proposal to look at, so this is where people see it."""
+    return Markup("").join(
+        Markup('<p class="quiet">{}: {}</p>\n').format(
+            printable(filing.document_id), printable(filing.first_look.in_words())
+        )
+        for filing in job.filings
+        if filing.first_look
     )
 
 
