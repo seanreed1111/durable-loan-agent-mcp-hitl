@@ -9,9 +9,12 @@ from typing import Any
 from pydantic import AwareDatetime, BaseModel, ConfigDict
 
 from benchmarks.figures import expected_without_checkpoints, fit_p_value, wilson
+from benchmarks.kill_points import RandomKills
 from benchmarks.one_job import ARMS, Arm
+from benchmarks.prediction import predict
 from benchmarks.protocol import CONFIDENCE_OF_INTERVALS, FIT_IS_REJECTED_BELOW
 from benchmarks.results_file import Conditions, ResultsFile, Row
+from loan_desk.agent.scripted import Script
 from loan_desk.clock import show_time
 
 NAMES: dict[Arm, str] = {
@@ -44,6 +47,17 @@ class Group(BaseModel):
     seconds_to_go_on_p90: float | None
 
 
+class Surprise(BaseModel):
+    """A job that went otherwise than its kills alone say."""
+
+    model_config = ConfigDict(frozen=True)
+
+    arm: Arm
+    expected_kills: float
+    seed: int
+    what: str
+
+
 class Results(BaseModel):
     model_config = ConfigDict(frozen=True)
 
@@ -55,7 +69,8 @@ class Results(BaseModel):
     groups: tuple[Group, ...]
     fit_p_value: float
     fits_the_formula: bool
-    faults: dict[str, int]  # jobs that were run again, by reason
+    surprises: tuple[Surprise, ...]
+    faults: dict[str, int]  # jobs that were run again, by arm, rate and reason
     most_jobs_at_once: int
 
 
@@ -69,8 +84,35 @@ def wanted(conditions: Conditions) -> set[tuple[Arm, float, int]]:
     }
 
 
-def work_out(file: ResultsFile) -> Results:
-    """Raises NotFinished as long as a job is missing, so that nobody reads half a result."""
+def surprise_in(row: Row, script: Script) -> str | None:
+    """How a job differs from what its kills and the script alone say, or None if it doesn't."""
+    result = row.result
+    plan = RandomKills(
+        row.expected_kills, row.seed, clean_run=result.budget // 2, budget=result.budget
+    )
+    skips = row.arm == "without_checkpoints"
+    expected = predict(script, plan, result.budget, skips_checkpoints=skips)
+    kills = tuple((kill.request, kill.where, kill.tool) for kill in result.kills)
+    found = []
+    if result.is_completed != expected.is_completed:
+        found.append("it should " + ("" if expected.is_completed else "not ") + "have finished")
+    if result.requests != expected.requests:
+        found.append(f"{result.requests} requests and not {expected.requests}")
+    if kills != expected.kills:
+        found.append(
+            f"kills at {[k[0] for k in kills]} and not {[k[0] for k in expected.kills]}, "
+            "or in other places"
+        )
+    if result.summaries:
+        found.append(f"its conversation was shortened {result.summaries} times")
+    if not found:
+        return None
+    return "; ".join([*found, *result.problems])
+
+
+def work_out(file: ResultsFile, script: Script) -> Results:
+    """``script`` is the agent's. Raises NotFinished as long as a job is missing, so that nobody
+    reads half a result."""
     conditions = file.conditions
     if conditions is None:
         raise NotFinished(f"There is nothing in {file.path} yet.")
@@ -87,7 +129,8 @@ def work_out(file: ResultsFile) -> Results:
     )
     faults: dict[str, int] = {}
     for row in file.faults:
-        faults[row.fault] = faults.get(row.fault, 0) + 1
+        reason = f"{NAMES[row.arm]}, {row.expected_kills:g} kills expected: {row.fault}"
+        faults[reason] = faults.get(reason, 0) + 1
     ends = sorted(row.ended_at for row in file.rows)
     return Results(
         conditions=conditions,
@@ -98,6 +141,11 @@ def work_out(file: ResultsFile) -> Results:
         groups=tuple(groups),
         fit_p_value=p_value,
         fits_the_formula=p_value >= FIT_IS_REJECTED_BELOW,
+        surprises=tuple(
+            Surprise(arm=row.arm, expected_kills=row.expected_kills, seed=row.seed, what=what)
+            for row in file.rows
+            if (what := surprise_in(row, script))
+        ),
         faults=faults,
         most_jobs_at_once=max(row.at_once for row in file.rows),
     )
@@ -170,7 +218,8 @@ def as_markdown(results: Results) -> str:
         "- **Seconds to go on** are from a kill to the next model request. "
         f"{conditions.stalled_after_seconds} of them pass before a silent worker counts as dead. "
         "By default that is 60.",
-        f"- **The check:** all four counts without checkpoints together "
+        f"- **Each job against its own kills:** {_surprises(results)}",
+        f"- **The arithmetic:** all four counts without checkpoints together "
         f"{'fit' if results.fits_the_formula else 'do not fit'} the formula "
         f"(p = {results.fit_p_value:.2g}, and below {FIT_IS_REJECTED_BELOW} they wouldn't).",
         f"- **Ended wrong:** {_wrong(results)}",
@@ -206,6 +255,21 @@ def _wrong(results: Results) -> str:
         return "no job. Every one that didn't finish had run out of its budget."
     return ", ".join(f"{number} {name.lower()}" for name, number in wrong.items()) + (
         ". These had budget left, and ended with a wrong result or a failure."
+    )
+
+
+def _surprises(results: Results) -> str:
+    if not results.surprises:
+        return (
+            "every job took exactly the requests, and ended exactly as, its kills and the script "
+            "alone say."
+        )
+    listed = (
+        f"{NAMES[s.arm].lower()}, {s.expected_kills:g} kills expected, seed {s.seed}: {s.what}"
+        for s in results.surprises
+    )
+    return f"{len(results.surprises)} went otherwise. They count as they ended.\n  - " + (
+        "\n  - ".join(listed)
     )
 
 

@@ -133,7 +133,7 @@ async def run_job(
     ):
         with ScriptedApi(bench.answer_from_thread) as api:
             bench.worker_arguments = _worker_arguments(
-                settings, trial, folder, api.url, filings, loan_book
+                settings, trial, bench.folder, api.url, filings, loan_book
             )
             began = time.monotonic()
             try:
@@ -238,8 +238,10 @@ class _Bench:
     _killed_at: float | None = None
     _fault: BenchmarkFault | None = None
     _last_sign: float = field(default_factory=time.monotonic)
+    _is_over: bool = False
 
     def __post_init__(self) -> None:
+        self.folder = self.folder.resolve()  # Linux names a process's folder without links
         self._model = ScriptedModel(self.script, looks_up_terms_each_time=True)
         self._loop = asyncio.get_running_loop()
         self._one_at_a_time = asyncio.Lock()
@@ -337,6 +339,8 @@ class _Bench:
     # --- The workers --------------------------------------------------------------------
 
     async def start_worker(self) -> None:
+        if self._is_over:
+            return
         for name in ("agent", "tmp"):
             (self.folder / name).mkdir(parents=True, exist_ok=True)
         self._worker = await asyncio.create_subprocess_exec(
@@ -347,6 +351,8 @@ class _Bench:
             stderr=STDOUT,
         )
         self._reading.append(asyncio.create_task(self._keep_log(self._worker)))
+        if self._is_over:  # since a moment ago
+            self._worker.kill()
 
     async def _keep_log(self, worker: Process) -> None:
         assert worker.stdout is not None
@@ -404,6 +410,7 @@ class _Bench:
             raise BenchmarkFault(f"The kill at request {self._armed.request} never landed.")
 
     async def stop(self) -> None:
+        self._is_over = True  # a kill that is under way starts no new worker now
         if self._worker and self._worker.returncode is None:
             self._worker.kill()
             await self._worker.wait()

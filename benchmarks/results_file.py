@@ -9,7 +9,7 @@ import os
 from collections.abc import Sequence
 from pathlib import Path
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, ValidationError
+from pydantic import AwareDatetime, BaseModel, ConfigDict
 
 from benchmarks.one_job import Arm, JobResult
 
@@ -75,10 +75,8 @@ class ResultsFile:
             self._read()
 
     def _read(self) -> None:
-        raw = self.path.read_bytes()
-        lines = raw.decode().splitlines()
-        if lines and not raw.endswith(b"\n"):  # the computer stopped in the middle of it
-            lines.pop()
+        *lines, unfinished = self.path.read_bytes().split(b"\n")
+        if unfinished:  # the computer stopped in the middle of it
             self._write_again(lines)
         if not lines:
             return
@@ -89,14 +87,14 @@ class ResultsFile:
                     self.faults.append(FaultRow.model_validate_json(line))
                 else:
                     self.rows.append(Row.model_validate_json(line))
-        except ValidationError as error:
+        except ValueError as error:  # pydantic's and json's are of this kind as well
             raise WrongFile(f"{self.path} can't be read: {error}") from error
         if len({row.key for row in self.rows}) < len(self.rows):
             raise WrongFile(f"{self.path} has two results for the same job.")
 
-    def _write_again(self, lines: Sequence[str]) -> None:
+    def _write_again(self, lines: Sequence[bytes]) -> None:
         fresh = self.path.with_suffix(".tmp")
-        fresh.write_text("".join(f"{line}\n" for line in lines))
+        fresh.write_bytes(b"".join(line + b"\n" for line in lines))
         fresh.replace(self.path)
 
     def begin(self, conditions: Conditions) -> None:

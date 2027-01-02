@@ -154,7 +154,7 @@ class Settings(BaseSettings):
     skips_checkpoints: bool = Field(
         default=False,
         description="Has every run of a job begin again at the first filing, with nothing of what "
-        "an earlier run has done. What a person has decided or answered stays.",
+        "an earlier run has done. What a person has decided or answered stays. Tries stay counted.",
     )
 
     # For the tests that kill a worker or the job API. A fault holds it at one point, so the kill

@@ -17,6 +17,7 @@ from benchmarks.databases import Databases, open_databases
 from benchmarks.fictional_loan import read_answers, read_loan, read_loan_script
 from benchmarks.kill_points import KillPlan, KillPoint, NoKills, RandomKills, TheseKills, Where
 from benchmarks.one_job import BenchmarkFault, JobResult, Kill, Trial, run_job
+from benchmarks.prediction import predict
 from benchmarks.protocol import BUDGET, CLEAN_RUN, TRIAL_SEEDS
 from loan_desk.agent.scripted import Script
 from loan_desk.loanbook.values import MaturityValue
@@ -79,40 +80,27 @@ async def test_a_job_without_a_kill_is_the_same_in_both_arms(bench: Bench) -> No
         assert (result.requests, result.kills, result.summaries) == (CLEAN_RUN, (), 0)
 
 
-async def test_three_seeds_of_each_arm_end_as_their_draws_say(bench: Bench) -> None:
-    """Every kill that was drawn has landed, and the same seed has the same kill points. Without
-    checkpoints, the draws alone say how a job ends. With them, its result is right."""
+async def test_three_seeds_of_each_arm_end_as_their_kills_say(bench: Bench) -> None:
+    """Every kill that was drawn has landed where it should, and every job took exactly the requests
+    that its kills come to. With checkpoints, all of them end right."""
     plans = [RandomKills(4, seed, clean_run=CLEAN_RUN, budget=BUDGET) for seed in TRIAL_SEEDS[:3]]
-    jobs = [
-        *(bench.run(plan) for plan in plans),
-        *(bench.run(plan, skips_checkpoints=True) for plan in plans),
-        bench.run(plans[0]),  # once more
-    ]
-    results = await asyncio.gather(*jobs)
-    for plan, result in zip([*plans, *plans, plans[0]], results, strict=True):
-        drawn = [request for request in range(1, result.requests + 1) if plan.at(request)]
-        assert [kill.request for kill in result.kills] == drawn
+    jobs = [(plan, skips) for skips in (False, True) for plan in plans]
+    jobs.append(jobs[0])  # the same one again
+    results = await asyncio.gather(
+        *(bench.run(plan, skips_checkpoints=skips) for plan, skips in jobs)
+    )
+    for (plan, skips), result in zip(jobs, results, strict=True):
+        expected = predict(read_loan_script(), plan, BUDGET, skips_checkpoints=skips)
+        assert tuple(_in_short(result.kills)) == expected.kills
+        assert result.requests == expected.requests
+        assert result.is_completed == expected.is_completed, result
+        assert result.ran_out_of_budget != expected.is_completed
         assert result.audit_log_is_intact
         assert result.has_no_duplicates
     for result in results[:3]:
-        assert result.is_completed, result
+        assert result.is_completed
         assert result.requests > CLEAN_RUN
-    for plan, result in zip(plans, results[3:6], strict=True):
-        finished_at = _finishes_at(plan)
-        assert result.is_completed == (finished_at is not None), result
-        assert result.requests == (finished_at or BUDGET)
-        assert result.ran_out_of_budget == (finished_at is None)
     assert _without_times(results[0]) == _without_times(results[6])
-
-
-def _finishes_at(plan: KillPlan) -> int | None:
-    """Without checkpoints: at the first request that ends a whole run without a kill."""
-    in_a_row = 0
-    for request in range(1, BUDGET + 1):
-        in_a_row = 0 if plan.at(request) else in_a_row + 1
-        if in_a_row == CLEAN_RUN:
-            return request
-    return None
 
 
 async def test_a_kill_lands_in_every_place_that_there_is(bench: Bench) -> None:
@@ -187,6 +175,25 @@ async def test_a_job_with_a_wrong_or_missing_change_isnt_finished(bench: Bench) 
         assert not result.is_right
         assert not result.is_completed
         assert "original-agreement has other changes than the answer" in result.problems
+
+
+async def test_no_worker_outlives_its_job(bench: Bench, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Here the benchmark stops in the moment between a kill and the next worker."""
+    started: list[int] = []
+    start = one_job._Bench.start_worker
+
+    async def stop_first(self: one_job._Bench) -> None:
+        if started:
+            await self.stop()
+        await start(self)
+        assert self._worker is not None
+        started.append(self._worker.pid)
+
+    monkeypatch.setattr(one_job._Bench, "start_worker", stop_first)
+    monkeypatch.setattr(one_job, "NOTHING_HAPPENED_FOR_SECONDS", 5)
+    with pytest.raises(BenchmarkFault, match="Nothing has happened"):
+        await bench.run(TheseKills(KillPoint(1, AT_THE_REQUEST)))
+    assert len(set(started)) == 1
 
 
 async def test_a_kill_that_never_lands_gives_no_result(
