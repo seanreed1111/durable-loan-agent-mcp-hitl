@@ -1,6 +1,6 @@
 """The numbers of kill-benchmark-protocol.md. They were fixed before the first counted run.
 
-``tests/benchmark/test_protocol.py`` holds this file against that one.
+``tests/unit/test_kill_benchmark_protocol.py`` holds this file against that one.
 """
 
 import hashlib

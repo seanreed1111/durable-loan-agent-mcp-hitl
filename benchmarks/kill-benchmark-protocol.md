@@ -54,7 +54,7 @@ A job that ends in any other way isn't finished, whatever the reason.
 
 100 seeds, 1 to 100, for each of the four rates in each arm: **800 jobs**. Expect an uncertainty of about 10 points either way. The number is fixed: nobody stops early or adds more because of what the numbers say.
 
-If the benchmark itself goes wrong, the job has no result and is run again with the same seed. That is a kill that doesn't land, a Postgres that stops, two minutes in which nothing happens, or a job that is taken from a worker that nobody has killed, because a busy or sleeping computer kept it silent for those 4 seconds. How often that happened, and why, is published with the results. A job that only ends badly is never run again.
+If the benchmark itself goes wrong, the job has no result and is run again with the same seed. That is a kill that doesn't land, a Postgres that stops, two minutes in which nothing happens, or a job that is taken from a worker that nobody has killed, because a busy or sleeping computer kept it silent for those 4 seconds. How often that happened, and why, is published with the results. A job that only ends badly is never run again. That includes one whose worker failed by itself, for whatever reason: nobody decides afterwards that it was only bad luck.
 
 The seeds from 10,001 on are for trying the benchmark out, and never count.
 
@@ -64,10 +64,13 @@ The seeds from 10,001 on are for trying the benchmark out, and never count.
 - Repeated work: how many more requests than 112 the finished jobs took.
 - Time to go on: from a kill to the next model request, with the 4 seconds above in it.
 - How many jobs ended with wrong proposals, duplicates or a broken audit log, apart from those that ran out of budget.
-- **One check on the benchmark itself.** Without checkpoints, the result is plain arithmetic. With n requests in a clean run and q as the chance that one request survives, a job finishes with the chance P = qⁿ (1 + n(1 − q)). That gives 90.9%, 73.2%, 39.9% and 8.5%. One test for all four rates together, at the 99% level, says whether the counts fit. If they don't, something is wrong with the benchmark, and the results say so at the top.
+- **Each job against its own kills.** The model is a script and the kills are drawn beforehand, so nothing about a job is left to chance, in either arm. From its kills and the script alone one can work out how many requests it takes, where each kill lands and whether it stays within its budget. [`prediction.py`](prediction.py) does that without running anything. Every job that went otherwise is listed with the results. It counts as it ended.
+- **One check on all of them together.** Without checkpoints, the chance to finish is a formula. With n requests in a clean run and q as the chance that one request survives, a job finishes with the chance P = qⁿ (1 + n(1 − q)). That gives 90.9%, 73.2%, 39.9% and 8.5%. One test for all four rates together, at the 99% level, says whether the counts fit. If they don't, something is wrong with the benchmark, and the results say so at the top. This check only sees large errors: if a rate were 5 points too low, it would notice about one time in four. The one before it sees every single job.
 
-The part that isn't arithmetic is whether a job that was picked up again ends with exactly the right result.
+So in both arms the kills decide how many jobs *can* finish. What the benchmark measures is whether the real programs do as well as that: whether a killed job really goes on where it should, never loses or doubles anything, and ends with exactly the right result, hundreds of times.
 
 ## Before these rules
 
 While the benchmark was being written, it ran a few jobs with kill points chosen by hand, to count the requests of a clean run and to see kills land, and 16 jobs with the seeds 10,001 and 10,002 of each rate. None of them changed a rule. The rates, the budget and the formula were in the plan before any of them.
+
+Then somebody who hadn't written the benchmark tried to break it, with more trial jobs. That added the check of each job against its own kills. To try that check, the arithmetic was also worked out once for the seeds 1 to 100, without running a job. It says that every job with checkpoints can stay within its budget, and that the counts without them can fit the formula. The rates, the budget and the seeds were fixed before that and stayed as they were.
