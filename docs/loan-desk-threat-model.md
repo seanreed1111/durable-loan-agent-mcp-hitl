@@ -1,6 +1,6 @@
 # Loan desk threat model
 
-What could go wrong on purpose, what stops it, and what nothing here stops. It describes the code as it is after phase 11. The last column of each table names tests that play the attack, and a test checks that those exist.
+What could go wrong on purpose, what stops it, and what nothing here stops. It describes the code as it is after phase 13. The last column of each table names tests that play the attack, and a test checks that those exist.
 
 - [What is worth protecting](#what-is-worth-protecting)
 - [Who is trusted with what](#who-is-trusted-with-what)
@@ -47,6 +47,15 @@ flowchart LR
 | The agent invents a change | A quote that isn't in the filing is refused | A real quote that is read wrongly, which the approver can catch. **A change that the agent misses** is harder: the page lists each filing that was recorded as changing nothing, but nobody has to confirm that | `tests/integration/test_proposals.py::test_a_bad_line_is_refused_and_nothing_is_saved` |
 | The agent quotes struck-out words as if they counted | Refused, but for a term that the filing removes. The page then says that the words are struck out | A way of striking out that the parser doesn't know. `desk filings inspect` finds those | `tests/integration/test_database_rights.py::test_only_a_removed_term_can_be_stored_with_a_quote_of_deleted_text` |
 | The agent poses as a person in its notes | Notes are marked as notes, and nothing in the program acts on one | The model can believe its own note | `tests/integration/test_long_conversations.py::test_a_note_that_poses_as_a_persons_answer_settles_nothing` |
+
+With [model routing](model-routing-and-caching.md) on, a cheaper model goes through long filings first. It may be tricked like any other:
+
+| Attack | What stops it | What is left | Played in |
+|---|---|---|---|
+| A filing talks the cheaper model into leaving a section out, so that nobody reads it | The program passes on every section that its own rules flag, whatever that model says | **A change that no rule flags,** because it doesn't name its term and there is no earlier full copy to compare with. The page of the proposal and the job name the sections that were left out, but nobody has to look at them | `tests/integration/test_model_routing.py::test_what_the_program_flags_survives_a_first_look_that_overlooks_everything`, `tests/integration/test_first_looks_in_a_job.py::test_people_see_what_was_left_out_of_a_filing_that_changes_nothing` |
+| It gets that model to say that it has read what it hasn't | The program goes by what the model was sent before it reported. A section that it didn't have in full is passed on | A model that was sent the words and overlooks them | `tests/integration/test_model_routing.py::test_a_section_that_it_only_pretends_to_have_read_isnt_left_out`, `tests/unit/test_screening_options.py::test_what_counts_as_read_is_what_it_had_when_it_reported` |
+| It uses that model to talk to the main one, or to a person | A report has only sections, terms and quotes, and each is looked up. What people are told of a failed one is in fixed words | The quote's section is passed on, and the main model reads the filing's words there, as it would without routing | `tests/unit/test_screening_options.py::test_it_has_no_field_for_words_of_the_models_own`, `tests/unit/test_first_look.py::test_what_people_are_told_has_no_words_of_the_model` |
+| It has that model propose something | It has no address of the loan book, no token for it and none of its tools | None known | `tests/integration/test_model_routing.py::test_it_cant_call_a_tool_of_the_loan_book`, `tests/unit/test_screening_options.py::test_it_has_no_way_to_the_loan_book` |
 
 ## Somebody who wants more than they may have
 
