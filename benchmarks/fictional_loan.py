@@ -19,7 +19,7 @@ from loan_desk.loanbook.values import TermValue
 
 ROOT = Path(__file__).parents[1]
 # The commit that AGENTS.md names as well. Move both together.
-DATA_COMMIT = "e2e873b1e5114467a37bc3591704cf051b48a29c"
+DATA_COMMIT = "d6e92ffd09ab2f21a727e14a10e9d67187f11ac0"
 DATA_REPO = "https://github.com/seanreed1111/rag-source-datasets"
 DATASET = "fictional-term-loan"
 DATA = ROOT / "data" / "rag"
