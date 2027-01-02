@@ -95,6 +95,7 @@ class JobDesk:
         self.queue: JobQueue = ProcrastinateQueue()
         self.limits = NEVER_REACHED
         self.max_attempts = 5
+        self.skips_checkpoints = False
         self.agent: AgentRunner = desk.agent
         self.book: JobBook = desk.loan_book
         self.filings: JobFilings = desk.filings
@@ -203,6 +204,7 @@ class JobDesk:
             lambda _: self.filings,
             self.limits,
             max_attempts=self.max_attempts,
+            skips_checkpoints=self.skips_checkpoints,
         )
 
     async def work(self, *, waits: bool = False) -> None:

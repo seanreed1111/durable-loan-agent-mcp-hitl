@@ -165,6 +165,7 @@ async def run_worker(settings: Settings, model: ModelConnection) -> None:
             lambda job: McpFilings(settings.filings_url, sign_ins(job.person), job.job_id),
             limits,
             max_attempts=settings.step_max_attempts,
+            skips_checkpoints=settings.skips_checkpoints,
             faults=faults,
         )
         reconciler = Reconciler(

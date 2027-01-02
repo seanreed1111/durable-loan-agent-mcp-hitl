@@ -63,9 +63,10 @@ asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 # `uv run pytest` is free, offline and needs no Docker. The integration tests start a real
 # Postgres in Docker: `uv run pytest -m integration`. The Compose test uses a running stack.
-addopts = "-ra --strict-markers -m 'not integration and not compose'"
+addopts = "-ra --strict-markers -m 'not integration and not compose and not benchmark'"
 markers = [
     "integration: needs Docker, for a real Postgres 18",
+    "benchmark: needs Docker and the invented loan: uv run python -m benchmarks.kill_benchmark fetch-loan",
     "compose: needs the whole Compose stack, see tests/e2e/test_start_poll_cancel.py",
 ]
 

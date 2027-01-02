@@ -400,6 +400,11 @@ class JobRecord(RunLog, Protocol):
         tries back."""
         ...
 
+    async def start_over(self, *, keep: Collection[str]) -> None:
+        """Forget what earlier runs have done: the conversation, the notes, and how far every filing
+        is that isn't in ``keep``. Their tries stay counted, and so do a person's answers."""
+        ...
+
     async def note_problem(self, document_id: str, problem: str) -> None:
         """This filing still has to be done, and why. It may have been done before."""
         ...

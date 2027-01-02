@@ -1,0 +1,134 @@
+# The invented loan of the kill benchmark: a credit agreement and twelve amendments. Its filings aren't
+# in this repo but in github.com/seanreed1111/rag-source-datasets, at the commit that AGENTS.md names.
+# `uv run python -m benchmarks.kill_benchmark fetch-loan` gets them. This file holds no loan terms.
+
+[loan]
+loan_id = "fictional-term-loan"
+borrower = "Granite Finch Logistics, Inc. (invented)"
+title = "2021 Credit Agreement"
+
+[[facilities]]
+facility_id = "term"
+name = "Term Loan"
+
+[[terms]]
+term_key = "maturity_date"
+label = "Maturity date"
+value_kind = "maturity"
+is_per_facility = true
+
+[[terms]]
+term_key = "applicable_margin"
+label = "Interest margin"
+value_kind = "rate_steps"
+is_per_facility = true
+
+[[terms]]
+term_key = "prepayment_premium"
+label = "Prepayment premium"
+value_kind = "percent_steps"
+is_per_facility = true
+
+[[terms]]
+term_key = "max_leverage_ratio"
+label = "Maximum total net leverage ratio"
+value_kind = "ratio_steps"
+is_per_facility = false
+
+[[terms]]
+term_key = "minimum_liquidity"
+label = "Minimum liquidity"
+value_kind = "tested_amount"
+is_per_facility = false
+
+[[terms]]
+term_key = "monthly_report_deadline"
+label = "Deadline for monthly reports"
+value_kind = "business_days"
+is_per_facility = false
+
+[[terms]]
+term_key = "administrative_agent"
+label = "Administrative agent"
+value_kind = "names"
+is_per_facility = false
+
+# In filing order. Paths are relative to this file.
+
+[[filings]]
+document_id = "original-agreement"
+title = "Credit Agreement"
+dated = 2021-03-15
+path = "../data/rag/fictional-term-loan/raw/2021-03-15-credit-agreement.htm"
+
+[[filings]]
+document_id = "first-amendment"
+title = "First Amendment"
+dated = 2021-11-12
+path = "../data/rag/fictional-term-loan/raw/2021-11-12-first-amendment.htm"
+
+[[filings]]
+document_id = "second-amendment"
+title = "Second Amendment"
+dated = 2022-05-20
+path = "../data/rag/fictional-term-loan/raw/2022-05-20-second-amendment.htm"
+
+[[filings]]
+document_id = "third-amendment"
+title = "Third Amendment and Limited Waiver"
+dated = 2022-10-07
+path = "../data/rag/fictional-term-loan/raw/2022-10-07-third-amendment.htm"
+
+[[filings]]
+document_id = "fourth-amendment"
+title = "Fourth Amendment"
+dated = 2023-03-31
+path = "../data/rag/fictional-term-loan/raw/2023-03-31-fourth-amendment.htm"
+
+[[filings]]
+document_id = "fifth-amendment"
+title = "Fifth Amendment"
+dated = 2023-09-15
+path = "../data/rag/fictional-term-loan/raw/2023-09-15-fifth-amendment.htm"
+
+[[filings]]
+document_id = "sixth-amendment"
+title = "Sixth Amendment"
+dated = 2024-02-28
+path = "../data/rag/fictional-term-loan/raw/2024-02-28-sixth-amendment.htm"
+
+[[filings]]
+document_id = "seventh-amendment"
+title = "Seventh Amendment and Agency Transfer"
+dated = 2024-06-14
+path = "../data/rag/fictional-term-loan/raw/2024-06-14-seventh-amendment.htm"
+
+[[filings]]
+document_id = "eighth-amendment"
+title = "Eighth Amendment"
+dated = 2024-11-22
+path = "../data/rag/fictional-term-loan/raw/2024-11-22-eighth-amendment.htm"
+
+[[filings]]
+document_id = "ninth-amendment"
+title = "Ninth Amendment"
+dated = 2025-04-30
+path = "../data/rag/fictional-term-loan/raw/2025-04-30-ninth-amendment.htm"
+
+[[filings]]
+document_id = "tenth-amendment"
+title = "Tenth Amendment"
+dated = 2025-09-12
+path = "../data/rag/fictional-term-loan/raw/2025-09-12-tenth-amendment.htm"
+
+[[filings]]
+document_id = "eleventh-amendment"
+title = "Eleventh Amendment"
+dated = 2026-02-20
+path = "../data/rag/fictional-term-loan/raw/2026-02-20-eleventh-amendment.htm"
+
+[[filings]]
+document_id = "twelfth-amendment"
+title = "Twelfth Amendment"
+dated = 2026-08-28
+path = "../data/rag/fictional-term-loan/raw/2026-08-28-twelfth-amendment.htm"

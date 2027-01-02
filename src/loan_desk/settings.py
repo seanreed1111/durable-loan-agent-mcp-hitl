@@ -150,6 +150,13 @@ class Settings(BaseSettings):
         default=5, ge=1, description="Tries at one filing before the job fails."
     )
 
+    # For the kill benchmark, which measures what the checkpoints are worth.
+    skips_checkpoints: bool = Field(
+        default=False,
+        description="Has every run of a job begin again at the first filing, with nothing of what "
+        "an earlier run has done. What a person has decided or answered stays. Tries stay counted.",
+    )
+
     # For the tests that kill a worker or the job API. A fault holds it at one point, so the kill
     # hits there.
     allows_fault_injection: bool = Field(

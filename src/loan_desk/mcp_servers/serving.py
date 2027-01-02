@@ -13,7 +13,7 @@ book at all. Only the loan book server's role can write a loan term.
 import asyncio
 import contextlib
 import socket
-from collections.abc import AsyncGenerator, Generator
+from collections.abc import AsyncGenerator, Callable, Generator
 from contextlib import asynccontextmanager
 from urllib.parse import urlsplit
 
@@ -32,6 +32,7 @@ from loan_desk.mcp_servers.filings import filings_server
 from loan_desk.mcp_servers.loanbook import loan_book_server
 from loan_desk.settings import Settings
 
+Wrap = Callable[[ASGIApp], ASGIApp]
 HOST = "127.0.0.1"  # nobody else can connect: this is plain HTTP, so a token could be read
 
 
@@ -87,10 +88,20 @@ def _verifier(settings: Settings, server: ServerName) -> KeycloakVerifier:
     return KeycloakVerifier(server, settings.sign_in_issuer, keys)
 
 
+def _as_it_is(app: ASGIApp) -> ASGIApp:
+    return app
+
+
 @asynccontextmanager
 async def serve_filings(
-    settings: Settings, port: int = 0, container_name: str | None = None
+    settings: Settings,
+    port: int = 0,
+    container_name: str | None = None,
+    *,
+    wrap: Wrap = _as_it_is,
 ) -> AsyncGenerator[str]:
+    """``wrap`` puts something around the whole server, such as what the kill benchmark listens
+    with."""
     async with open_engine(settings, "filings_app") as engine:
         store = PostgresFilingStore(engine)
         await store.list_filings("")  # so that a missing database shows up now, with a reason
@@ -101,7 +112,7 @@ async def serve_filings(
             PostgresAuditLog(engine),
         )
         app = server.app(_security("filings", container_name))
-        async with listen(app, port, container_name=container_name) as url:
+        async with listen(wrap(app), port, container_name=container_name) as url:
             yield url
 
 
@@ -124,8 +135,13 @@ async def open_loan_book(settings: Settings) -> AsyncGenerator[PostgresLoanBook]
 
 @asynccontextmanager
 async def serve_loan_book(
-    settings: Settings, port: int = 0, container_name: str | None = None
+    settings: Settings,
+    port: int = 0,
+    container_name: str | None = None,
+    *,
+    wrap: Wrap = _as_it_is,
 ) -> AsyncGenerator[str]:
+    """``wrap`` is as above."""
     async with (
         open_loan_book(settings) as loan_book,
         open_engine(settings, "loanbook_app") as engine,
@@ -138,5 +154,5 @@ async def serve_loan_book(
             PostgresAuditLog(engine),
         )
         app = server.app(_security("loanbook", container_name))
-        async with listen(app, port, container_name=container_name) as url:
+        async with listen(wrap(app), port, container_name=container_name) as url:
             yield url

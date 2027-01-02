@@ -1,0 +1,299 @@
+# What the scripted agent proposes for each filing of the invented loan in
+# github.com/seanreed1111/rag-source-datasets, datasets/fictional-term-loan. The kill benchmark runs it.
+# It makes no mistake on purpose. The right answers aren't taken from here but from that dataset's
+# test cases, and tests/benchmark/test_fictional_term_loan.py holds the two against each other.
+
+[[filings]]
+document_id = "original-agreement"
+
+[[filings.lines]]
+facility_id = "term"
+term_key = "maturity_date"
+new_value = { kind = "maturity", date = 2026-03-15 }
+effective_from = 2021-03-15
+source_section = "1.1"
+source_quote = '"Maturity Date" means, for the Term Loan, March 15, 2026.'
+agent_reason = "The agreement sets the first maturity date."
+
+[[filings.lines]]
+facility_id = "term"
+term_key = "applicable_margin"
+new_value = { kind = "rate_steps", steps = [
+  { starts = 2021-03-15, rate_type = "LIBOR", percent = "6.00" },
+] }
+effective_from = 2021-03-15
+source_section = "1.1"
+source_quote = '"Applicable Margin" means 6.00% per annum for LIBOR Loans.'
+agent_reason = "The agreement sets the first margin."
+
+[[filings.lines]]
+facility_id = "term"
+term_key = "prepayment_premium"
+new_value = { kind = "percent_steps", steps = [
+  { starts = 2021-03-15, ends = 2022-03-14, percent = "3.00" },
+  { starts = 2022-03-15, ends = 2023-03-14, percent = "2.00" },
+  { starts = 2023-03-15, percent = "0.00" },
+] }
+effective_from = 2021-03-15
+source_section = "2.6"
+source_quote = "(i) 3.00% of the amount prepaid from the Closing Date through March 14, 2022, (ii) 2.00% from March 15, 2022 through March 14, 2023, and (iii) 0.00% after that."
+agent_reason = "The premium falls in two steps and then ends."
+
+[[filings.lines]]
+facility_id = "all"
+term_key = "monthly_report_deadline"
+new_value = { kind = "business_days", days = 20 }
+effective_from = 2021-03-15
+source_section = "5.1"
+source_quote = "The Borrower will deliver to the Administrative Agent a monthly report within 20 Business Days after the end of each month."
+agent_reason = "The agreement sets the deadline for monthly reports."
+
+[[filings.lines]]
+facility_id = "all"
+term_key = "max_leverage_ratio"
+new_value = { kind = "ratio_steps", steps = [
+  { starts = 2021-03-15, ratio = "4.50" },
+] }
+effective_from = 2021-03-15
+source_section = "6.1"
+source_quote = "The Borrower will not permit the Total Net Leverage Ratio, as of the last day of any fiscal quarter, to be greater than 4.50 to 1.00."
+agent_reason = "The agreement sets the leverage covenant."
+
+[[filings.lines]]
+facility_id = "all"
+term_key = "minimum_liquidity"
+new_value = { kind = "tested_amount", amount = "6000000", test = "on the last day of each fiscal quarter" }
+effective_from = 2021-03-15
+source_section = "6.2"
+source_quote = "The Borrower will not permit Liquidity, as of the last day of any fiscal quarter, to be less than $6,000,000."
+agent_reason = "The agreement sets the liquidity covenant."
+
+[[filings.lines]]
+facility_id = "all"
+term_key = "administrative_agent"
+new_value = { kind = "names", names = ["Northgate Example Agency LLC"] }
+effective_from = 2021-03-15
+source_section = "9.1"
+source_quote = "The Lender appoints Northgate Example Agency LLC as the Administrative Agent."
+agent_reason = "The agreement names the first agent."
+
+[[filings]]
+document_id = "first-amendment"
+
+[[filings.lines]]
+facility_id = "term"
+term_key = "applicable_margin"
+new_value = { kind = "rate_steps", steps = [
+  { starts = 2021-11-12, ends = 2022-09-30, rate_type = "LIBOR", percent = "6.75" },
+  { starts = 2022-10-01, rate_type = "LIBOR", percent = "6.25" },
+] }
+effective_from = 2021-11-12
+source_section = "2"
+source_quote = '"Applicable Margin" means, for LIBOR Loans, (i) from November 12, 2021 through September 30, 2022, 6.75% per annum, and (ii) after that, 6.25% per annum.'
+agent_reason = "One amendment sets two margins, for two periods."
+
+[[filings]]
+document_id = "second-amendment"
+
+[[filings.lines]]
+facility_id = "all"
+term_key = "max_leverage_ratio"
+new_value = { kind = "ratio_steps", steps = [
+  { starts = 2022-06-30, ends = 2022-12-31, ratio = "5.25" },
+  { starts = 2023-01-01, ratio = "4.75" },
+] }
+effective_from = 2022-06-30
+source_section = "1"
+source_quote = "to be greater than (i) 5.25 to 1.00 from June 30, 2022 through December 31, 2022, and (ii) 4.75 to 1.00 after that."
+agent_reason = "The leverage covenant is relaxed, more until the end of 2022 and less after that."
+
+[[filings.lines]]
+facility_id = "all"
+term_key = "minimum_liquidity"
+new_value = { kind = "tested_amount", amount = "4000000", test = "on the last day of each fiscal quarter" }
+effective_from = 2022-06-30
+source_section = "2"
+source_quote = "From June 30, 2022, the amount in Section 6.2 of the Credit Agreement is reduced from $6,000,000 to $4,000,000."
+agent_reason = "The liquidity covenant is relaxed from June 30, 2022."
+
+[[filings]]
+document_id = "third-amendment"
+
+[[filings]]
+document_id = "fourth-amendment"
+
+[[filings.lines]]
+facility_id = "term"
+term_key = "applicable_margin"
+new_value = { kind = "rate_steps", steps = [
+  { starts = 2023-03-31, rate_type = "Term SOFR", percent = "6.40" },
+] }
+effective_from = 2023-03-31
+source_section = "1"
+source_quote = '"Applicable Margin" means, for Term SOFR Loans, 6.40% per annum.'
+agent_reason = "The loan moves from LIBOR to Term SOFR, with one margin instead of two."
+
+[[filings]]
+document_id = "fifth-amendment"
+
+[[filings.facilities]]
+facility_id = "delayed-draw"
+name = "Delayed Draw Term Loan"
+source_quote = 'the Borrower may draw a further term loan of up to $8,000,000 (the "Delayed Draw Term Loan")'
+
+[[filings.lines]]
+facility_id = "delayed-draw"
+term_key = "maturity_date"
+new_value = { kind = "maturity", date = 2026-09-15 }
+effective_from = 2023-09-15
+source_section = "2"
+source_quote = '"Maturity Date" means, for the Delayed Draw Term Loan, September 15, 2026.'
+agent_reason = "The new loan has a maturity date of its own."
+
+[[filings.lines]]
+facility_id = "delayed-draw"
+term_key = "applicable_margin"
+new_value = { kind = "rate_steps", steps = [
+  { starts = 2023-09-15, rate_type = "Term SOFR", percent = "7.10" },
+] }
+effective_from = 2023-09-15
+source_section = "2"
+source_quote = '"Applicable Margin" means, for the Delayed Draw Term Loan, 7.10% per annum for Term SOFR Loans.'
+agent_reason = "The new loan has a margin of its own."
+
+[[filings]]
+document_id = "sixth-amendment"
+
+[[filings.lines]]
+facility_id = "term"
+term_key = "maturity_date"
+new_value = { kind = "maturity", date = 2028-03-15 }
+effective_from = 2024-02-28
+source_section = "1"
+source_quote = 'From February 28, 2024, "Maturity Date" means, for the Term Loan, March 15, 2028.'
+agent_reason = "The term loan is extended by two years."
+
+[[filings.lines]]
+facility_id = "term"
+term_key = "prepayment_premium"
+new_value = { kind = "percent_steps", steps = [
+  { starts = 2024-02-28, ends = 2025-02-27, percent = "2.00" },
+  { starts = 2025-02-28, ends = 2026-02-27, percent = "1.00" },
+  { starts = 2026-02-28, percent = "0.00" },
+] }
+effective_from = 2024-02-28
+source_section = "2"
+source_quote = "It is (i) 2.00% of the amount prepaid from February 28, 2024 through February 27, 2025, (ii) 1.00% from February 28, 2025 through February 27, 2026, and (iii) 0.00% after that."
+agent_reason = "The premium had run out and starts again."
+
+[[filings]]
+document_id = "seventh-amendment"
+
+[[filings.lines]]
+facility_id = "all"
+term_key = "administrative_agent"
+new_value = { kind = "names", names = ["Willow Sample Trust Company"] }
+effective_from = 2024-06-14
+source_section = "1"
+source_quote = "From June 14, 2024, Willow Sample Trust Company is the Administrative Agent."
+agent_reason = "A new agent takes over."
+
+[[filings.lines]]
+facility_id = "all"
+term_key = "monthly_report_deadline"
+new_value = { kind = "business_days", days = 15 }
+effective_from = 2024-07-01
+source_section = "2"
+source_quote = "From July 1, 2024, the period in Section 5.1 of the Credit Agreement for the delivery of each monthly report is 15 Business Days instead of 20."
+agent_reason = "Monthly reports are due five business days earlier, from a later day than the rest."
+
+[[filings]]
+document_id = "eighth-amendment"
+
+[[filings.lines]]
+facility_id = "term"
+term_key = "applicable_margin"
+new_value = { kind = "rate_steps", steps = [
+  { starts = 2024-11-22, ends = 2025-06-30, rate_type = "Term SOFR", percent = "8.25", pik_percent = "2.00" },
+  { starts = 2025-07-01, rate_type = "Term SOFR", percent = "7.00" },
+] }
+effective_from = 2024-11-22
+source_section = "1"
+source_quote = '"Applicable Margin" means, for the Term Loan, (i) from November 22, 2024 through June 30, 2025, 8.25% per annum for Term SOFR Loans, of which 2.00% per annum is paid in kind by adding it to the principal, and (ii) after that, 7.00% per annum for Term SOFR Loans, all of it paid in cash.'
+agent_reason = "The margin rises, and part of it is added to the debt until June 30, 2025."
+
+[[filings]]
+document_id = "ninth-amendment"
+
+[[filings.lines]]
+facility_id = "all"
+term_key = "max_leverage_ratio"
+new_value = { kind = "removed" }
+effective_from = 2025-04-30
+source_section = "1"
+source_quote = "The Borrower will not permit the Total Net Leverage Ratio, as of the last day of any fiscal quarter, to be greater than 4.75 to 1.00."
+agent_reason = "The leverage covenant is struck out."
+
+[[filings.lines]]
+facility_id = "all"
+term_key = "minimum_liquidity"
+new_value = { kind = "tested_amount", amount = "7500000", test = "on the last day of each calendar month" }
+effective_from = 2025-04-30
+source_section = "6.2"
+source_quote = "The Borrower will not permit Liquidity, as of the last day of any calendar month, to be less than $7,500,000."
+agent_reason = "The liquidity covenant is higher, and tested every month."
+
+[[filings]]
+document_id = "tenth-amendment"
+
+[[filings.lines]]
+facility_id = "all"
+term_key = "minimum_liquidity"
+new_value = { kind = "tested_amount", amount = "5000000", test = "on the last day of each calendar month" }
+source_section = "1"
+source_quote = "the amount in Section 6.2 of the Credit Agreement is reduced to $5,000,000."
+agent_reason = "The covenant is relaxed once the Lender confirms that the new equity has arrived."
+
+[[filings]]
+document_id = "eleventh-amendment"
+
+[[filings.lines]]
+facility_id = "delayed-draw"
+term_key = "maturity_date"
+new_value = { kind = "maturity", date = 2028-03-15 }
+effective_from = 2026-02-20
+source_section = "2"
+source_quote = 'From February 20, 2026, "Maturity Date" means, for the Delayed Draw Term Loan, March 15, 2028.'
+agent_reason = "The second loan now matures together with the first."
+
+[[filings.lines]]
+facility_id = "all"
+term_key = "monthly_report_deadline"
+new_value = { kind = "business_days", days = 10 }
+effective_from = 2026-03-01
+source_section = "3"
+source_quote = "From March 1, 2026, each monthly report is due within 10 Business Days after the end of the month."
+agent_reason = "Monthly reports are due five business days earlier."
+
+[[filings]]
+document_id = "twelfth-amendment"
+
+[[filings.lines]]
+facility_id = "term"
+term_key = "maturity_date"
+new_value = { kind = "maturity", date = 2029-09-30 }
+effective_from = 2026-08-28
+source_section = "1"
+source_quote = 'From August 28, 2026, "Maturity Date" means, for the Term Loan, September 30, 2029.'
+agent_reason = "The term loan is extended again."
+
+[[filings.lines]]
+facility_id = "term"
+term_key = "applicable_margin"
+new_value = { kind = "rate_steps", steps = [
+  { starts = 2026-10-01, rate_type = "Term SOFR", percent = "6.50" },
+] }
+effective_from = 2026-10-01
+source_section = "1"
+source_quote = 'From October 1, 2026, "Applicable Margin" means, for the Term Loan, 6.50% per annum for Term SOFR Loans.'
+agent_reason = "The margin falls, from a later day than the extension."

@@ -110,8 +110,11 @@ def read_script(path: Path) -> Script:
 
 
 class ScriptedModel:
-    def __init__(self, *scripts: Script) -> None:
-        """Together they can have only one filing of each name."""
+    def __init__(self, *scripts: Script, looks_up_terms_each_time: bool = False) -> None:
+        """Together they can have only one filing of each name. By default it looks up the loan's
+        terms once in a conversation. Every filing takes the same calls if it does so each time,
+        whether the conversation is a new one or not."""
+        self._looks_up_terms_each_time = looks_up_terms_each_time
         filings = [filing for script in scripts for filing in script.filings]
         self._script = {filing.document_id: filing for filing in filings}
         if len(self._script) < len(filings):
@@ -130,7 +133,8 @@ class ScriptedModel:
         if failed:
             return [say(f"I can't go on. A tool answered: {_text(failed[-1])}")]
 
-        steps = self._steps(prompt, is_first=len(prompts) == 1)
+        is_first = self._looks_up_terms_each_time or len(prompts) == 1
+        steps = self._steps(prompt, is_first=is_first)
         done = sum(block["type"] == "tool_use" for block in since)
         return [steps[done]] if done < len(steps) else [say("This filing is done.")]
 

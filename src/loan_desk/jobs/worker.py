@@ -75,6 +75,7 @@ class JobWorker:
         limits: SpendLimits,
         *,
         max_attempts: int = MAX_ATTEMPTS,
+        skips_checkpoints: bool = False,
         faults: Faults | None = None,
     ) -> None:
         self._engine = engine
@@ -84,6 +85,7 @@ class JobWorker:
         self._filings = filings
         self._limits = limits
         self._max_attempts = max_attempts
+        self._skips_checkpoints = skips_checkpoints
         self._faults = faults
 
     async def run(self, job_id: UUID) -> None:
@@ -255,6 +257,7 @@ class JobWorker:
             self._filings(job),
             PostgresJobRecord(self._engine, job, self._limits),
             max_attempts=self._max_attempts,
+            skips_checkpoints=self._skips_checkpoints,
             faults=self._faults,
         )
         gone_through = await loop.run(run)

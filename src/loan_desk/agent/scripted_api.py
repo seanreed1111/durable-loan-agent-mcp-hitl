@@ -9,12 +9,13 @@ Copied from github.com/seanreed1111/claude-agent-sdk-walkthrough at
 204f974671c9bee318a2870b378cc8cc99e499eb, posts/07-record-and-replay/tests/scripted_api.py.
 Changed: the input tokens follow the size of the request, because the CLI goes by them when it
 decides to compact, and a test can give other numbers, an error can say what went wrong and isn't
-tried again, ids differ between two of these, as those of two real replies do, and thinking blocks
-are left out.
+tried again, ids differ between two of these, as those of two real replies do, a CLI that is killed
+leaves no error in the output, and thinking blocks are left out.
 """
 
 import contextlib
 import json
+import sys
 import threading
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
@@ -84,6 +85,12 @@ def _events(
     yield {"type": "message_stop"}
 
 
+class _Server(ThreadingHTTPServer):
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        if not isinstance(sys.exception(), ConnectionError):  # the CLI was killed between requests
+            super().handle_error(request, client_address)
+
+
 class ScriptedApi:
     """Answers each ``POST /v1/messages`` with what the model function returns."""
 
@@ -140,7 +147,7 @@ class ScriptedApi:
                     self.end_headers()
                     self.wfile.write(payload)
 
-        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self._server = _Server(("127.0.0.1", 0), Handler)
         self.url = f"http://127.0.0.1:{self._server.server_port}"
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
 

@@ -5,7 +5,7 @@ at the first step that isn't done, whatever happened to the one before it.
 """
 
 import datetime as dt
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from decimal import Decimal
 from typing import cast
 from uuid import UUID, uuid4
@@ -87,6 +87,7 @@ class PostgresJobRecord:
         self._engine = engine
         self._job = job
         self._limits = limits
+        self._notes_from: dt.datetime | None = None  # older ones are forgotten
         # The cast is for the type checker, which wants the Protocol's optional methods too.
         self.transcripts = cast(
             SessionStore, PostgresSessionStore(engine, job.job_id, job.lease_epoch)
@@ -209,6 +210,37 @@ class PostgresJobRecord:
 
         await write(self._engine, reopen)
 
+    async def start_over(self, *, keep: Collection[str]) -> None:
+        self._notes_from = self._job.updated_at  # when this run claimed the job
+
+        async def start_over(conn: AsyncConnection) -> None:
+            await self._lock(conn)
+            await self._set_session(conn, None)
+            were_done = await conn.scalars(
+                text(
+                    """
+                    UPDATE desk.job_steps s
+                    SET state = 'pending', problem = NULL, change_set_id = NULL, changes = NULL
+                    FROM (SELECT document_id, state FROM desk.job_steps
+                          WHERE job_id = :job_id FOR UPDATE) old
+                    WHERE s.job_id = :job_id AND s.document_id = old.document_id
+                      AND NOT s.document_id = ANY(:keep)
+                    RETURNING CASE WHEN old.state = 'done' THEN s.document_id END
+                    """
+                ),
+                {"job_id": self._job.job_id, "keep": list(keep)},
+            )
+            for document_id in sorted(filter(None, were_done)):
+                await add_event(
+                    conn,
+                    self._job.job_id,
+                    "filing_reopened",
+                    document_id=document_id,
+                    reason="this worker skips checkpoints, so the job begins again",
+                )
+
+        await write(self._engine, start_over)
+
     async def note_problem(self, document_id: str, problem: str) -> None:
         async def note(conn: AsyncConnection) -> None:
             await self._lock(conn)
@@ -307,7 +339,8 @@ class PostgresJobRecord:
         await write(self._engine, save)
 
     async def notes(self) -> Sequence[Note]:
-        return await write(self._engine, lambda conn: notes.notes_of(conn, self._job.job_id))
+        kept = await write(self._engine, lambda conn: notes.notes_of(conn, self._job.job_id))
+        return [n for n in kept if self._notes_from is None or n.saved_at >= self._notes_from]
 
     async def model_used(self, use: ModelUse) -> None:
         job_id, attempt = self._job.job_id, self._job.attempts + 1
@@ -354,6 +387,14 @@ class MemoryJobRecord:
     async def reopen(self, document_id: str, reason: str) -> None:
         if self._steps[document_id].state == "done":
             self._change(document_id, state="pending", attempts=0, problem=None)
+
+    async def start_over(self, *, keep: Collection[str]) -> None:
+        self._session = None
+        self._notes.clear()
+        for document_id in self._steps.keys() - set(keep):
+            self._change(
+                document_id, state="pending", problem=None, change_set_id=None, changes=None
+            )
 
     async def note_problem(self, document_id: str, problem: str) -> None:
         self._change(document_id, state="pending", problem=problem)
